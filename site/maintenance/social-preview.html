@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="viewport" content="width=1200, initial-scale=1">
+  <title>OrigRead social preview artwork · 1200 × 630</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; width: 1200px; height: 630px; background: #f7f8f2; color: #252c26; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+    .card { position: relative; width: 1200px; height: 630px; padding: 48px 65px; overflow: hidden; }
+    .brand { display: flex; align-items: center; gap: 13px; font-size: 27px; font-weight: 650; letter-spacing: -.6px; }
+    .brand img { width: 45px; height: 45px; object-fit: contain; }
+    .brand small { font-size: 17px; font-weight: 400; margin-left: 5px; color: #626b61; }
+    h1 { font: 400 66px/1.35 Georgia, "Songti SC", SimSun, serif; letter-spacing: -3px; margin: 48px 0 19px; position: relative; z-index: 1; }
+    h1 em { color: #41644a; font-style: normal; }
+    .description { font-size: 18px; line-height: 1.8; color: #626b61; max-width: 520px; }
+    .footer { position: absolute; bottom: 43px; left: 65px; right: 65px; padding-top: 22px; border-top: 1px solid #dce1d6; display: flex; justify-content: space-between; align-items: center; font-size: 15px; color: #626b61; }
+    .footer strong { color: #41644a; font-weight: 500; }
+    .visual { position: absolute; top: 116px; right: 51px; width: 407px; height: 379px; background: #e0eada; border: 1px solid #c7d5c0; border-radius: 29px; padding: 24px; transform: rotate(-4deg); }
+    .reader { height: 100%; background: #fffef9; border: 1px solid #c7d5c0; border-radius: 17px; padding: 22px; }
+    .reader-top { font-size: 13px; color: #626b61; border-bottom: 1px solid #dce1d6; padding-bottom: 17px; display: flex; justify-content: space-between; }
+    .reader h2 { font: 400 28px/1.2 Georgia, serif; letter-spacing: -.5px; margin: 22px 0; }
+    .line { height: 5px; background: #e1e4db; margin: 12px 0; border-radius: 3px; }
+    .line.short { width: 65%; }
+    .quote { margin-top: 23px; border-left: 3px solid #41644a; border-radius: 4px; background: #e0eada; padding: 13px 12px; color: #24402a; font: 16px/1.6 Georgia, serif; }
+    .answer { position: absolute; right: -13px; bottom: -13px; width: 243px; border-radius: 15px; background: #41644a; padding: 17px 20px; color: white; box-shadow: 0 12px 25px #23332812; font-size: 14px; transform: rotate(4deg); }
+    .answer p { margin: 0 0 8px; line-height: 1.6; }
+    .answer span { background: #e0eada; color: #24402a; border-radius: 4px; padding: 2px 5px; margin-left: 5px; font-size: 12px; }
+    html[lang=en] h1 { font-size: 60px; line-height: 1.13; max-width: 650px; margin-top: 44px; }
+    html[lang=en] h1 em { font-style: italic; }
+    html[lang=en] .description { font-size: 17px; max-width: 530px; }
+    html[lang=en] .visual { width: 355px; right: 48px; }
+    html[lang=en] .answer { width: 235px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><img src="../assets/logo.png" alt="">OrigRead <small>原读</small></div>
+    <h1 data-en="Read what matters.<br><em>Stay close to<br>the source.</em>">读你想读，<br><em>离原文更近。</em></h1>
+    <p class="description" data-en="Your sources. Full articles. Optional AI.<br>A calmer place to read and think.">你的订阅，完整的文章，可选的 AI。<br>一个安静阅读、自由思考的地方。</p>
+    <div class="visual" aria-hidden="true">
+      <div class="reader"><div class="reader-top"><span data-en="ORIGINAL ARTICLE">文章原文</span><span>OrigRead</span></div><h2>The quiet art of<br>paying attention</h2><div class="line"></div><div class="line"></div><div class="line short"></div><div class="quote">Give an idea enough space<br>to become your own. <b>[1]</b></div></div>
+      <div class="answer"><p data-en="A good answer keeps<br>the source within reach.">好的回答，<br>带你回到原文。</p><strong data-en="Bidirectional citations">双向引用溯源</strong><span>[1]</span></div>
+    </div>
+    <div class="footer"><strong data-en="Open-source Android reader">开源 Android 阅读器</strong><span>Android 8.0+ · AGPL-3.0 · github.com/ZGMFX01A/OrigRead</span></div>
+  </main>
+  <script>
+    if (new URLSearchParams(location.search).get('lang') === 'en') {
+      document.documentElement.lang = 'en';
+      document.querySelectorAll('[data-en]').forEach(node => { node.innerHTML = node.dataset.en; });
+    }
+  </script>
+</body>
+</html>

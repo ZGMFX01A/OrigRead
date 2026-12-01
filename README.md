@@ -12,6 +12,7 @@
     <a href="https://github.com/ZGMFX01A/OrigRead/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/ZGMFX01A/OrigRead?style=flat" /></a>
   </p>
   <p>
+    <a href="https://zgmfx01a.github.io/OrigRead/en/">Project website</a> ·
     <a href="https://github.com/ZGMFX01A/OrigRead/releases/latest"><strong>Download for Android</strong></a> ·
     <a href="USER_GUIDE.md">User guide</a> ·
     <a href="https://github.com/ZGMFX01A/OrigRead-Desktop">Desktop app</a> ·
