@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.ui.ext.DataStoreKey
 import me.ash.reader.ui.ext.dataStore
 
@@ -39,6 +40,7 @@ data class ReadingSharePreference(
                 preferences[targetKey] = target.name
                 preferences[targetExplicitKey] = true
             }
+            ConfigurationChangeNotifier.notifyChanged("pref:reading_share")
         }
     }
 

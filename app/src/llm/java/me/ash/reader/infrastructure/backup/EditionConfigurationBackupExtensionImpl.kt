@@ -104,7 +104,7 @@ class EditionConfigurationBackupExtensionImpl @Inject constructor(
         val decoded = configuration?.let { json.decodeFromJsonElement<LlmEditionConfigurationBackup>(it) } ?: return
         val domain = decoded.toValidatedDomain()
         val decodedSecrets = secrets?.let { json.decodeFromJsonElement<LlmEditionSecretsBackup>(it) }
-        // 老版本加密块可能存在但没有 editionSecrets；这种情况不能误清空本机 LLM 凭据。
+        // 老版本加密块可能没有 editionSecrets；由各仓库仅保留原端点对应的本机凭据。
         val replaceEditionSecrets = replaceSecrets && decodedSecrets != null
 
         llmSettingsRepository.restoreBackup(domain.settings)

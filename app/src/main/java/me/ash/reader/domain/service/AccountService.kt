@@ -29,6 +29,7 @@ import me.ash.reader.domain.repository.AccountDao
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.preference.SettingsProvider
 import me.ash.reader.ui.ext.DataStoreKey
@@ -213,10 +214,13 @@ constructor(
         }
 
     suspend fun update(accountId: Int, block: Account.() -> Account) {
-        accountDao.queryById(accountId)?.let { accountDao.update(it.run(block)) }
+        accountDao.queryById(accountId)?.let { update(it.run(block)) }
     }
 
-    suspend fun update(account: Account) = accountDao.update(account)
+    suspend fun update(account: Account) {
+        accountDao.update(account)
+        ConfigurationChangeNotifier.notifyChanged("account_settings")
+    }
 
     /** 同步完成只推进时间与游标列，不把抓取开始时的账户配置整行写回。 */
     suspend fun updateSyncMetadata(accountId: Int, updatedAt: Date, lastArticleId: String?) =

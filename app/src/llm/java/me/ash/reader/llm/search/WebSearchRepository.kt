@@ -7,6 +7,8 @@ import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import me.ash.reader.infrastructure.backup.sameBackupEndpoint
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.json.optCleanString
 import me.ash.reader.infrastructure.translation.SecureSecretStore
 import org.json.JSONArray
@@ -158,7 +160,7 @@ class WebSearchRepository @Inject constructor(
 
     /**
      * 完整配置备份恢复入口。
-     * 无凭据备份只替换 Provider 普通设置，并保留本机已有 Secret；只有成功解密凭据块才会精确替换 Key。
+     * 无凭据备份只为 ID、服务类型与端点均未变化的 Provider 保留本机 Key。
      */
     @Synchronized
     fun restoreBackup(
@@ -166,15 +168,20 @@ class WebSearchRepository @Inject constructor(
         apiKeys: Map<String, String> = emptyMap(),
         replaceSecrets: Boolean = false,
     ) {
-        val previousIds = current().providers.map(WebSearchProviderProfile::id)
+        val previousById = current().providers.associateBy(WebSearchProviderProfile::id)
         val normalized = normalize(settings)
+        val incomingById = normalized.providers.associateBy(WebSearchProviderProfile::id)
+        (previousById.keys + incomingById.keys).forEach { id ->
+            val old = previousById[id]
+            val incoming = incomingById[id]
+            if (replaceSecrets || old == null || incoming == null || old.kind != incoming.kind ||
+                !sameBackupEndpoint(old.endpoint, incoming.endpoint)
+            ) {
+                secretStore.remove(secretKey(id))
+                preferences.edit().remove(secretLengthKey(id)).apply()
+            }
+        }
         if (replaceSecrets) {
-            (previousIds + normalized.providers.map(WebSearchProviderProfile::id))
-                .distinct()
-                .forEach { providerId ->
-                    secretStore.remove(secretKey(providerId))
-                    preferences.edit().remove(secretLengthKey(providerId)).apply()
-                }
             normalized.providers.forEach { provider ->
                 apiKeys[provider.id]?.trim()?.takeIf(String::isNotBlank)?.let { value ->
                     secretStore.put(secretKey(provider.id), value)
@@ -206,6 +213,7 @@ class WebSearchRepository @Inject constructor(
         val next = normalize(transform(_settings.value))
         persist(next)
         _settings.value = next
+        ConfigurationChangeNotifier.notifyChanged("web_search_settings")
     }
 
     @Synchronized

@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.json.optCleanString
 import me.ash.reader.infrastructure.json.optNullableString
 import org.json.JSONArray
@@ -379,6 +380,7 @@ class LlmSkillRepository @Inject constructor(
     private fun updateState(next: LlmSkillState) {
         persist(next)
         _state.value = next
+        ConfigurationChangeNotifier.notifyChanged("llm_skills")
     }
 
     private fun persist(state: LlmSkillState) {

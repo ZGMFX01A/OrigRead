@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import me.ash.reader.infrastructure.json.optCleanString
+import me.ash.reader.infrastructure.backup.sameBackupEndpoint
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.json.optNullableString
 import me.ash.reader.infrastructure.translation.SecureSecretStore
 import me.ash.reader.llm.runtime.LlmToolRisk
@@ -293,7 +295,7 @@ class McpServerRepository @Inject constructor(
     }
 
     /**
-     * 完整配置恢复入口。Server 列表使用备份内容替换；Secret 只有在 [replaceSecrets] 为 true 时才精确替换。
+     * 完整配置恢复入口。Server 列表使用备份内容替换；无凭据备份仅保留 ID 与端点均未变的凭据。
      * discovery catalog 与远端 session 都是运行时缓存，恢复时统一丢弃，下一次使用会重新发现。
      */
     @Synchronized
@@ -317,10 +319,13 @@ class McpServerRepository @Inject constructor(
             normalized.forEach { profile -> secrets[profile.id]?.let(::validateSecrets) }
         }
 
-        val allIds = (currentServers().map(McpServerProfile::id) + normalized.map(McpServerProfile::id)).distinct()
-        allIds.forEach(::clearCatalog)
-        if (replaceSecrets) {
-            allIds.forEach { serverId ->
+        val previousById = currentServers().associateBy(McpServerProfile::id)
+        val incomingById = normalized.associateBy(McpServerProfile::id)
+        (previousById.keys + incomingById.keys).forEach { serverId ->
+            clearCatalog(serverId)
+            val old = previousById[serverId]
+            val incoming = incomingById[serverId]
+            if (replaceSecrets || old == null || incoming == null || !sameBackupEndpoint(old.endpoint, incoming.endpoint)) {
                 secretStore.remove(secretKey(serverId))
                 secretStore.remove(customHeadersKey(serverId))
                 secretStore.remove(oauthClientConfigKey(serverId))
@@ -372,6 +377,7 @@ class McpServerRepository @Inject constructor(
         val next = transform(_servers.value).distinctBy(McpServerProfile::id)
         persistServers(next)
         _servers.value = next
+        ConfigurationChangeNotifier.notifyChanged("mcp_servers")
     }
 
     @Synchronized

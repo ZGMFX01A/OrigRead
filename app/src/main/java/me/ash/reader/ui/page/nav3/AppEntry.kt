@@ -76,6 +76,7 @@ import me.ash.reader.ui.page.settings.rsshub.RssHubSettingsPage
 import me.ash.reader.ui.page.settings.filter.ArticleFilterSettingsPage
 import me.ash.reader.ui.page.settings.translation.TranslationSettingsPage
 import me.ash.reader.ui.page.settings.backup.ConfigurationBackupPage
+import me.ash.reader.ui.page.settings.backup.WebDavBackupPage
 import me.ash.reader.ui.page.settings.update.UpdateSettingsPage
 import me.ash.reader.ui.page.startup.StartupPage
 
@@ -395,7 +396,13 @@ fun AppEntry(backStack: NavBackStack<NavKey>) {
                         NavEntry(key) { TranslationSettingsPage(onBack = onBack) }
                     Route.AiSettings -> NavEntry(key) { EditionAiSettingsPage(onBack = onBack) }
                     Route.ConfigurationBackup ->
-                        NavEntry(key) { ConfigurationBackupPage(onBack = onBack) }
+                        NavEntry(key) {
+                            ConfigurationBackupPage(
+                                onBack = onBack,
+                                navigateToWebDavBackup = { backStack.add(Route.WebDavBackup) },
+                            )
+                        }
+                    Route.WebDavBackup -> NavEntry(key) { WebDavBackupPage(onBack = onBack) }
                     Route.SoftwareUpdate -> NavEntry(key) { UpdateSettingsPage(onBack = onBack) }
                     Route.TipsAndSupport ->
                         NavEntry(key) {

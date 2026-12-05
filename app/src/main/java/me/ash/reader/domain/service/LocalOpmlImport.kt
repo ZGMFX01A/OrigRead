@@ -1,5 +1,6 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.rss.ParsedOpmlDocument
 import me.ash.reader.infrastructure.source.SourceUrlNormalizer
 
@@ -24,5 +25,6 @@ internal suspend fun LocalRssService.importOpml(accountId: Int, document: Parsed
         }.map { it.copy(groupId = requireNotNull(targets[it.groupId]).id) }
         val newGroups = targets.values.distinctBy { it.id }.filter { it.id !in existingIds }
         localSubscriptionDao.insertOpml(newGroups, feeds)
+        if (newGroups.isNotEmpty() || feeds.isNotEmpty()) ConfigurationChangeNotifier.notifyChanged("opml_imported")
         OpmlImportResult(feeds.size, document.inputFeedCount - feeds.size)
     }

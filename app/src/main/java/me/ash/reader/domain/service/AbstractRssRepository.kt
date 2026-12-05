@@ -24,6 +24,7 @@ import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
 import me.ash.reader.infrastructure.android.NotificationHelper
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.source.SourceUrlNormalizer
 import me.ash.reader.ui.ext.spacerDollar
@@ -106,6 +107,7 @@ abstract class AbstractRssRepository(
     ): String {
         return accountId.spacerDollar(UUID.randomUUID().toString()).also {
             groupDao.insert(Group(id = it, name = newGroupName, accountId = accountId))
+            ConfigurationChangeNotifier.notifyChanged("group_added")
         }
     }
 
@@ -220,6 +222,7 @@ abstract class AbstractRssRepository(
 
     open suspend fun renameGroup(group: Group) {
         groupDao.update(group)
+        ConfigurationChangeNotifier.notifyChanged("group_updated")
     }
 
     open suspend fun renameFeed(feed: Feed) {
@@ -236,13 +239,20 @@ abstract class AbstractRssRepository(
 
     internal suspend fun updateFeed(feed: Feed) {
         feedDao.update(feed)
+        ConfigurationChangeNotifier.notifyChanged("feed_updated")
     }
 
-    open suspend fun deleteGroup(group: Group, onlyDeleteNoStarred: Boolean? = false) =
-        deleteStoredGroup(group, onlyDeleteNoStarred)
+    open suspend fun deleteGroup(group: Group, onlyDeleteNoStarred: Boolean? = false) {
+        if (deleteStoredGroup(group, onlyDeleteNoStarred)) {
+            ConfigurationChangeNotifier.notifyChanged("group_deleted")
+        }
+    }
 
-    open suspend fun deleteFeed(feed: Feed, onlyDeleteNoStarred: Boolean? = false) =
-        deleteStoredFeed(feed, onlyDeleteNoStarred)
+    open suspend fun deleteFeed(feed: Feed, onlyDeleteNoStarred: Boolean? = false) {
+        if (deleteStoredFeed(feed, onlyDeleteNoStarred)) {
+            ConfigurationChangeNotifier.notifyChanged("feed_deleted")
+        }
+    }
 
     suspend fun deleteArticles(group: Group? = null, feed: Feed? = null, includeStarred: Boolean = false) =
         deleteStoredArticles(group, feed, includeStarred)
@@ -257,10 +267,12 @@ abstract class AbstractRssRepository(
             group.id,
             isFullContent,
         )
+        ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupOpenInBrowser(group: Group, isBrowser: Boolean) {
         feedDao.updateIsBrowserByGroupId(accountService.getCurrentAccountId(), group.id, isBrowser)
+        ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupAllowNotification(group: Group, isNotification: Boolean) {
@@ -269,6 +281,7 @@ abstract class AbstractRssRepository(
             group.id,
             isNotification,
         )
+        ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupMoveToTargetGroup(group: Group, targetGroup: Group) {
@@ -277,6 +290,7 @@ abstract class AbstractRssRepository(
             group.id,
             targetGroup.id,
         )
+        ConfigurationChangeNotifier.notifyChanged("group_feeds_moved")
     }
 
     /** 全文检索与列表使用相同账户和范围，搜索条件始终通过 Room 参数绑定。 */

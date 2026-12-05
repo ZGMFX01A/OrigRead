@@ -5,6 +5,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Segment
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DataObject
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FilterAlt
@@ -154,7 +155,19 @@ object SettingsSearchRegistry {
                 breadcrumbsRes = listOf(R.string.settings, R.string.configuration_backup_title),
                 route = Route.ConfigurationBackup,
                 icon = Icons.Outlined.SettingsBackupRestore,
-                keywords = listOf("备份", "恢复", "导出", "导入", "OPML", "WebDAV", "同步配置", "云备份"),
+                keywords = listOf("备份", "恢复", "导出", "导入", "OPML", "同步配置"),
+            )
+        )
+
+        add(
+            SettingsSearchItem(
+                id = "webdav_backup",
+                titleRes = R.string.webdav_backup_title,
+                descRes = R.string.webdav_backup_desc,
+                breadcrumbsRes = listOf(R.string.settings, R.string.configuration_backup_title, R.string.webdav_backup_title),
+                route = Route.WebDavBackup,
+                icon = Icons.Outlined.CloudUpload,
+                keywords = listOf("WebDAV", "云备份", "坚果云", "Nextcloud", "Jianguoyun", "自动备份", "远程恢复"),
             )
         )
 

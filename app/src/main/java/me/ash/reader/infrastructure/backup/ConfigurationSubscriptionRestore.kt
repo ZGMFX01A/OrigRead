@@ -39,7 +39,7 @@ internal fun validateSubscriptions(subscriptions: SubscriptionBackup) {
 internal suspend fun ConfigurationBackupService.restoreSubscriptions(subscriptions: SubscriptionBackup, targetAccountId: Int? = null): Map<String, String> {
     val accountId = targetAccountId ?: accountService.getCurrentAccountId()
     val account = requireNotNull(accountDao.queryById(accountId)) { "目标账户不存在" }
-    if (account.type != AccountType.Local) {
+    if (account.type.id != AccountType.Local.id) {
         val existingFeeds = feedDao.queryAll(accountId).toMutableList()
         return buildMap {
             subscriptions.feeds.forEach { backup ->

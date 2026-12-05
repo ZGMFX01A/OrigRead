@@ -19,6 +19,8 @@ import kotlinx.coroutines.withContext
 import me.ash.reader.infrastructure.backup.ConfigurationBackupService
 import me.ash.reader.infrastructure.backup.ConfigurationBackupSummary
 import me.ash.reader.infrastructure.backup.ConfigurationRestoreResult
+import me.ash.reader.infrastructure.backup.webdav.WebDavBackupSettings
+import me.ash.reader.infrastructure.backup.webdav.WebDavBackupSettingsRepository
 import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.di.MainDispatcher
 import me.ash.reader.infrastructure.editionsync.EditionSyncTransferManager
@@ -32,6 +34,7 @@ data class ConfigurationBackupUiState(
     val pendingBackup: String? = null,
     val pendingSummary: ConfigurationBackupSummary? = null,
     val peerEditionInstalled: Boolean = false,
+    val webDavSettings: WebDavBackupSettings,
 )
 
 @HiltViewModel
@@ -39,6 +42,7 @@ class ConfigurationBackupViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val backupService: ConfigurationBackupService,
     private val editionSyncTransferManager: EditionSyncTransferManager,
+    webDavSettingsRepository: WebDavBackupSettingsRepository,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
     @MainDispatcher private val mainDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
@@ -46,9 +50,18 @@ class ConfigurationBackupViewModel @Inject constructor(
         MutableStateFlow(
             ConfigurationBackupUiState(
                 peerEditionInstalled = editionSyncTransferManager.isPeerInstalled(),
+                webDavSettings = webDavSettingsRepository.current(),
             )
         )
     val uiState: StateFlow<ConfigurationBackupUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            webDavSettingsRepository.settings.collect { settings ->
+                _uiState.update { it.copy(webDavSettings = settings) }
+            }
+        }
+    }
 
     fun refreshPeerEditionInstalled() {
         _uiState.update {

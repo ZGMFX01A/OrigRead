@@ -11,6 +11,7 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import me.ash.reader.infrastructure.net.trimEndpointPathSlashes
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -128,7 +129,7 @@ abstract class BaseHttpTranslationProvider(
         }
 
     protected fun requireEndpoint(config: TranslationRuntimeConfig): String =
-        config.endpoint.trimEnd('/').ifBlank {
+        config.endpoint.trimEndpointPathSlashes().ifBlank {
             throw TranslationException(
                 TranslationErrorCode.PROVIDER_NOT_CONFIGURED,
                 "尚未配置服务地址",

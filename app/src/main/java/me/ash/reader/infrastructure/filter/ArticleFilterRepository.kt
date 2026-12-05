@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.filter
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.security.SafeRegexGuard
 import me.ash.reader.infrastructure.storage.AtomicJsonFileStore
 import android.content.Context
@@ -256,6 +257,7 @@ class ArticleFilterRepository @Inject constructor(
         cachedCompiledRules = ArticleFilterMatcher.compile(snapshot.rules)
         if (rulesChanged) {
             mutableRulesFlow.value = snapshot.rules
+            ConfigurationChangeNotifier.notifyChanged("article_filter_rules")
         }
     }
 

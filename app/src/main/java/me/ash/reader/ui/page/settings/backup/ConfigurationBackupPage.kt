@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Restore
@@ -44,6 +45,8 @@ import java.util.Locale
 import me.ash.reader.BuildConfig
 import me.ash.reader.R
 import me.ash.reader.infrastructure.editionsync.EditionSyncContract
+import me.ash.reader.infrastructure.backup.webdav.WebDavBackupSettings
+import me.ash.reader.infrastructure.backup.webdav.isConnectionReady
 import me.ash.reader.ui.component.base.Banner
 import me.ash.reader.ui.component.base.DisplayText
 import me.ash.reader.ui.component.base.FeedbackIconButton
@@ -57,6 +60,7 @@ import me.ash.reader.ui.page.settings.SettingItem
 fun ConfigurationBackupPage(
     onBack: () -> Unit,
     viewModel: ConfigurationBackupViewModel = hiltViewModel(),
+    navigateToWebDavBackup: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state = viewModel.uiState.collectAsStateValue()
@@ -170,6 +174,16 @@ fun ConfigurationBackupPage(
                         }
                     }
                     item { Spacer(modifier = Modifier.height(12.dp)) }
+                }
+                item {
+                    SettingItem(
+                        enabled = !state.isWorking,
+                        title = stringResource(R.string.webdav_backup_title),
+                        desc = webDavEntryStatus(state.webDavSettings),
+                        descMaxLines = 3,
+                        icon = Icons.Outlined.CloudUpload,
+                        onClick = navigateToWebDavBackup,
+                    )
                 }
                 item {
                     SettingItem(
@@ -342,3 +356,17 @@ private fun configurationBackupFileName(): String {
     val timestamp = SimpleDateFormat("yyyy-MM-dd-HH-mm-ss", Locale.US).format(Date())
     return "OrigRead-config-$timestamp.json"
 }
+
+@Composable
+private fun webDavEntryStatus(settings: WebDavBackupSettings): String =
+    when {
+        settings.passwordUnreadable -> stringResource(R.string.webdav_backup_password_unreadable)
+        !isConnectionReady(settings) -> stringResource(R.string.webdav_backup_not_configured)
+        settings.lastErrorMessage != null -> stringResource(R.string.webdav_backup_entry_error, settings.lastErrorMessage)
+        settings.autoBackupEnabled -> settings.lastSuccessAtEpochMs?.let {
+            stringResource(R.string.webdav_backup_entry_auto_success, formatWebDavTime(it))
+        } ?: stringResource(R.string.webdav_backup_entry_auto_enabled)
+        settings.lastSuccessAtEpochMs != null ->
+            stringResource(R.string.webdav_backup_entry_success, formatWebDavTime(settings.lastSuccessAtEpochMs))
+        else -> stringResource(R.string.webdav_backup_entry_ready)
+    }

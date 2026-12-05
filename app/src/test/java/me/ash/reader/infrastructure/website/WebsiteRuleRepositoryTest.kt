@@ -4,6 +4,7 @@ import android.content.Context
 import java.nio.file.Files
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -26,6 +27,26 @@ class WebsiteRuleRepositoryTest {
     @After
     fun tearDown() {
         tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun builtinRuleOverridesDoNotNotifyButCustomChangesDo() {
+        val builtIn = repository.listRules().first()
+        val custom = builtIn.copy(id = "custom-backup-rule")
+        repository.importRules(Json.encodeToString(WebsiteRuleBundle(rules = listOf(custom))))
+        val changes = mutableListOf<String>()
+        ConfigurationChangeNotifier.setListener(changes::add)
+        try {
+            repository.setEnabled(builtIn.id, !builtIn.enabled)
+            repository.deleteRule(builtIn.id)
+            assertEquals(0, repository.importRules(Json.encodeToString(WebsiteRuleBundle(rules = listOf(builtIn)))))
+            assertTrue(changes.isEmpty())
+            repository.setEnabled(custom.id, !custom.enabled)
+            repository.deleteRule(custom.id)
+            assertEquals(listOf("website_rules", "website_rules"), changes)
+        } finally {
+            ConfigurationChangeNotifier.setListener(null)
+        }
     }
 
     @Test

@@ -98,7 +98,7 @@ class JsonSourceHelper @Inject constructor(
     /** 短提交区只包括规则文件和地址更新，不包含网络探测。 */
     private suspend fun persistReplacement(request: JsonRebindRequest, updateSource: suspend () -> Unit) {
         val previous = ruleRepository.subscriptionBinding(request.feed.id)
-        ruleRepository.bindSubscription(request.feed.id, request.sourcePageUrl, request.probe)
+        ruleRepository.writeSubscriptionBinding(request.feed.id, request.sourcePageUrl, request.probe)
         try {
             updateSource()
         } catch (error: Exception) {
@@ -146,7 +146,7 @@ class JsonSourceHelper @Inject constructor(
         require(successes.size == 1) { "JSON 来源匹配多条有效规则，请在来源设置重新探测并选择：${feed.url}" }
         currentCoroutineContext().ensureActive()
         val (rule, articles) = successes.single()
-        ruleRepository.bindSubscription(feed.id, feed.url,
+        ruleRepository.writeSubscriptionBinding(feed.id, feed.url,
             JsonSourceProbeResult(rule, feed.url, articles.toSyndFeed(rule.name, feed.url), rule in imported))
         return articles
     }
@@ -198,7 +198,7 @@ class JsonSourceHelper @Inject constructor(
 
     /** 保存探测规则与实际请求地址，供订阅后的刷新及完整配置备份使用。 */
     fun bindSubscription(feedId: String, sourcePageUrl: String, result: JsonSourceProbeResult) =
-        ruleRepository.bindSubscription(feedId, sourcePageUrl, result)
+        ruleRepository.writeSubscriptionBinding(feedId, sourcePageUrl, result)
 
     private fun temporaryFeed(name: String, endpoint: String) = Feed(
         id = "json-probe-${UUID.randomUUID()}", name = name, url = endpoint,

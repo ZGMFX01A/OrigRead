@@ -7,6 +7,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -44,6 +45,7 @@ class RssHubSettingsRepository @Inject constructor(
     fun setEnabled(enabled: Boolean) {
         preferences.edit().putBoolean(KEY_ENABLED, enabled).apply()
         _settings.value = _settings.value.copy(enabled = enabled)
+        ConfigurationChangeNotifier.notifyChanged("rsshub_settings")
     }
 
     /** 添加自定义实例；已存在的地址会直接重新启用，避免产生重复项。 */
@@ -186,6 +188,7 @@ class RssHubSettingsRepository @Inject constructor(
             .forEach(editor::remove)
         editor.apply()
         _settings.value = RssHubSettings(instances = bundledInstances)
+        ConfigurationChangeNotifier.notifyChanged("rsshub_settings")
     }
 
     /** 完整配置恢复入口；网络成功记录和失败冷却属于临时状态，不随备份迁移。 */
@@ -213,6 +216,7 @@ class RssHubSettingsRepository @Inject constructor(
     private fun saveInstances(instances: List<RssHubInstance>) {
         preferences.edit().putString(KEY_INSTANCES, encodeInstances(instances)).apply()
         _settings.value = _settings.value.copy(instances = instances)
+        ConfigurationChangeNotifier.notifyChanged("rsshub_settings")
     }
 
     @Synchronized

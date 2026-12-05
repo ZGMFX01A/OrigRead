@@ -93,7 +93,7 @@ internal suspend fun ConfigurationBackupService.applyPreparedRestore(
 
     return ConfigurationRestoreResult(
         restoredGroups = backup.subscriptions.groups.size,
-        restoredSubscriptions = backup.subscriptions.feeds.size,
+        restoredSubscriptions = feedIdMap.size,
         restoredWebsiteRules = websiteRuleCount,
         restoredJsonRules = jsonRuleCount,
         restoredFilterRules = filterRuleCount,

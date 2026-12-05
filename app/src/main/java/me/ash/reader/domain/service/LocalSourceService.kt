@@ -8,6 +8,7 @@ import me.ash.reader.domain.model.feed.SourceType
 import me.ash.reader.domain.model.feed.normalizeRssReadingMode
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.json.JsonSourceHelper
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.rss.RssHttpCache
@@ -55,6 +56,7 @@ class LocalSourceService @Inject constructor(
         jsonSourceHelper.replaceSubscription(request) {
             check(feedDao.updateSourceUrl(current.id, request.probe.endpointUrl) == 1) { "JSON 来源已不存在" }
         }
+        ConfigurationChangeNotifier.notifyChanged("json_subscription")
     }
 
     /**
@@ -162,7 +164,7 @@ class LocalSourceService @Inject constructor(
             name = feed.name.ifBlank { recovered.feed?.title?.takeIf(String::isNotBlank) ?: feed.name },
         )
         if (recoveredFeed != feed) feedDao.update(recoveredFeed)
-        rssHubSubscriptionRepository.record(
+        rssHubSubscriptionRepository.recordResolvedSubscription(
             feed.id,
             descriptor.copy(
                 routePath = recovered.routePath ?: descriptor.routePath,

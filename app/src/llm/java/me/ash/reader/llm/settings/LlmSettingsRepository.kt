@@ -1,5 +1,6 @@
 package me.ash.reader.llm.settings
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.storage.storedEnum
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -117,6 +118,7 @@ class LlmSettingsRepository @Inject constructor(
             )
         persist(next)
         _settings.value = next
+        ConfigurationChangeNotifier.notifyChanged("llm_settings")
     }
 
     @Synchronized

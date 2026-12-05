@@ -10,6 +10,8 @@ import me.ash.reader.BuildConfig
 import me.ash.reader.domain.model.account.Account
 import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.infrastructure.backup.ConfigurationBackupService
+import me.ash.reader.infrastructure.backup.PreparedConfigurationRestore
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.preference.KeepArchivedPreference
 import me.ash.reader.infrastructure.preference.SyncBlockListPreference
 import me.ash.reader.infrastructure.preference.SyncIntervalPreference
@@ -95,11 +97,13 @@ class EditionSyncServiceRollbackTest {
             val rollbackConfig = "rollback-config"
             val forcedFailure = IllegalStateException("forced reader restore failure")
 
+            val prepared = mock<PreparedConfigurationRestore>()
+            whenever(configurationBackupService.validateRestoreInput(sourceConfig, sourcePassword)).thenReturn(prepared)
             whenever(configurationBackupService.inspectBackup(sourceConfig)).thenReturn(mock())
             whenever(configurationBackupService.exportBackup(eq(true), any())).thenReturn(rollbackConfig)
             whenever(readingSnapshotService.exportCurrentAccount()).thenReturn(rollbackReading)
             whenever(accountResolver.resolveOrCreate(sourceReading.sourceAccount)).thenReturn(resolution)
-            whenever(configurationBackupService.restoreBackup(sourceConfig, sourcePassword, 1)).thenReturn(mock())
+            whenever(configurationBackupService.restorePreparedBackup(prepared, 1)).thenReturn(mock())
             whenever(readingSnapshotService.restoreCurrentAccount(sourceReading, 1)).thenThrow(forcedFailure)
             whenever(configurationBackupService.restoreBackup(eq(rollbackConfig), any(), eq(1))).thenReturn(mock())
             whenever(readingSnapshotService.replaceCurrentAccount(rollbackReading, 1)).thenReturn(
@@ -133,7 +137,7 @@ class EditionSyncServiceRollbackTest {
 
             assertNotNull(thrown)
             assertEquals(forcedFailure.message, thrown?.message)
-            verify(configurationBackupService, never()).restoreBackup(sourceConfig, sourcePassword, 1)
+            verify(configurationBackupService, never()).restorePreparedBackup(prepared, 1)
             verify(configurationBackupService, times(2)).exportBackup(eq(true), any())
             verify(configurationBackupService).restoreBackup(eq(rollbackConfig), any(), eq(1))
             verify(readingSnapshotService).replaceCurrentAccount(rollbackReading, 1)
@@ -170,11 +174,13 @@ class EditionSyncServiceRollbackTest {
             val cancellation = CancellationException("user cancelled restore")
             var rollbackCompleted = false
 
+            val prepared = mock<PreparedConfigurationRestore>()
+            whenever(configurationBackupService.validateRestoreInput(sourceConfig, sourcePassword)).thenReturn(prepared)
             whenever(configurationBackupService.inspectBackup(sourceConfig)).thenReturn(mock())
             whenever(configurationBackupService.exportBackup(eq(true), any())).thenReturn(rollbackConfig)
             whenever(readingSnapshotService.exportCurrentAccount()).thenReturn(rollbackReading)
             whenever(accountResolver.resolveOrCreate(sourceReading.sourceAccount)).thenReturn(resolution)
-            whenever(configurationBackupService.restoreBackup(sourceConfig, sourcePassword, 1)).thenReturn(mock())
+            whenever(configurationBackupService.restorePreparedBackup(prepared, 1)).thenReturn(mock())
             whenever(readingSnapshotService.restoreCurrentAccount(sourceReading, 1)).thenThrow(cancellation)
             whenever(configurationBackupService.restoreBackup(eq(rollbackConfig), any(), eq(1))).thenReturn(mock())
             whenever(readingSnapshotService.replaceCurrentAccount(rollbackReading, 1)).thenAnswer {
@@ -223,6 +229,30 @@ class EditionSyncServiceRollbackTest {
 
     @Test fun `reading cancellation deletes newly created account after full rollback`() = verifyConfigurationFailure(true, true, true)
 
+    @Test
+    fun invalidEmbeddedConfigurationIsRejectedBeforeResolvingOrMutatingAccount(): Unit = runBlocking {
+        val configuration = mock<ConfigurationBackupService>()
+        val reading = mock<EditionSyncReadingSnapshotService>()
+        val resolver = mock<EditionSyncAccountResolver>()
+        val service = EditionSyncService(configuration, reading, resolver)
+        val source = readingSnapshot("Source")
+        val bundle = EditionSyncBundle(
+            sourceEdition = EditionSyncEdition.fromBuildConfig(BuildConfig.EDITION).opposite().buildConfigValue,
+            sourcePackageName = EditionSyncContract.peerPackageName(), sourceVersion = "test", createdAtEpochMillis = 1,
+            configurationBackupJson = "source-config", configurationBackupPassword = "password", reading = source,
+        )
+        val error = IllegalArgumentException("invalid credentials")
+        whenever(configuration.validateRestoreInput("source-config", "password")).thenAnswer {
+            org.junit.Assert.assertFalse(ConfigurationChangeNotifier.isSuppressed())
+            throw error
+        }
+
+        val result = runCatching { service.restoreBundle(Json.encodeToString(bundle)) }
+        org.junit.Assert.assertSame(error, result.exceptionOrNull())
+        org.mockito.kotlin.verifyNoInteractions(resolver)
+        verify(reading, never()).restoreCurrentAccount(eq(source), any())
+    }
+
     private fun verifyConfigurationFailure(cancel: Boolean, created: Boolean, failReading: Boolean = false): Unit = runBlocking {
         val configuration = mock<ConfigurationBackupService>()
         val reading = mock<EditionSyncReadingSnapshotService>()
@@ -237,6 +267,8 @@ class EditionSyncServiceRollbackTest {
         val failure = if (cancel) CancellationException("cancel configuration") else IllegalStateException("fail configuration")
         val callerJob = Job()
         val result = EditionSyncReadingRestoreResult(targetId, 1, 0, 0, 0)
+        val prepared = mock<PreparedConfigurationRestore>()
+        whenever(configuration.validateRestoreInput("source-config", "password")).thenReturn(prepared)
         whenever(configuration.exportBackup(eq(true), any())).thenReturn("rollback-config")
         whenever(reading.exportCurrentAccount()).thenReturn(rollback)
         whenever(resolver.resolveOrCreate(source.sourceAccount)).thenReturn(resolution)
@@ -247,7 +279,8 @@ class EditionSyncServiceRollbackTest {
             }
         } else {
             whenever(reading.restoreCurrentAccount(source, targetId)).thenReturn(result)
-            whenever(configuration.restoreBackup("source-config", "password", targetId)).thenAnswer {
+            whenever(configuration.restorePreparedBackup(prepared, targetId)).thenAnswer {
+                assertTrue(ConfigurationChangeNotifier.isSuppressed())
                 if (cancel) callerJob.cancel(failure as CancellationException)
                 throw failure
             }
@@ -264,11 +297,11 @@ class EditionSyncServiceRollbackTest {
         finally { callerJob.complete() }
         assertEquals(failure::class.java, thrown?.javaClass)
         assertEquals(failure.message, thrown?.message)
-        if (failReading) verify(configuration, never()).restoreBackup("source-config", "password", targetId)
+        if (failReading) verify(configuration, never()).restorePreparedBackup(prepared, targetId)
         val rollbackId = if (created) previousId else targetId
         inOrder(reading, configuration, resolver).apply {
             verify(reading).restoreCurrentAccount(source, targetId)
-            if (!failReading) verify(configuration).restoreBackup("source-config", "password", targetId)
+            if (!failReading) verify(configuration).restorePreparedBackup(prepared, targetId)
             if (created) verify(resolver).switchTo(previousId)
             verify(reading).replaceCurrentAccount(rollback, rollbackId)
             verify(configuration).restoreBackup(eq("rollback-config"), any(), eq(rollbackId))

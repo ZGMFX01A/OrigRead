@@ -16,6 +16,7 @@ import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filterNotNull
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -53,6 +54,9 @@ suspend fun DataStore<Preferences>.put(dataStoreKeys: String, value: Any) {
                 else -> throw IllegalArgumentException("Unsupported type")
             }
         }
+    }
+    if (dataStoreKeys !in ignorePreferencesOnConfigurationBackup) {
+        ConfigurationChangeNotifier.notifyChanged("pref:$dataStoreKeys")
     }
 }
 

@@ -3,6 +3,7 @@ package me.ash.reader.domain.service
 import kotlinx.coroutines.CancellationException
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.feed.SourceType
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.ofFeedStreamIdToId
 import me.ash.reader.infrastructure.source.SourceUrlNormalizer
 import me.ash.reader.ui.ext.spacerDollar
@@ -43,7 +44,7 @@ internal suspend fun GoogleReaderRssService.saveGoogleReaderSubscription(request
         } catch (error: Exception) {
             // 远端可能已经创建；明确告知部分完成，下一次提交会复用远端来源而非再次 quickAdd。
             throw java.io.IOException("远端来源已存在，但分类或本地保存未完成；重试会继续完成：${error.message}", error)
-        }
+        }.also { ConfigurationChangeNotifier.notifyChanged("feed_added") }
     }
 
 /** 远端文章身份由服务器提供，首次订阅仅保存服务器确认的来源信息。 */

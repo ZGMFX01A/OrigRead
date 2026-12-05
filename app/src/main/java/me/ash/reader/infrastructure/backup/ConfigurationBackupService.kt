@@ -5,6 +5,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -15,6 +17,7 @@ import me.ash.reader.domain.repository.GroupDao
 import me.ash.reader.domain.repository.AccountDao
 import me.ash.reader.domain.service.AccountService
 import me.ash.reader.infrastructure.ai.AiSettingsRepository
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.filter.ArticleFilterRepository
 import me.ash.reader.infrastructure.json.JsonRuleRepository
 import me.ash.reader.infrastructure.rsshub.RssHubSettingsRepository
@@ -22,6 +25,9 @@ import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionRepository
 import me.ash.reader.infrastructure.translation.TranslationSettingsRepository
 import me.ash.reader.infrastructure.website.WebsiteParsePreferenceRepository
 import me.ash.reader.infrastructure.website.WebsiteRuleRepository
+
+// 跨服务恢复先持有这把锁，再调用各自的恢复服务；WebDAV 捕获配置时等整个恢复结束。
+internal val configurationTransferMutex = Mutex()
 
 /**
  * 负责完整用户配置的可移植备份和恢复。
@@ -51,9 +57,16 @@ class ConfigurationBackupService @Inject constructor(
         encodeDefaults = true
     }
 
+    // 已排队的导出也必须等恢复或回滚结束，不能读取中间状态。
+    private val configurationMutex = Mutex()
+
     /** 账户与订阅在入口捕获，凭据仅按用户选择进入加密字段。 */
     suspend fun exportBackup(includeSecrets: Boolean, password: String = ""): String =
-        exportAccountBackup(includeSecrets, password, accountService.getCurrentAccountId())
+        exportBackup(accountService.getCurrentAccountId(), includeSecrets, password)
+
+    /** 支持后台和远端备份显式指定账户，不依赖界面当前账户。 */
+    suspend fun exportBackup(accountId: Int, includeSecrets: Boolean = false, password: String = ""): String =
+        configurationMutex.withLock { exportAccountBackup(includeSecrets, password, accountId) }
 
     private suspend fun exportAccountBackup(includeSecrets: Boolean, password: String, accountId: Int): String {
         if (includeSecrets) require(password.length >= 6) { "备份密码至少需要 6 个字符" }
@@ -82,30 +95,43 @@ class ConfigurationBackupService @Inject constructor(
      * 所有输入会先完整校验，再创建只驻留内存的回滚点；任一仓库写入失败都会尽力恢复 Secret、偏好、规则及
      * 恢复前精确的 Group/Feed，避免跨 Room/SharedPreferences/Keystore 的“半恢复”状态。
      */
-    suspend fun restoreBackup(content: String, password: String = "", targetAccountId: Int? = null): ConfigurationRestoreResult {
-        val prepared = prepareRestore(content, password)
-        val accountId = targetAccountId ?: accountService.getCurrentAccountId()
-        val rollbackPassword = java.util.UUID.randomUUID().toString()
-        val rollback = ConfigurationRestoreRollbackSnapshot(
-            accountId = accountId,
-            groups = groupDao.queryAll(accountId),
-            feeds = feedDao.queryAll(accountId),
-            configurationBackupJson = exportAccountBackup(true, rollbackPassword, accountId),
-            jsonRulesSnapshot = jsonRuleRepository.exportBackup(),
-            password = rollbackPassword,
-        )
-        return try {
-            applyPreparedRestore(prepared, targetAccountId = accountId)
-        } catch (restoreError: Throwable) {
-            // 原恢复可能由取消触发；补偿必须脱离已取消上下文完整跑完，再把原异常（含 CancellationException）交还上层。
-            withContext(NonCancellable) {
-                runCatching {
-                    val rollbackPrepared = prepareRestore(rollback.configurationBackupJson, rollback.password)
-                    applyPreparedRestore(rollbackPrepared, rollback.jsonRulesSnapshot, accountId)
-                    restoreTargetRoomRollbackSnapshot(rollback)
-                }.exceptionOrNull()?.let(restoreError::addSuppressed)
+    suspend fun restoreBackup(
+        content: String,
+        password: String = "",
+        targetAccountId: Int? = null,
+    ): ConfigurationRestoreResult = restorePreparedBackup(validateRestoreInput(content, password), targetAccountId)
+
+    internal fun validateRestoreInput(content: String, password: String): PreparedConfigurationRestore =
+        prepareRestore(content, password)
+
+    internal suspend fun restorePreparedBackup(
+        prepared: PreparedConfigurationRestore,
+        targetAccountId: Int?,
+    ): ConfigurationRestoreResult = configurationMutex.withLock {
+        ConfigurationChangeNotifier.suppressWhile {
+            val accountId = targetAccountId ?: accountService.getCurrentAccountId()
+            val rollbackPassword = java.util.UUID.randomUUID().toString()
+            val rollback = ConfigurationRestoreRollbackSnapshot(
+                accountId = accountId,
+                groups = groupDao.queryAll(accountId),
+                feeds = feedDao.queryAll(accountId),
+                configurationBackupJson = exportAccountBackup(true, rollbackPassword, accountId),
+                jsonRulesSnapshot = jsonRuleRepository.exportBackup(),
+                password = rollbackPassword,
+            )
+            try {
+                applyPreparedRestore(prepared, targetAccountId = accountId)
+            } catch (restoreError: Throwable) {
+                // 原恢复可能由取消触发；补偿必须脱离已取消上下文完整跑完，再把原异常（含 CancellationException）交还上层。
+                withContext(NonCancellable) {
+                    runCatching {
+                        val rollbackPrepared = prepareRestore(rollback.configurationBackupJson, rollback.password)
+                        applyPreparedRestore(rollbackPrepared, rollback.jsonRulesSnapshot, accountId)
+                        restoreTargetRoomRollbackSnapshot(rollback)
+                    }.exceptionOrNull()?.let(restoreError::addSuppressed)
+                }
+                throw restoreError
             }
-            throw restoreError
         }
     }
 

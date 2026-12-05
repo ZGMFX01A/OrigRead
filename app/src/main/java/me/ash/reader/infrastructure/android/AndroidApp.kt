@@ -21,6 +21,8 @@ import me.ash.reader.domain.service.AppService
 import me.ash.reader.domain.service.LocalRssService
 import me.ash.reader.domain.service.OpmlService
 import me.ash.reader.domain.service.RssService
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
+import me.ash.reader.infrastructure.backup.webdav.WebDavAutoBackupScheduler
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.di.IODispatcher
@@ -55,6 +57,8 @@ class AndroidApp : Application(), Configuration.Provider {
     @Inject lateinit var workerFactory: HiltWorkerFactory
 
     @Inject lateinit var workManager: WorkManager
+
+    @Inject lateinit var webDavAutoBackupScheduler: WebDavAutoBackupScheduler
 
     @Inject lateinit var networkDataSource: NetworkDataSource
 
@@ -100,6 +104,7 @@ class AndroidApp : Application(), Configuration.Provider {
      */
     override fun onCreate() {
         super.onCreate()
+        ConfigurationChangeNotifier.setListener(webDavAutoBackupScheduler::onConfigurationChanged)
         CrashHandler(this)
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())

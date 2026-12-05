@@ -4,6 +4,7 @@ import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import org.json.JSONObject
 
 data class RssHubSubscriptionDescriptor(
@@ -32,13 +33,23 @@ class RssHubSubscriptionRepository @Inject constructor(
     }
 
     fun record(feedId: String, descriptor: RssHubSubscriptionDescriptor) {
+        if (writeDescriptor(feedId, descriptor)) ConfigurationChangeNotifier.notifyChanged("rsshub_subscription")
+    }
+
+    /** 文章同步期间更换解析实例，不视为用户编辑。 */
+    internal fun recordResolvedSubscription(feedId: String, descriptor: RssHubSubscriptionDescriptor) {
+        writeDescriptor(feedId, descriptor)
+    }
+
+    private fun writeDescriptor(feedId: String, descriptor: RssHubSubscriptionDescriptor): Boolean {
         val originalInput = descriptor.originalInput.trim()
-        if (feedId.isBlank() || originalInput.isBlank()) return
+        if (feedId.isBlank() || originalInput.isBlank()) return false
         val normalized = descriptor.copy(originalInput = originalInput)
         preferences.edit()
             .putString(KEY_PREFIX + feedId, originalInput)
             .putString(DESCRIPTOR_PREFIX + feedId, encode(normalized))
             .apply()
+        return true
     }
 
     fun descriptor(feedId: String): RssHubSubscriptionDescriptor? {
@@ -53,10 +64,12 @@ class RssHubSubscriptionRepository @Inject constructor(
         descriptor(feedId)?.originalInput
 
     fun remove(feedId: String) {
+        if (!preferences.contains(KEY_PREFIX + feedId) && !preferences.contains(DESCRIPTOR_PREFIX + feedId)) return
         preferences.edit()
             .remove(KEY_PREFIX + feedId)
             .remove(DESCRIPTOR_PREFIX + feedId)
             .apply()
+        ConfigurationChangeNotifier.notifyChanged("rsshub_subscription")
     }
 
     /** 导出指定账户订阅所对应的原始页面 URL。 */

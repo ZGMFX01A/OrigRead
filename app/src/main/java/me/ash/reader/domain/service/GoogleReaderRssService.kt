@@ -22,6 +22,7 @@ import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
 import me.ash.reader.infrastructure.android.NotificationHelper
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.di.DefaultDispatcher
 import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.di.MainDispatcher
@@ -138,6 +139,7 @@ constructor(
             )
         val id = accountId.spacerDollar(newGroupName.ofCategoryIdToStreamId())
         groupDao.insert(Group(id = id, name = newGroupName, accountId = accountId))
+        ConfigurationChangeNotifier.notifyChanged("group_added")
         return id
     }
 

@@ -131,7 +131,7 @@ private class ThinkStreamSplitter {
 
 /** 将 Base URL 或完整接口地址统一转换为 Chat Completions 地址。 */
 internal fun resolveChatCompletionsEndpoint(endpoint: String): String {
-    val url = endpoint.trim().trimEnd('/').toHttpUrlOrNull()
+    val url = endpoint.trim().toHttpUrlOrNull()
         ?: throw AiException(AiErrorCode.INVALID_REQUEST, "AI 服务地址无效")
     val path = url.encodedPath.trimEnd('/')
     val resolvedPath =
@@ -153,7 +153,7 @@ internal fun resolveChatCompletionsEndpoint(endpoint: String): String {
  * - https://api.deepseek.com/chat/completions -> https://api.deepseek.com/models
  */
 internal fun resolveModelsEndpoint(endpoint: String): String {
-    val url = endpoint.trim().trimEnd('/').toHttpUrlOrNull()
+    val url = endpoint.trim().toHttpUrlOrNull()
         ?: throw AiException(AiErrorCode.INVALID_REQUEST, "AI 服务地址无效")
     val path = url.encodedPath.trimEnd('/')
     val resolvedPath =

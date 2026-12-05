@@ -8,6 +8,7 @@ import me.ash.reader.domain.model.article.ArchivedArticle
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.feed.SourceType
 import me.ash.reader.domain.repository.ArticleDao
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.preference.KeepArchivedPreference
 import me.ash.reader.ui.ext.decodeHTML
 import me.ash.reader.ui.ext.spacerDollar
@@ -52,6 +53,7 @@ internal suspend fun AbstractRssRepository.subscribeInitialRss(request: Subscrip
         }
         feedStore.insert(feed)
         articleStore.insertList(articles.map { it.copy(feedId = feed.id) })
+        ConfigurationChangeNotifier.notifyChanged("feed_added")
     }
 
 /** 已读且未收藏文章按指定账户清理，链接与稳定身份在删除前共同归档。 */

@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.website
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.security.SafeRegexGuard
 import me.ash.reader.infrastructure.storage.AtomicJsonFileStore
 import android.content.Context
@@ -35,6 +36,7 @@ class WebsiteRuleRepository @Inject constructor(
         val rule = listRules().firstOrNull { it.id == ruleId }
             ?: error("未找到规则：$ruleId")
         saveCustomRule(rule.copy(enabled = enabled))
+        if (ruleId !in BUILT_IN_RULE_IDS) ConfigurationChangeNotifier.notifyChanged("website_rules")
     }
 
     /** 删除用户规则；内置规则会通过禁用覆盖实现“删除”效果。 */
@@ -51,6 +53,7 @@ class WebsiteRuleRepository @Inject constructor(
             removed -> writeCustomRules(customRules)
             else -> error("未找到规则：$ruleId")
         }
+        if (ruleId !in BUILT_IN_RULE_IDS) ConfigurationChangeNotifier.notifyChanged("website_rules")
     }
 
     /** 导出用户规则；内置规则只属于当前应用，不进入分享或备份文件。 */
@@ -132,6 +135,7 @@ class WebsiteRuleRepository @Inject constructor(
         val incoming = json.decodeFromString<WebsiteRuleBundle>(content)
         require(incoming.schemaVersion == 1) { "不支持的规则版本：${incoming.schemaVersion}" }
         val userRules = incoming.rules.filterNot { it.id in BUILT_IN_RULE_IDS }
+        if (userRules.isEmpty()) return 0
         userRules.forEach(::validateRule)
 
         val incomingAiHosts = userRules
@@ -149,6 +153,7 @@ class WebsiteRuleRepository @Inject constructor(
             .values
             .toList()
         writeCustomRules(merged)
+        ConfigurationChangeNotifier.notifyChanged("website_rules")
         return userRules.size
     }
 
@@ -187,6 +192,7 @@ class WebsiteRuleRepository @Inject constructor(
                 hostsOverlap(existingRule.hosts, rule.hosts)
         }
         writeCustomRules((existing + rule).associateBy { it.id }.values.toList())
+        ConfigurationChangeNotifier.notifyChanged("website_rules")
     }
 
     @Synchronized

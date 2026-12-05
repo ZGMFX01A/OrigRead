@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.json
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.storage.AtomicJsonFileStore
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -34,9 +35,15 @@ class JsonRuleRepository @Inject constructor(
     fun findRulesForEndpoint(endpointUrl: String): List<JsonRule> =
         findRules(endpointUrl).filter { requestEndpoint(endpointUrl, it) == endpointUrl }
 
-    /** 在来源入库前持久化成功规则，文件写入失败必须阻止订阅被报告成功。 */
     @Synchronized
     fun bindSubscription(feedId: String, sourcePageUrl: String, result: JsonSourceProbeResult) {
+        writeSubscriptionBinding(feedId, sourcePageUrl, result)
+        ConfigurationChangeNotifier.notifyChanged("json_subscription")
+    }
+
+    /** 同步补全旧绑定或复合订阅操作的内部写入，由用户操作的最终提交负责通知。 */
+    @Synchronized
+    internal fun writeSubscriptionBinding(feedId: String, sourcePageUrl: String, result: JsonSourceProbeResult) {
         require(feedId.isNotBlank()) { "JSON 来源 ID 不能为空" }
         validateRule(result.rule)
         val bundle = loadBundle()
@@ -271,6 +278,7 @@ class JsonRuleRepository @Inject constructor(
     @Synchronized
     private fun writeRules(rules: List<JsonRule>) {
         writeBundle(loadBundle().copy(rules = rules))
+        ConfigurationChangeNotifier.notifyChanged("json_rules")
     }
 
     /** 规则和绑定写入同一个原子文件，避免中断留下截断 JSON。 */

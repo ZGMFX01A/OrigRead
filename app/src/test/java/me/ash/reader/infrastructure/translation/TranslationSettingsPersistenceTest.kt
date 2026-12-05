@@ -2,6 +2,7 @@ package me.ash.reader.infrastructure.translation
 
 import me.ash.reader.infrastructure.storage.SettingsTestEnvironment
 import me.ash.reader.infrastructure.storage.concurrently
+import me.ash.reader.infrastructure.storage.testSecretStore
 import org.junit.Assert.*
 import org.junit.Test
 import org.mockito.kotlin.*
@@ -48,6 +49,35 @@ class TranslationSettingsPersistenceTest {
         assertEquals(before, env.values)
         verifyNoInteractions(secrets)
     }
+    @Test fun secretlessRestoreRetainsKeysOnlyForUnchangedEndpointAndRegion() {
+        val repository = TranslationSettingsRepository(SettingsTestEnvironment().context, testSecretStore())
+        val type = TranslationProviderType.MICROSOFT
+        val settings = repository.current()
+        val provider = settings.provider(type).copy(endpoint = "https://example.com/translate", region = "eastasia")
+        fun restore(value: TranslationProviderSettings, key: String? = null) {
+            repository.restoreBackup(
+                settings.copy(providers = settings.providers + (type to value)),
+                key?.let { mapOf(type to it) }.orEmpty(),
+                replaceSecrets = key != null,
+            )
+        }
+        restore(provider, "original")
+        restore(provider.copy(endpoint = " HTTPS://EXAMPLE.COM/translate/ "))
+        assertEquals("original", repository.getApiKey(type))
+        restore(provider.copy(endpoint = "https://other.example/translate"))
+        assertEquals("", repository.getApiKey(type))
+
+        val queryEndpoint = provider.copy(endpoint = "https://example.com/translate?tenant=regional/")
+        restore(queryEndpoint, "query-key")
+        assertEquals(queryEndpoint.endpoint, repository.runtimeConfig(type).endpoint)
+        restore(queryEndpoint.copy(endpoint = "https://example.com/translate?tenant=regional"))
+        assertEquals("", repository.getApiKey(type))
+
+        restore(provider, "restored")
+        restore(provider.copy(region = "westus"))
+        assertEquals("", repository.getApiKey(type))
+    }
+
     @Test fun `corrupt stored target fails before default target can overwrite it`() {
         listOf("{broken", "   ").forEach { raw ->
             val env = SettingsTestEnvironment(mapOf("default_target" to raw))

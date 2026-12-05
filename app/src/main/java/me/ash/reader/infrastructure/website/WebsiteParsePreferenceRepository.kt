@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.website
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.storage.AtomicJsonFileStore
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -117,6 +118,7 @@ class WebsiteParsePreferenceRepository @Inject constructor(
                 preferredRuleName = ruleName,
             )
         )
+        ConfigurationChangeNotifier.notifyChanged("website_parse_preferences")
     }
 
     /** 设置来源级动态渲染开关；旧配置默认关闭，不影响现有静态来源。 */
@@ -124,6 +126,7 @@ class WebsiteParsePreferenceRepository @Inject constructor(
     fun setDynamicRenderingEnabled(feedId: String, enabled: Boolean) {
         val current = get(feedId) ?: WebsiteParsePreference(feedId = feedId)
         save(current.copy(dynamicRenderingEnabled = enabled))
+        ConfigurationChangeNotifier.notifyChanged("website_parse_preferences")
     }
 
     /** 保存来源级自动 DOM 规则，不加入用户手动规则列表。 */

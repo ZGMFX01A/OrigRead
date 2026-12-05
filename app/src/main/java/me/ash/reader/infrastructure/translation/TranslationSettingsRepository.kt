@@ -1,5 +1,8 @@
 package me.ash.reader.infrastructure.translation
 
+import me.ash.reader.infrastructure.backup.sameBackupEndpoint
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
+import me.ash.reader.infrastructure.net.trimEndpointPathSlashes
 import me.ash.reader.infrastructure.storage.storedEnum
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -63,18 +66,21 @@ class TranslationSettingsRepository @Inject constructor(
             .putString(KEY_DEFAULT_PROVIDER, nextProvider.name)
             .apply()
         _settings.value = current.copy(defaultProvider = nextProvider, defaultTarget = target)
+        ConfigurationChangeNotifier.notifyChanged("translation_settings")
     }
 
     @Synchronized
     fun setTargetLanguage(value: String) {
         preferences.edit().putString(KEY_TARGET_LANGUAGE, value).apply()
         _settings.value = _settings.value.copy(targetLanguage = value)
+        ConfigurationChangeNotifier.notifyChanged("translation_settings")
     }
 
     @Synchronized
     fun setDisplayMode(mode: TranslationDisplayMode) {
         preferences.edit().putString(KEY_DISPLAY_MODE, mode.name).apply()
         _settings.value = _settings.value.copy(displayMode = mode)
+        ConfigurationChangeNotifier.notifyChanged("translation_settings")
     }
 
     @Synchronized
@@ -113,6 +119,7 @@ class TranslationSettingsRepository @Inject constructor(
             )
         persistSettings(next)
         _settings.value = next
+        ConfigurationChangeNotifier.notifyChanged("translation_settings")
     }
 
     @Synchronized
@@ -163,11 +170,12 @@ class TranslationSettingsRepository @Inject constructor(
         val defaults = TranslationSettings()
         persistSettings(defaults, clear = true)
         _settings.value = defaults
+        ConfigurationChangeNotifier.notifyChanged("translation_settings")
     }
 
     /**
      * 从完整配置备份恢复翻译设置。
-     * 仅当备份确实携带并成功解密了凭据时才替换现有 API Key，避免无密钥备份清空当前设备凭据。
+     * 无密钥备份只为地址和区域未变的服务保留本机 API Key。
      */
     @Synchronized
     fun restoreBackup(
@@ -209,6 +217,15 @@ class TranslationSettingsRepository @Inject constructor(
                 val value = apiKeys[type].orEmpty()
                 if (value.isBlank()) secretStore.remove(secretKey(type)) else secretStore.put(secretKey(type), value)
             }
+        } else {
+            val previous = current()
+            TranslationProviderType.entries.forEach { type ->
+                val old = previous.provider(type)
+                val incoming = normalized.provider(type)
+                if (old.region.trim() != incoming.region.trim() || !sameBackupEndpoint(normalizeEndpoint(old.endpoint), normalizeEndpoint(incoming.endpoint))) {
+                    secretStore.remove(secretKey(type))
+                }
+            }
         }
         persistSettings(normalized, clear = true)
         _settings.value = normalized
@@ -231,6 +248,7 @@ class TranslationSettingsRepository @Inject constructor(
         val next = current.copy(providers = current.providers + (type to transform(current.provider(type))))
         persistSettings(next)
         _settings.value = next
+        ConfigurationChangeNotifier.notifyChanged("translation_settings")
     }
 
     @Synchronized
@@ -302,9 +320,9 @@ class TranslationSettingsRepository @Inject constructor(
 
     @Synchronized
     private fun normalizeEndpoint(value: String): String {
-        val trimmed = value.trim().trimEnd('/')
+        val trimmed = value.trimEndpointPathSlashes()
         if (trimmed.isBlank()) return ""
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+        return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             trimmed
         } else {
             "https://$trimmed"

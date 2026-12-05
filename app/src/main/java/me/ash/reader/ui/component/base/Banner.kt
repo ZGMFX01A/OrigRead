@@ -44,6 +44,7 @@ fun Banner(
     backgroundColor: Color = MaterialTheme.colorScheme.primaryFixed,
     icon: ImageVector? = null,
     action: (@Composable () -> Unit)? = null,
+    descMaxLines: Int = 1,
     onClick: () -> Unit = {},
 ) {
     Banner(
@@ -64,6 +65,7 @@ fun Banner(
             }
         },
         action = action,
+        descMaxLines = descMaxLines,
         onClick = onClick
     )
 }
@@ -78,6 +80,7 @@ fun Banner(
     contentColor: Color = MaterialTheme.colorScheme.contentColorFor(backgroundColor),
     icon: (@Composable () -> Unit)? = null,
     action: (@Composable () -> Unit)? = null,
+    descMaxLines: Int = 1,
     onClick: () -> Unit = {},
 ) {
     val view = LocalView.current
@@ -120,7 +123,7 @@ fun Banner(
                         text = it,
                         style = MaterialTheme.typography.bodyMedium,
                         color = contentColor.copy(alpha = .7f),
-                        maxLines = 1,
+                        maxLines = descMaxLines,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

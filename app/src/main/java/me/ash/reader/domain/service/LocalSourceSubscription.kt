@@ -3,6 +3,7 @@ package me.ash.reader.domain.service
 import java.util.UUID
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.feed.SourceType
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.rss.RssHttpCache
 import me.ash.reader.ui.ext.decodeHTML
 import me.ash.reader.ui.ext.spacerDollar
@@ -22,6 +23,7 @@ internal suspend fun LocalRssService.saveSourceSubscription(request: Subscriptio
         val cache = request.initialHttpCache(feed)
         if (cache == null) localSubscriptionDao.insertFeedWithArticles(feed, filtered)
         else localSubscriptionDao.insertFeedArticlesAndCache(feed, filtered, cache)
+        ConfigurationChangeNotifier.notifyChanged("feed_added")
         SubscriptionResult(feed.id, created = true)
     }
 

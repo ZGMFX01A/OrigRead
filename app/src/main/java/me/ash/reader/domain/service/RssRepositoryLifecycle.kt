@@ -40,21 +40,22 @@ internal fun AbstractRssRepository.initializeSync(account: Account) {
 
 
 /** 同步移除孤儿分组只访问实体所属账户，保留含收藏来源。 */
-internal suspend fun AbstractRssRepository.deleteStoredGroup(group: Group, onlyDeleteNoStarred: Boolean? = false) {
+internal suspend fun AbstractRssRepository.deleteStoredGroup(group: Group, onlyDeleteNoStarred: Boolean? = false): Boolean {
         val accountId = group.accountId
         if (
             onlyDeleteNoStarred == true &&
                 articleStore.countByGroupIdWhenIsStarred(accountId, group.id, true) > 0
         ) {
-            return
+            return false
         }
         deleteArticles(group = group, includeStarred = true)
         feedStore.deleteByGroupId(accountId, group.id)
         groupStore.delete(group)
+        return true
     }
 
 /** 同步移除孤儿来源沿用收藏保留条件，避免切换账户影响判断。 */
-internal suspend fun AbstractRssRepository.deleteStoredFeed(feed: Feed, onlyDeleteNoStarred: Boolean? = false) {
+internal suspend fun AbstractRssRepository.deleteStoredFeed(feed: Feed, onlyDeleteNoStarred: Boolean? = false): Boolean {
         if (
             onlyDeleteNoStarred == true &&
                 articleStore.countByFeedIdWhenIsStarred(
@@ -63,10 +64,11 @@ internal suspend fun AbstractRssRepository.deleteStoredFeed(feed: Feed, onlyDele
                     true,
                 ) > 0
         ) {
-            return
+            return false
         }
         deleteArticles(feed = feed, includeStarred = true)
         feedStore.delete(feed)
+        return true
     }
 
 /** 分组或来源删除使用实体账户，不能依赖当前界面账户。 */
