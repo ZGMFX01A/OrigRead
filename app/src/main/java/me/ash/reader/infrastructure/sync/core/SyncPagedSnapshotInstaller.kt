@@ -184,7 +184,9 @@ class SyncPagedSnapshotInstaller @Inject constructor(
         val filter = SyncPagedSnapshotStore.RecordFilter(options.manifest.snapshotBundleId, kind = "ENTITY", entityType = "article")
         for (record in store.records(filter)) {
             SyncSnapshotCancellation.checkpoint()
-            reader.materializeAttachment(SyncPagedReaderRestore.Options(options.accountId, options.manifest.syncSpaceId, record.value, options.now))
+            // 原 ENTITY 可能仍含较早哈希；断点重入也必须按同一根的字段证据重建最终正文。
+            val selected = aliasProjection.articleAttachment(SyncPagedAliasProjection.Options(options.manifest, record))
+            reader.materializeAttachment(SyncPagedReaderRestore.Options(options.accountId, options.manifest.syncSpaceId, selected.value, options.now))
         }
     }
 

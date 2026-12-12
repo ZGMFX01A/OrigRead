@@ -2,11 +2,13 @@ package me.ash.reader.infrastructure.rss
 
 import androidx.annotation.CheckResult
 import javax.inject.Inject
+import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import me.ash.reader.domain.model.article.Article
 import me.ash.reader.infrastructure.content.FullContentCacheException
 import me.ash.reader.infrastructure.content.FullContentException
@@ -14,15 +16,15 @@ import me.ash.reader.infrastructure.content.FullContentFailureReason
 import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
-import me.ash.reader.infrastructure.sync.core.SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
+import me.ash.reader.infrastructure.sync.core.SyncArticleBodySelection
 import me.ash.reader.infrastructure.sync.core.SyncBlobAvailabilityState
 import me.ash.reader.infrastructure.sync.core.SyncBlobStateService
+import me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext
 import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
-import me.ash.reader.infrastructure.sync.core.SyncLocalEvictionService
-import me.ash.reader.infrastructure.sync.core.SyncReplicationLane
-import me.ash.reader.infrastructure.sync.identity.SyncEntityType
+import me.ash.reader.infrastructure.sync.core.SyncOperationCanonicalizer
 import timber.log.Timber
 
+@Singleton
 class ReaderCacheHelper @Inject constructor(
     private val contentCache: ReaderContentCache,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
@@ -30,17 +32,17 @@ class ReaderCacheHelper @Inject constructor(
     private val syncMutations: LibrarySyncMutationCapture,
     private val database: AndroidDatabase,
     private val syncBlobStore: SyncLocalBlobStore,
-    private val localEviction: SyncLocalEvictionService,
+    private val bodySelection: SyncArticleBodySelection,
 ) {
     private val blobState = SyncBlobStateService(database)
 
     /** 严格写入入口：只有原子发布完成才算缓存成功，存储异常继续传播。 */
     suspend fun writeContentToCache(content: String, article: Article) =
-        syncMutations.captureArticleFullContent(article.accountId, article.id, content) {
+        syncMutations.captureArticleFullContent(LibrarySyncMutationCapture.ArticleContent(article.accountId, article.id, content)) {
             contentCache.write(content, article)
         }
 
-    /** 回放只写本地缓存，不重新分配操作序号。 */
+    /** 回放调用方已持投影屏障或旧单包 Room 写事务；这里仅取文件锁，不能逆序再取投影锁。 */
     suspend fun writeContentToCacheFromSync(accountId: Int, content: String, articleId: String): Boolean {
         contentCache.write(content, articleId, accountId)
         return true
@@ -60,24 +62,50 @@ class ReaderCacheHelper @Inject constructor(
         }
     }
 
-    /** 缓存缺失保持未命中语义；真实存储失败与取消分别交回上层。 */
+    /** 用户读取与缺失回填共用同一投影顺序，不能在检查驱逐与发布缓存之间插入删除。 */
     @CheckResult
-    suspend fun readFullContent(article: Article): Result<String> {
+    suspend fun readFullContent(article: Article): Result<String> = database.syncProjectionMutex.withLock {
         val result = readFullContentForAccount(article.accountId, article.id)
-        if (result.exceptionOrNull() !is ReaderCacheMissException) return result
-        return restoreSyncedFullContent(article.accountId, article.id) ?: result
+        if (result.exceptionOrNull() !is ReaderCacheMissException) return@withLock result
+        try {
+            restoreSyncedFullContent(article.accountId, article.id) ?: result
+        } catch (cancelled: CancellationException) {
+            // 用户取消不得转为可重试的缓存失败。
+            throw cancelled
+        } catch (failure: Exception) {
+            // 本机元数据、校验或写盘失败都要交给阅读页展示，不能按普通未命中重新抓取来源。
+            Result.failure(failure)
+        }
     }
 
-    /** 快照在固定视图中仅读取本地已发布的缓存，不触发恢复或回写。 */
+    /** 快照可在既有屏障内只读缓存，不重入投影锁；冻结转换必须使用同一份冻结库的驱逐事实。 */
     suspend fun readFullContentForAccount(accountId: Int, articleId: String): Result<String> {
         return try {
-            Result.success(contentCache.read(articleId, accountId))
+            val content = contentCache.read(articleId, accountId)
+            val source = SyncFrozenSourceContext.database(database)
+            if (source.syncBlobDao().isArticleBodyEvicted(accountId, articleId)) {
+                throw ReaderCacheMissException("全文已在本机清除：account=$accountId article=$articleId")
+            }
+            if (staleBody(accountId, articleId, content)) {
+                throw ReaderCacheMissException("当前正文尚未物化：account=$accountId article=$articleId")
+            }
+            Result.success(content)
         } catch (error: CancellationException) {
             // 切换文章或取消 Worker 必须终止上层请求。
             throw error
         } catch (error: Exception) {
             // 未命中由抓取入口处理，存储故障保留具体异常类型。
             Result.failure(error)
+        }
+    }
+
+    /** 同一 hash 下可能只有一篇失败；其余已写完的文章仍可读，快照也不得把旧文件当作当前正文。 */
+    private suspend fun staleBody(accountId: Int, articleId: String, content: String): Boolean {
+        val dao = SyncFrozenSourceContext.database(database).syncBlobDao()
+        if (!dao.pendingArticleBody(accountId, null)) return false
+        return withContext(ioDispatcher) {
+            val hash = bodySelection.activeHash(accountId, articleId) ?: return@withContext false
+            dao.pendingArticleBody(accountId, hash) && SyncOperationCanonicalizer.sha256Hex(content) != hash
         }
     }
 
@@ -139,59 +167,22 @@ class ReaderCacheHelper @Inject constructor(
         )
     }
 
-    /**
-     * Recover a synced full-content Blob before falling back to the source URL.
-     *
-     * null means there is no active Sync Blob reference for this article (or the user explicitly
-     * LOCAL_EVICTed it), so normal source fetching may proceed. A failed Result means metadata says
-     * the synced full content exists but its bytes are not ready yet.
-     */
-    private suspend fun restoreSyncedFullContent(
-        accountId: Int,
-        articleId: String,
-    ): Result<String>? {
-        val binding = database.syncRuntimeDao().findBinding(accountId) ?: return null
-        val mapping =
-            database.syncIdentityMappingDao().findByLocalId(
-                binding.syncSpaceId,
-                SyncEntityType.ARTICLE.wireName,
-                articleId,
-            ) ?: return null
-        if (
-            localEviction.isEvicted(
-                binding.syncSpaceId,
-                SyncEntityType.ARTICLE.wireName,
-                mapping.syncId,
-                mapping.generation,
-                SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-            )
-        ) {
-            return null
+    /** 本机主动清除或没有绑定时允许按原策略从来源重新抓取；同步元数据已到但文件缺失则等待补齐。 */
+    private suspend fun restoreSyncedFullContent(accountId: Int, articleId: String): Result<String>? {
+        val hash = withContext(ioDispatcher) { bodySelection.activeHash(accountId, articleId) } ?: return null
+        val manifest = checkNotNull(database.syncBlobDao().findManifest(hash)) {
+            "Synced article body reference has no manifest: $hash"
         }
-        val reference =
-            database.syncBlobDao()
-                .listReferencesForOwner(
-                    binding.syncSpaceId,
-                    SyncReplicationLane.ARTICLE_STATE.wireName,
-                    SyncEntityType.ARTICLE.wireName,
-                    mapping.syncId,
-                    mapping.generation,
-                )
-                .firstOrNull { it.referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND }
-                ?: return null
-        val manifest = database.syncBlobDao().findManifest(reference.hash) ?: return null
-        val bytes = syncBlobStore.readVerified(reference.hash)
+        val bytes = withContext(ioDispatcher) { syncBlobStore.readVerified(hash) }
         if (bytes != null && bytes.size.toLong() == manifest.totalBytes) {
-            blobState.markReadyVerified(reference.hash, bytes.size.toLong())
             val content = bytes.toString(Charsets.UTF_8)
             if (content.isNotBlank()) {
+                // 按需恢复只确认当前文章，不能清掉同一 hash 下其他拥有者未完成的补齐状态。
                 contentCache.write(content, articleId, accountId)
                 return Result.success(content)
             }
         }
-        if (manifest.availabilityState == SyncBlobAvailabilityState.READY.name) {
-            blobState.markMissing(reference.hash)
-        }
+        if (manifest.availabilityState == SyncBlobAvailabilityState.READY.name) blobState.markMissing(hash)
         return Result.failure(
             FullContentException(
                 reason = FullContentFailureReason.SYNC_PENDING,
@@ -200,10 +191,7 @@ class ReaderCacheHelper @Inject constructor(
         )
     }
 
-    /** 归档后仍按被归档文章的账户删除，使用与读写一致的互斥入口。 */
-    suspend fun deleteCacheFor(articleId: String, accountId: Int): Boolean {
-        val deleted = contentCache.delete(articleId, accountId)
-        syncMutations.markArticleFullContentEvicted(accountId, articleId)
-        return deleted
-    }
+    /** 归档和重解析均沿用目标文章的账户；未绑定账户仍只删除本机文件，返回真实删除结果。 */
+    suspend fun deleteCacheFor(articleId: String, accountId: Int): Boolean =
+        syncMutations.evictArticleFullContent(accountId, articleId) { contentCache.delete(articleId, accountId) }
 }

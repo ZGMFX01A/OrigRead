@@ -6,6 +6,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import java.util.Locale
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -1175,192 +1176,132 @@ class LibrarySyncMutationCapture @Inject constructor(
         return result
     }
 
-    /**
-     * Capture downloaded/readability full content as a REHYDRATABLE Blob.
-     *
-     * The Operation carries only the manifest/reference. The large HTML bytes live in the local
-     * content-addressed Blob store and are uploaded separately by the Sync session.
-     */
-    suspend fun <T> captureArticleFullContent(
-        accountId: Int,
-        articleId: String,
-        content: String,
-        mutate: suspend () -> T,
-    ): T {
-        require(content.isNotBlank()) { "Article full content must not be blank" }
-        var context: SyncWritableActorContext? = null
+    data class ArticleContent(val accountId: Int, val articleId: String, val content: String)
 
-        suspend fun attempt(): T =
-            coordinator.withLocalMutation(accountId) { currentContext ->
-                context = currentContext
-                if (currentContext == null) return@withLocalMutation mutate()
-
-                val reference = SyncBlobPayloadCodec.articleFullContentReference(content)
-                localBlobStore.putUtf8Text(reference, content)
-                database.withTransaction {
-                    val mapping = ensureArticleMapping(currentContext, articleId)
-                    blobState.registerManifest(
-                        reference.manifest,
-                        SyncBlobAvailabilityState.READY,
-                    )
-                    blobState.replaceOwnerReference(
-                        syncSpaceId = currentContext.syncSpaceId,
-                        lane = SyncReplicationLane.ARTICLE_STATE.wireName,
-                        ownerEntityType = SyncEntityType.ARTICLE.wireName,
-                        ownerEntitySyncId = mapping.syncId,
-                        ownerEntityGeneration = mapping.generation,
-                        referenceKind = reference.referenceKind,
-                        hash = reference.manifest.hash,
-                    )
-                    localEviction.clearEvicted(
-                        currentContext.syncSpaceId,
-                        SyncEntityType.ARTICLE.wireName,
-                        mapping.syncId,
-                        mapping.generation,
-                        SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-                    )
-
-                    val hashValueJson = JsonPrimitive(reference.manifest.hash).toString()
-                    val previous =
-                        database.syncInboxDao().findFieldVersion(
-                            currentContext.syncSpaceId,
-                            SyncEntityType.ARTICLE.wireName,
-                            mapping.syncId,
-                            SYNC_ARTICLE_FULL_CONTENT_FIELD,
-                        )
-                    if (previous?.valueJson != hashValueJson) {
-                        val payloadJson =
-                            buildJsonObject {
-                                put("field", SYNC_ARTICLE_FULL_CONTENT_FIELD)
-                                put("value", reference.manifest.hash)
-                                put(
-                                    "blobRefs",
-                                    buildJsonArray {
-                                        add(
-                                            json.encodeToJsonElement(
-                                                SyncPayloadBlobRefWire.serializer(),
-                                                reference,
-                                            )
-                                        )
-                                    },
-                                )
-                            }.toString()
-                        val outbox =
-                            allocator.allocate(
-                                dao = database.syncOutboxDao(),
-                                context = currentContext,
-                                lane = SyncReplicationLane.ARTICLE_STATE,
-                                additionalObservedFrontiers =
-                                    database.syncInboxDao()
-                                        .listCoverage(currentContext.syncSpaceId)
-                                        .map {
-                                            SyncAppliedFrontierEntity(
-                                                it.syncSpaceId,
-                                                it.replicationLaneId,
-                                                it.actorIncarnationId,
-                                                it.appliedPrefix,
-                                                it.updatedAt,
-                                            )
-                                        },
-                                draft =
-                                    SyncOutboxDraft(
-                                        entityType = SyncEntityType.ARTICLE.wireName,
-                                        entitySyncId = mapping.syncId,
-                                        entityGeneration = mapping.generation,
-                                        mutationType = SyncMutationType.FIELD_SET,
-                                        payloadJson = payloadJson,
-                                        observedEntityVersionJson =
-                                            buildJsonObject {
-                                                previous?.let {
-                                                    put(SYNC_ARTICLE_FULL_CONTENT_FIELD, it.versionToken)
-                                                }
-                                            }.toString(),
-                                    ),
-                            )
-                        database.syncInboxDao().upsertFieldVersion(
-                            SyncFieldVersionEntity(
-                                syncSpaceId = currentContext.syncSpaceId,
-                                entityType = SyncEntityType.ARTICLE.wireName,
-                                entitySyncId = mapping.syncId,
-                                fieldId = SYNC_ARTICLE_FULL_CONTENT_FIELD,
-                                entityGeneration = mapping.generation,
-                                versionToken =
-                                    SyncVersionToken.operation(
-                                        outbox.actorIncarnationId,
-                                        outbox.replicationLaneId,
-                                        outbox.sequence,
-                                    ),
-                                sourceOperationId =
-                                    SyncOperationCanonicalizer.operationId(
-                                        outbox.syncSpaceId,
-                                        outbox.actorIncarnationId,
-                                        outbox.replicationLaneId,
-                                        outbox.sequence,
-                                    ),
-                                valueJson = hashValueJson,
-                                updatedAt = outbox.createdAt,
-                                causalContextJson = outbox.causalContextJson,
-                                logicalClock = outbox.sequence,
-                            )
-                        )
-                    }
-                    mutate()
-                }
-            }
-
-        val result =
-            try {
-                attempt()
-            } catch (_: SyncActorRollbackDetectedException) {
-                context = coordinator.rotateActor(accountId, "article-full-content-outbox-witness-mismatch")
-                attempt()
-            }
-        if (context != null) SyncBackgroundScheduler.enqueueImmediate(applicationContext)
-        return result
+    /** 只有可写绑定生成 Outbox；暂停、准备和未绑定账户仍能正常保存本机正文。 */
+    suspend fun <T> captureArticleFullContent(input: ArticleContent, mutate: suspend () -> T): T {
+        require(input.content.isNotBlank()) { "Article full content must not be blank" }
+        val result = try {
+            publishArticle(input, mutate)
+        } catch (_: SyncActorRollbackDetectedException) {
+            // 原写者见证回退时沿用既有换代策略，绝不复用旧操作序号。
+            coordinator.rotateActor(input.accountId, "article-full-content-outbox-witness-mismatch")
+            publishArticle(input, mutate)
+        }
+        if (result.second) SyncBackgroundScheduler.enqueueImmediate(applicationContext)
+        return result.first
     }
 
-    /**
-     * Device-local full-content cleanup. This intentionally creates no Outbox/Tombstone.
-     */
+    /** 文件发布和清除驱逐处于同一投影屏障；仅成功的同步捕获需要后续调度。 */
+    private suspend fun <T> publishArticle(input: ArticleContent, mutate: suspend () -> T): Pair<T, Boolean> =
+        coordinator.withLocalMutation(input.accountId) { context ->
+            if (context == null) {
+                val target = currentArticleIdentity(input.accountId, input.articleId)
+                val result = mutate()
+                if (target != null) clearPublishedEviction(target)
+                return@withLocalMutation result to false
+            }
+            val reference = SyncBlobPayloadCodec.articleFullContentReference(input.content)
+            localBlobStore.putUtf8Text(reference, input.content)
+            database.withTransaction {
+                val mapping = ensureArticleMapping(context, input.articleId)
+                captureBodyReference(context, mapping, reference)
+                val result = mutate()
+                clearPublishedEviction(mapping)
+                result to true
+            }
+        }
+
+    /** 清除对象始终是写入开始时的空间、逻辑身份和代次，不随账户切换重新选目标。 */
+    private suspend fun clearPublishedEviction(mapping: SyncIdentityMappingEntity) {
+        localEviction.clearEvicted(mapping.syncSpaceId, mapping.entityType, mapping.syncId,
+            mapping.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
+    }
+
+    /** 文件本体不进入日志；同哈希但不同代次也需为新一代登记独立字段。 */
+    private suspend fun captureBodyReference(
+        context: SyncWritableActorContext,
+        mapping: SyncIdentityMappingEntity,
+        reference: SyncPayloadBlobRefWire,
+    ) {
+        val hash = reference.manifest.hash
+        blobState.registerManifest(reference.manifest, SyncBlobAvailabilityState.READY)
+        blobState.replaceOwnerReference(syncSpaceId = context.syncSpaceId, lane = SyncReplicationLane.ARTICLE_STATE.wireName,
+            ownerEntityType = mapping.entityType, ownerEntitySyncId = mapping.syncId, ownerEntityGeneration = mapping.generation,
+            referenceKind = reference.referenceKind, hash = hash)
+        val previous = database.syncInboxDao().findFieldVersion(context.syncSpaceId, mapping.entityType,
+            mapping.syncId, SYNC_ARTICLE_FULL_CONTENT_FIELD)?.takeIf { it.entityGeneration == mapping.generation }
+        val value = JsonPrimitive(hash).toString()
+        if (previous?.valueJson == value) return
+        val draft = bodyDraft(mapping, reference, previous)
+        val outbox = allocator.allocate(
+            dao = database.syncOutboxDao(), context = context, lane = SyncReplicationLane.ARTICLE_STATE, draft = draft,
+            additionalObservedFrontiers = database.syncInboxDao().listCoverage(context.syncSpaceId).map {
+                SyncAppliedFrontierEntity(it.syncSpaceId, it.replicationLaneId, it.actorIncarnationId, it.appliedPrefix, it.updatedAt)
+            },
+        )
+        database.syncInboxDao().upsertFieldVersion(SyncFieldVersionEntity(
+            syncSpaceId = context.syncSpaceId, entityType = mapping.entityType, entitySyncId = mapping.syncId,
+            fieldId = SYNC_ARTICLE_FULL_CONTENT_FIELD, entityGeneration = mapping.generation,
+            versionToken = SyncVersionToken.operation(outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence),
+            sourceOperationId = SyncOperationCanonicalizer.operationId(outbox.syncSpaceId, outbox.actorIncarnationId,
+                outbox.replicationLaneId, outbox.sequence),
+            valueJson = value, updatedAt = outbox.createdAt, causalContextJson = outbox.causalContextJson, logicalClock = outbox.sequence,
+        ))
+    }
+
+    /** 正文引用与前一版本见证沿用原有线格式。 */
+    private fun bodyDraft(
+        mapping: SyncIdentityMappingEntity,
+        reference: SyncPayloadBlobRefWire,
+        previous: SyncFieldVersionEntity?,
+    ) = SyncOutboxDraft(
+        entityType = mapping.entityType, entitySyncId = mapping.syncId, entityGeneration = mapping.generation,
+        mutationType = SyncMutationType.FIELD_SET,
+        payloadJson = buildJsonObject {
+            put("field", SYNC_ARTICLE_FULL_CONTENT_FIELD)
+            put("value", reference.manifest.hash)
+            put("blobRefs", buildJsonArray { add(json.encodeToJsonElement(SyncPayloadBlobRefWire.serializer(), reference)) })
+        }.toString(),
+        observedEntityVersionJson = buildJsonObject {
+            previous?.let { put(SYNC_ARTICLE_FULL_CONTENT_FIELD, it.versionToken) }
+        }.toString(),
+    )
+
+    /** 捕获暂停时仍须记住写入前的真实绑定和代次，不能清除随后换代文章的标记。 */
+    private suspend fun currentArticleIdentity(accountId: Int, articleId: String): SyncIdentityMappingEntity? {
+        val space = database.syncRuntimeDao().findBinding(accountId)?.syncSpaceId ?: return null
+        return database.syncIdentityMappingDao().findByLocalId(space, SyncEntityType.ARTICLE.wireName, articleId)
+    }
+
+    /** 本机驱逐不产生 Outbox 或墓碑。单独调用时也须和投影按同一个顺序提交。 */
     suspend fun markArticleFullContentEvicted(
         accountId: Int,
         articleId: String,
         now: Long = System.currentTimeMillis(),
-    ) {
-        val binding = database.syncRuntimeDao().findBinding(accountId) ?: return
-        val mapping =
-            database.syncIdentityMappingDao().findByLocalId(
-                binding.syncSpaceId,
-                SyncEntityType.ARTICLE.wireName,
-                articleId,
-            ) ?: return
-        localEviction.markEvicted(
-            binding.syncSpaceId,
-            SyncEntityType.ARTICLE.wireName,
-            mapping.syncId,
-            mapping.generation,
-            SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-            now,
-        )
+    ) = database.syncProjectionMutex.withLock {
+        database.syncBlobDao().evictArticleBody(accountId, articleId, now)
     }
 
+    /** 批量标记由单条语句固定当前绑定及全部代次，避免每篇文章单独提交。 */
     suspend fun markAllArticleFullContentEvicted(
         accountId: Int,
         now: Long = System.currentTimeMillis(),
-    ) {
-        val binding = database.syncRuntimeDao().findBinding(accountId) ?: return
-        database.syncIdentityMappingDao()
-            .findByType(binding.syncSpaceId, SyncEntityType.ARTICLE.wireName)
-            .forEach { mapping ->
-                localEviction.markEvicted(
-                    binding.syncSpaceId,
-                    SyncEntityType.ARTICLE.wireName,
-                    mapping.syncId,
-                    mapping.generation,
-                    SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-                    now,
-                )
-            }
+    ) = database.syncProjectionMutex.withLock {
+        database.syncBlobDao().evictArticleBodies(accountId, now)
+    }
+
+    /**
+     * 先提交驱逐意图，再删缓存；两者都位于投影屏障内，文件 I/O 不占用 Room 写事务。
+     * 已持写事务的旧单包安装要么先完成缓存写入，要么看到标记；删除失败时标记保留并上抛原错误。
+     */
+    internal suspend fun evictArticleFullContent(
+        accountId: Int,
+        articleId: String,
+        remove: suspend () -> Boolean,
+    ): Boolean = database.syncProjectionMutex.withLock {
+        database.syncBlobDao().evictArticleBody(accountId, articleId, System.currentTimeMillis())
+        remove()
     }
 
     private suspend fun ensureArticleMapping(

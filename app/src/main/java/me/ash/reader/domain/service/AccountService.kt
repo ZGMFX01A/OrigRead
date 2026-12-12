@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.stateIn
@@ -40,6 +41,9 @@ import me.ash.reader.ui.ext.getDefaultGroupId
 import me.ash.reader.ui.ext.showToastSuspend
 import me.ash.reader.ui.ext.spacerDollar
 
+// 同一账户切出再切回仍是新的选择，跨异步操作不能仅比较最终 ID。
+internal data class AccountSelection(val accountId: Int?, val generation: Long)
+
 class AccountService
 @Inject
 constructor(
@@ -60,12 +64,12 @@ constructor(
 
     private val accountTypeKey = intPreferencesKey(DataStoreKey.currentAccountType)
     private val accountSwitchMutex = Mutex()
-    private val committedAccountId = MutableStateFlow<Int?>(null)
-    @Volatile private var committedAccountIdValue: Int? = null
+    private val selection = MutableStateFlow(AccountSelection(null, 0L))
+    internal val committedSelection = selection.asStateFlow()
 
     val currentAccountIdFlow =
-        combine(settingsProvider.preferencesFlow, committedAccountId) { prefs, override ->
-            override ?: prefs[accountIdKey]
+        combine(settingsProvider.preferencesFlow, selection) { prefs, override ->
+            override.accountId ?: prefs[accountIdKey]
         }
             .stateIn(scope = coroutineScope, started = SharingStarted.Eagerly, initialValue = null)
 
@@ -89,18 +93,21 @@ constructor(
     }
 
     fun getCurrentAccountId(): Int =
-        committedAccountIdValue ?: currentAccountIdFlow.value ?: runBlocking {
+        selection.value.accountId ?: currentAccountIdFlow.value ?: runBlocking {
             currentAccountIdFlow.first { it != null } as Int
         }
 
     private suspend fun persistCurrentAccount(accountId: Int, accountTypeId: Int) {
         accountSwitchMutex.withLock {
+            val previous = selection.value
+            val changed = (previous.accountId ?: currentAccountIdFlow.value) != accountId
             context.dataStore.edit { preferences ->
                 preferences[accountIdKey] = accountId
                 preferences[accountTypeKey] = accountTypeId
             }
-            committedAccountIdValue = accountId
-            committedAccountId.value = accountId
+            // 同步发布账号与代次，A→B→A 即使被 StateFlow 合流也能使旧探测失效。
+            val generation = if (changed) previous.generation + 1L else previous.generation
+            selection.value = AccountSelection(accountId, generation)
             context.dataStore.data.first {
                 it[accountIdKey] == accountId && it[accountTypeKey] == accountTypeId
             }
@@ -254,7 +261,7 @@ constructor(
         syncRuntimeCoordinator.detachLocalAccount(accountId) {
             accountDao.deleteWithRelatedData(account, articleDao, feedDao, groupDao)
         }
-        val currentId = committedAccountIdValue ?: currentAccountIdFlow.value
+        val currentId = selection.value.accountId ?: currentAccountIdFlow.value
             ?: context.dataStore.data.first()[accountIdKey]
         if (currentId == null || currentId == accountId) {
             accountDao.queryAll().firstOrNull()?.let {

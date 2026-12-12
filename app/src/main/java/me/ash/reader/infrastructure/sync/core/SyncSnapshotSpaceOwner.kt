@@ -32,6 +32,10 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
         return admissions.run(input.space) { execute(input, action) }
     }
 
+    /** 与已排队的安装共享准入顺序，仅读取发布结果或提交尾部状态，不占用作业代次和安装权限。 */
+    internal suspend fun <T> afterPending(space: String, read: suspend () -> T): T =
+        if (current.get() == space) read() else admissions.run(space, read)
+
     /** 真正取得执行权后再检查持久恢复身份，上一代写完终态才会唤醒下一位。 */
     private suspend fun <T> execute(input: Input, action: suspend () -> T): T {
         val generation = claim(input)

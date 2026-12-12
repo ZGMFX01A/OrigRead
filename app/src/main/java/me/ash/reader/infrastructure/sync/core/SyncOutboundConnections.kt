@@ -14,9 +14,7 @@ import okhttp3.OkHttpClient
 
 /** 同一 LAN 身份同时用于历史显示和签名挑战，云端没有预置设备身份。 */
 internal fun SyncEndpointEntity.pairedDeviceId(): String? =
-    endpointId.removePrefix("lan:").takeIf {
-        transport.equals("LAN", true) && it != endpointId && it.isNotBlank()
-    }
+    if (transport.equals("LAN", true)) lanDeviceId(syncSpaceId, endpointId)?.takeIf { it.isNotBlank() } else null
 
 /** suspend 版资源作用域：取消也完成关闭，关闭异常不能覆盖原始错误。 */
 internal suspend fun <T> withSyncRelease(release: suspend () -> Unit, execute: suspend () -> T): T {

@@ -1,0 +1,64 @@
+package me.ash.reader.infrastructure.sync.core
+
+import javax.inject.Inject
+import me.ash.reader.infrastructure.db.AndroidDatabase
+
+/** 预检、分页落库与尾部激活都从同一个 Inbox 读取业务事实。 */
+class SyncSessionInbox @Inject constructor(
+    private val database: AndroidDatabase,
+    private val remote: SyncRemoteApplyCoordinator,
+    private val reconciler: SyncExternalConfigReconciler,
+) {
+    /** 未完成安装先恢复；预检只按本机策略重放，不能因当前 Peer 暂停而丢失本机投影。 */
+    internal suspend fun preflight(peer: SyncSessionPeer, progress: SyncSessionProgressLog) {
+        project(peer, peer.localPolicy, progress)
+        reconciler.reconcile(peer.space)
+    }
+
+    /** 业务失败直接中止，不将失败操作当作待依赖操作。 */
+    internal suspend fun project(peer: SyncSessionPeer, policy: Map<String, String>, progress: SyncSessionProgressLog) {
+        repeat(SYNC_SESSION_BATCHES) {
+            val handler = peer.options.applyHandler
+            val batch = if (handler == null) {
+                remote.applyPendingWithBusinessApplier(peer.space, peer.limit, peer.now, policy)
+            } else {
+                remote.applyPending(peer.space, handler, peer.limit, peer.now, policy)
+            }
+            progress.projected(batch)
+            check(batch.failedOperationIds.isEmpty()) { "Sync business application failed: ${batch.failedOperationIds}" }
+            if (batch.appliedOperationIds.isEmpty()) return
+        }
+    }
+
+    /** 待应用记录可能来自断线前的页面；损坏的持久化操作不可跳过。 */
+    internal suspend fun fetchPending(peer: SyncSessionPeer, view: SyncRemoteWindow, blobs: SyncOperationBlobs) {
+        val batch = pending(peer.space, view.paused, peer.limit).map { SyncOperationWireCodec.decode(it.operationJson) }
+        blobs.fetch(batch)
+    }
+
+    /** 只为实际接纳的操作请求正文；历史拒绝即使重放也不消费。 */
+    internal suspend fun accepted(page: SyncOperationPage) =
+        page.operations.filter { database.syncInboxDao().find(it.operationId)?.state != "REJECTED" }
+
+    /** 按当前域查询，避免无关暂停域阻塞已协商范围。 */
+    private suspend fun pending(space: String, paused: List<String>, limit: Int): List<SyncInboxOperationEntity> {
+        val dao = database.syncInboxDao()
+        return if (paused.isEmpty()) dao.listPending(space, limit) else dao.listPendingAllowed(space, paused, limit)
+    }
+
+    /** 不能只看收到的前缀；仍有依赖未应用时绑定须保持 STAGING。 */
+    internal suspend fun requireTail(peer: SyncSessionPeer, view: SyncRemoteWindow) {
+        check(pending(peer.space, view.paused, TAIL_PROBE).isEmpty()) {
+            "REBASE_UNSAFE: Snapshot Tail still contains deferred operations"
+        }
+        val received = remote.coverage(peer.space).received
+        check(coverageDominates(received, view.scoped(view.coverage.retained))) {
+            "REBASE_UNSAFE: Snapshot Tail replay is incomplete"
+        }
+    }
+
+    companion object {
+        /** 激活前只需确认是否仍存在一条待应用记录。 */
+        private const val TAIL_PROBE = 1
+    }
+}

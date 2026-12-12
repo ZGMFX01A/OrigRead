@@ -498,14 +498,7 @@ class AndroidSyncAuthLedgerService @Inject constructor(
             )
         }
         if (nextState == "REVOKED") {
-            val endpointId = "lan:$deviceId"
-            database.syncEndpointDao().listAll()
-                .firstOrNull { it.endpointId == endpointId && it.syncSpaceId == syncSpaceId && it.enabled }
-                ?.let { endpoint ->
-                    database.syncEndpointDao().upsert(
-                        endpoint.copy(enabled = false, updatedAt = now)
-                    )
-                }
+            SyncLanEndpointKey(syncSpaceId, deviceId).disable(database.syncEndpointDao(), now)
         }
     }
 

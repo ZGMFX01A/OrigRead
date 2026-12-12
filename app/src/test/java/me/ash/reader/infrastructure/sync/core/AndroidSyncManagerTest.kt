@@ -8,6 +8,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.MutableStateFlow
+import me.ash.reader.domain.service.AccountSelection
 import me.ash.reader.domain.service.AccountService
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import org.junit.Assert.assertEquals
@@ -227,6 +229,49 @@ class AndroidSyncManagerTest {
         } finally {
             syncManager.setLanSyncEnabled(false).join()
         }
+    }
+
+    /** 保持真实管理器和启停流程，只控制配对边界的挂起与异常。 */
+    private fun installPairingCoordinator(): AndroidSyncPairingCoordinator {
+        val accounts = mock(AccountService::class.java)
+        whenever(accounts.getCurrentAccountId()).thenReturn(1)
+        whenever(accounts.currentAccountIdFlow).thenReturn(MutableStateFlow<Int?>(1))
+        whenever(accounts.committedSelection).thenReturn(MutableStateFlow(AccountSelection(1, 1L)))
+        val pairing = mock(AndroidSyncPairingCoordinator::class.java)
+        whenever(pairing.activeSessionsFlow).thenReturn(MutableStateFlow(emptyList()))
+        syncManager = AndroidSyncManager(
+            context = context, database = database, lanListener = lanListener, registry = registry,
+            keyStore = keyStore, accountService = accounts, pairingCoordinator = pairing,
+        )
+        return pairing
+    }
+
+    /** 取消发生在停止配对期间，也必须完成监听与广播关闭。 */
+    @Test fun cancellationDuringPairingStopStillClosesListener(): Unit = runBlocking {
+        val pairing = installPairingCoordinator()
+        val advertisement = startLan()
+        val entered = CompletableDeferred<Unit>()
+        whenever(pairing.stop()).doSuspendableAnswer {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        val stopping = syncManager.setLanSyncEnabled(false)
+        entered.await()
+        stopping.cancelAndJoin()
+        verify(advertisement).unregister()
+        verify(lanListener).stop()
+        assertFalse(syncManager.syncState.value.isLanEnabled)
+    }
+
+    /** 手动入口在没有监听器时应给出诊断，不能自行启动 LAN。 */
+    @Test fun manualPairingReportsAdmissionFailure(): Unit = runBlocking {
+        val pairing = installPairingCoordinator()
+        syncManager.loadDeviceIdentity()
+        whenever(pairing.begin(1)).thenThrow(IllegalStateException("LAN_DISABLED"))
+        val request = runCatching { syncManager.connectManualPeer("127.0.0.1", 8787) }
+        assertTrue(request.isFailure)
+        assertEquals("LAN_DISABLED", syncManager.syncState.value.lastError)
+        verify(lanListener, org.mockito.Mockito.never()).start(any())
     }
 
     /** 已关闭开关后即使等待远程暂停时被取消，仍须停止监听和广播并发布关闭状态。 */

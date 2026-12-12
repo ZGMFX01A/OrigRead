@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import android.content.Context
+import androidx.room.withTransaction
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -33,15 +34,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.domain.service.AccountService
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import okhttp3.OkHttpClient
-import okhttp3.Request
 
 /**
  * 同步所处的细化生命周期/业务阶段。
@@ -124,6 +120,7 @@ class AndroidSyncManager @Inject constructor(
     private val authLedgerService: AndroidSyncAuthLedgerService? = null,
     private val httpClient: OkHttpClient? = null,
 ) {
+    @Inject lateinit var manualPairingProbe: SyncManualPairingProbe
     @Inject lateinit var genesisSnapshotService: SyncGenesisSnapshotService
 
     constructor(
@@ -217,22 +214,9 @@ class AndroidSyncManager @Inject constructor(
 
     /** 仅发布当前账户的配对状态，并在状态写入时复核账户未切换。 */
     private fun publishPairingSessions(accountId: Int, sessions: List<ActivePairingSession>) {
-        val localSessions = sessions.filter { it.localAccountId == accountId }
-        val active = localSessions.firstOrNull { it.status in setOf("WAITING_CONFIRMATION", "WAITING_PEER") }
-            ?: localSessions.firstOrNull { it.status == "CONFIRMED" }
-        val failure = localSessions.firstOrNull { !it.failureMessage.isNullOrBlank() }?.failureMessage
         _syncState.update { current ->
             if (current.localAccountId != accountId || accountService.getCurrentAccountId() != accountId) current
-            else current.copy(
-                activePairingSession = active,
-                lastError = failure ?: if (active?.status == "CONFIRMED") null else current.lastError,
-                phase = when {
-                    active?.status in setOf("WAITING_CONFIRMATION", "WAITING_PEER") -> SyncStatusPhase.WAITING_CONFIRMATION
-                    active?.status == "CONFIRMED" -> SyncStatusPhase.COMPLETED
-                    current.isSyncing || current.isDiscovering -> current.phase
-                    else -> SyncStatusPhase.IDLE
-                },
-            )
+            else current.withPairingSessions(sessions.filter { it.localAccountId == accountId })
         }
     }
 
@@ -335,7 +319,8 @@ class AndroidSyncManager @Inject constructor(
         _syncState.update { it.copy(isLanRequested = enabled) }
         if (!enabled) {
             // 远端暂停允许取消；已持久关闭后，必须取得生命周期锁并完成本地停机。
-            withSyncRelease({ lanLifecycleMutex.withLock { stopLanRuntime(null) } }) {
+            withSyncRelease({ lanLifecycleMutex.withLock { finishLanShutdown(null) } }) {
+                pairingCoordinator?.stop()
                 registry.pauseLanSnapshots()
             }
             return
@@ -395,6 +380,7 @@ class AndroidSyncManager @Inject constructor(
             "Sync Device Identity is not initialized"
         }
         val port = lanListener.start(0)
+        if (lanRequested.get()) pairingCoordinator?.opened(lanListener.tlsPort)
         val registered =
             runCatching {
                 getAdvertisement().register(
@@ -458,10 +444,17 @@ class AndroidSyncManager @Inject constructor(
 
     /** 等旧轮次完全退出后再释放监听和广播，避免换网后两轮并存。 */
     private suspend fun stopLanRuntime(reason: String?) {
-        reconnectJob?.cancelAndJoin()
-        reconnectJob = null
-        // 广播注销失败也必须关闭监听；两个错误同时发生时保留原始原因。
-        withSyncRelease({ stopLanListener(reason) }) { advertisementProvider?.unregister() }
+        withSyncRelease({ finishLanShutdown(reason) }) { pairingCoordinator?.stop() }
+    }
+
+    /** 等待配对锁、轮询或重连期间被取消，也必须注销广播并关闭监听器。 */
+    private suspend fun finishLanShutdown(reason: String?) {
+        withSyncRelease({
+            withSyncRelease({ stopLanListener(reason) }) { advertisementProvider?.unregister() }
+        }) {
+            reconnectJob?.cancelAndJoin()
+            reconnectJob = null
+        }
     }
 
     /** 停机时清除旧端口和发现结果，停止失败由上层报告。 */
@@ -500,8 +493,9 @@ class AndroidSyncManager @Inject constructor(
         val discovered = try {
             getDiscovery().discover(timeoutMs)
         } catch (cancelled: CancellationException) {
+            // 页面或服务已停止，保留取消信号。
             throw cancelled
-        } catch (error: Throwable) {
+        } catch (error: Exception) {
             // 手动发现显示诊断；生命周期取消必须传播，不能进入旧轮次的后续同步。
             AndroidSyncDiscoveryResult(peers = emptyList(), diagnosticMessage = error.message)
         } finally {
@@ -524,66 +518,7 @@ class AndroidSyncManager @Inject constructor(
             )
         }
 
-        // A signed public challenge identifies the candidate, then all probing continues over its
-        // per-peer pinned TLS channel. Discovery metadata is never used as a trust decision.
-        val trusted = _syncState.value.trustedDevices
-        val probeErrors = mutableListOf<String>()
-        if (result.peers.isNotEmpty()) withContext(Dispatchers.IO) {
-            val rawClient = httpClient ?: OkHttpClient()
-            for (peer in result.peers) {
-                currentCoroutineContext().ensureActive()
-                var tlsPeer: AndroidSyncPinnedLanClient? = null
-                try {
-                    val client = networkMonitor?.bindLanClient(rawClient, peer.host) ?: rawClient
-                    tlsPeer = SyncLanTlsTransport.connect(client, SyncPairing.formatLanTlsUrl(peer.host, peer.port))
-                    val matched = trusted.firstOrNull { it.deviceId == tlsPeer.identity.deviceId }
-                    if (matched != null) {
-                        check(matched.trustState == "TRUSTED") { "LAN peer trust has been revoked" }
-                        check(matched.staticPublicKey == tlsPeer.identity.publicKeySpkiBase64) {
-                            "LAN peer identity key changed; re-pair this device before syncing"
-                        }
-                    }
-                    val healthUrl = "${tlsPeer.baseUrl}/healthz"
-                    tlsPeer.client.consumeSyncResponse(Request.Builder().url(healthUrl).get().build()) { response ->
-                        val body = response.body?.string().orEmpty()
-                        check(response.isSuccessful) { "LAN health check failed: HTTP ${response.code} $body" }
-                        val health = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                            .parseToJsonElement(body).jsonObject
-                        check(health["ok"]?.jsonPrimitive?.content == "true" &&
-                            health["protocol"]?.jsonPrimitive?.content == "origread-sync-v1") {
-                            "LAN peer returned an invalid health response"
-                        }
-                    }
-                    if (matched != null) {
-                        val endpointId = "lan:${matched.deviceId}"
-                        val existing = registry.list().firstOrNull { it.endpointId == endpointId }
-                        val newUrl = SyncPairing.formatLanTlsUrl(peer.host, peer.port)
-                        if (existing == null || existing.baseUrl != newUrl || existing.syncSpaceId != matched.syncSpaceId) {
-                            registry.save(
-                                AndroidSyncEndpointConfig(
-                                    endpointId = endpointId,
-                                    syncSpaceId = matched.syncSpaceId,
-                                    baseUrl = newUrl,
-                                    transport = "LAN",
-                                    enabled = existing?.enabled ?: true,
-                                )
-                            )
-                        }
-                        database.syncTrustedDeviceDao().updateLastSeen(
-                            matched.syncSpaceId,
-                            matched.deviceId,
-                            System.currentTimeMillis(),
-                        )
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    probeErrors += "${peer.host}:${peer.port}: ${failure.message ?: failure.javaClass.simpleName}"
-                } finally {
-                    tlsPeer?.close()
-                }
-            }
-        }
+        val probeErrors = probeDiscoveredPeers(result.peers)
         if (probeErrors.isNotEmpty()) {
             _syncState.update { current -> current.copy(lastError = (listOfNotNull(result.diagnosticMessage) + probeErrors).joinToString("; ")) }
         }
@@ -591,106 +526,131 @@ class AndroidSyncManager @Inject constructor(
         return result.peers
     }
 
-    /**
-     * 手动输入 IP / 主机名及端口进行设备探测并加入对等端候选。
-     * 遵循 R11-K 规范与 B22：手动地址探测后，若为未信任设备，自动发起交互式配对与 SAS 握手；若已信任则支持直连。
-     */
-    suspend fun connectManualPeer(host: String, port: Int, displayName: String? = null): AndroidSyncDiscoveredPeer = withContext(Dispatchers.IO) {
-        require(host.isNotBlank()) { "Host must not be blank" }
-        require(port in 1..65_534) { "LAN bootstrap port must be between 1 and 65534" }
-
-        val rawClient = httpClient ?: OkHttpClient()
-        val client = networkMonitor?.bindLanClient(rawClient, host) ?: rawClient
-        val tlsPeer = try {
-            SyncLanTlsTransport.connect(client, SyncPairing.formatLanTlsUrl(host, port))
-        } catch (failure: Throwable) {
-            _syncState.update { it.copy(lastError = "PEER_UNREACHABLE: $host:$port — ${failure.message ?: failure.javaClass.simpleName}") }
-            throw failure
-        }
-        val known = _syncState.value.trustedDevices.firstOrNull { it.deviceId == tlsPeer.identity.deviceId }
-        if (known?.trustState == "TRUSTED" && known.staticPublicKey != tlsPeer.identity.publicKeySpkiBase64) {
-            tlsPeer.close()
-            val message = "LAN peer identity key changed; confirm a new pairing before syncing"
-            _syncState.update { it.copy(lastError = message) }
-            error(message)
-        }
-        try {
-            tlsPeer.client.newCall(Request.Builder().url("${tlsPeer.baseUrl}/healthz").get().build()).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                check(response.isSuccessful) { "LAN health check failed: HTTP ${response.code} $body" }
-                val health = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                    .parseToJsonElement(body).jsonObject
-                check(health["ok"]?.jsonPrimitive?.content == "true" &&
-                    health["protocol"]?.jsonPrimitive?.content == "origread-sync-v1") {
-                    "LAN peer returned an invalid health response"
+    /** 逐个验证广播候选；单台设备离线不掩盖错误，也不阻止其他设备更新。 */
+    private suspend fun probeDiscoveredPeers(peers: List<AndroidSyncDiscoveredPeer>): List<String> =
+        withContext(Dispatchers.IO) {
+            val errors = mutableListOf<String>()
+            val trusted = _syncState.value.trustedDevices
+            for (peer in peers) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    probeDiscoveredPeer(peer, trusted)
+                } catch (failure: Exception) {
+                    // 生命周期取消必须向上传播；其余对端故障逐台显示地址和原因。
+                    if (failure is CancellationException) throw failure
+                    errors += "${peer.host}:${peer.port}: ${failure.message ?: failure.javaClass.simpleName}"
                 }
             }
-        } catch (failure: Throwable) {
-            tlsPeer.close()
-            _syncState.update { it.copy(lastError = "PEER_UNREACHABLE: $host:$port — ${failure.message ?: failure.javaClass.simpleName}") }
+            errors
+        }
+
+    /** 匿名广播只提供地址；签名挑战、固定 TLS 和现有设备身份必须同时成立。 */
+    private suspend fun probeDiscoveredPeer(peer: AndroidSyncDiscoveredPeer, trusted: List<SyncTrustedDeviceEntity>) {
+        val client = checkNotNull(networkMonitor).bindLanClient(checkNotNull(httpClient), peer.host)
+        val url = SyncPairing.formatLanTlsUrl(peer.host, peer.port)
+        SyncLanTlsTransport.connect(client, url).use { tls ->
+            val known = trusted.firstOrNull { it.deviceId == tls.identity.deviceId }
+            if (known != null) {
+                check(known.trustState == "TRUSTED") { "LAN peer trust has been revoked" }
+                check(known.staticPublicKey == tls.identity.publicKeySpkiBase64) {
+                    "LAN peer identity key changed; re-pair this device before syncing"
+                }
+            }
+            requireLanHealth(tls)
+            if (known != null) updateDiscoveredEndpoint(known, url)
+        }
+    }
+
+    /** 发现只更新仍受信任的本空间端点，并保留用户设置的禁用状态。 */
+    private suspend fun updateDiscoveredEndpoint(device: SyncTrustedDeviceEntity, url: String) {
+        database.withTransaction {
+            val key = SyncLanEndpointKey(device.syncSpaceId, device.deviceId)
+            val trusted = database.syncTrustedDeviceDao().find(device.syncSpaceId, device.deviceId)
+            check(trusted?.trustState == "TRUSTED" && trusted.staticPublicKey == device.staticPublicKey) {
+                "LAN peer authorization changed during discovery"
+            }
+            val existing = registry.list().firstOrNull { key.matches(it) }
+            if (existing?.baseUrl != url) {
+                registry.save(AndroidSyncEndpointConfig(
+                    endpointId = existing?.endpointId ?: key.legacy, syncSpaceId = device.syncSpaceId,
+                    baseUrl = url, transport = "LAN", enabled = existing?.enabled ?: true,
+                ))
+            }
+            database.syncTrustedDeviceDao().updateLastSeen(device.syncSpaceId, device.deviceId, System.currentTimeMillis())
+        }
+    }
+
+    /** 归属检查失败也要发布当前账户能看到的诊断，不能误作探测成功。 */
+    private suspend fun beginManualPairing(coordinator: AndroidSyncPairingCoordinator, account: Int): PairingIntent {
+        val selection = accountService.committedSelection.value
+        return try {
+            coordinator.begin(account)
+        } catch (error: Exception) {
+            // LAN 未启动、账户不受支持或没有有效绑定时，探测尚未开始也要向当前页面显示原因。
+            if (error is CancellationException) throw error
+            _syncState.update { current ->
+                if (selection != accountService.committedSelection.value || account != accountService.getCurrentAccountId()) current
+                else current.copy(phase = SyncStatusPhase.FAILED, lastError = error.message ?: error.javaClass.simpleName)
+            }
+            throw error
+        }
+    }
+
+    /** 手动连接在第一次网络探测前固定账户和绑定；未知设备再进入交互式配对。 */
+    suspend fun connectManualPeer(host: String, port: Int, displayName: String? = null): AndroidSyncDiscoveredPeer {
+        val account = accountService.getCurrentAccountId()
+        val coordinator = checkNotNull(pairingCoordinator) { "Pairing coordinator is not available" }
+        val intent = beginManualPairing(coordinator, account)
+        val target = PairingTarget(host, port, displayName)
+        val candidate = try {
+            withContext(Dispatchers.IO) {
+                val lan = checkNotNull(networkMonitor).bindLanClient(checkNotNull(httpClient), host)
+                manualPairingProbe.probe(target, lan, intent)
+            }
+        } catch (failure: Exception) {
+            // 已切换账户时仅向原调用方传播失败，不覆盖新账户诊断。
+            if (failure is CancellationException) throw failure
+            _syncState.update { current ->
+                if (!coordinator.current(intent)) current else current.copy(
+                    lastError = "PEER_UNREACHABLE: $host:$port — ${failure.message ?: failure.javaClass.simpleName}",
+                )
+            }
             throw failure
         }
-
-        val name = displayName?.ifBlank { null } ?: "Manual-Peer-$port"
-        val devId = tlsPeer.identity.deviceId
-        val peer = AndroidSyncDiscoveredPeer(
-            endpointId = "manual:$host:$port",
-            deviceId = devId,
-            displayName = name,
-            host = host,
-            port = port,
-            tls = true,
-            syncSpaceIds = emptyList(),
-            fingerprint = SyncPairing.deviceFingerprint(tlsPeer.identity.publicKeySpkiBase64),
-        )
-
+        check(coordinator.current(intent)) { "Pairing context changed" }
+        val peer = candidate.peer
         _syncState.update { current ->
-            val existing = current.discoveredPeers.filterNot {
-                it.deviceId == devId || (it.host == host && it.port == port)
-            }
-            current.copy(
-                discoveredPeers = existing + peer,
-                lastError = null,
-            )
+            if (!coordinator.current(intent)) return@update current
+            val others = current.discoveredPeers.filterNot { it.deviceId == peer.deviceId || (it.host == host && it.port == port) }
+            current.copy(discoveredPeers = others + peer, lastError = null)
         }
-
-        // 修复 B22: 检查是否已在当前空间受信任；若未信任，自动发起 SAS 配对握手
-        val trusted = _syncState.value.trustedDevices
-        val currentKnown = trusted.firstOrNull { it.deviceId == devId }
-        val isTrusted = currentKnown?.trustState == "TRUSTED" && currentKnown.staticPublicKey == tlsPeer.identity.publicKeySpkiBase64
-        if (isTrusted && currentKnown != null) {
-            registry.save(
-                AndroidSyncEndpointConfig(
-                    endpointId = "lan:${currentKnown.deviceId}",
-                    syncSpaceId = currentKnown.syncSpaceId,
-                    baseUrl = tlsPeer.baseUrl,
-                    transport = "LAN",
-                    enabled = true,
-                )
-            )
+        if (!candidate.trusted) {
+            initiate(target, account, intent)
         }
-        tlsPeer.close()
-        if (!isTrusted && pairingCoordinator != null) {
-            // 配对入口负责按账户发布错误，外层不得把迟到错误重新写入另一账户。
-            initiatePairing(host, port)
-        }
-
-        peer
+        return peer
     }
 
     /**
      * 发起对对等端的交互式配对（Authenticated Interactive Pairing）。
      */
-    suspend fun initiatePairing(host: String, port: Int): ActivePairingSession? {
+    suspend fun initiatePairing(host: String, port: Int): ActivePairingSession? =
+        initiate(PairingTarget(host, port), accountService.getCurrentAccountId())
+
+    /** 发现与手动输入共用账户归属和错误发布逻辑。 */
+    private suspend fun initiate(
+        target: PairingTarget,
+        accountId: Int,
+        manual: PairingIntent? = null,
+    ): ActivePairingSession {
         val coordinator = pairingCoordinator ?: error("Pairing coordinator is not available")
-        val accountId = accountService.getCurrentAccountId()
-        _syncState.update { it.copy(phase = SyncStatusPhase.PAIRING, lastError = null) }
+        _syncState.update {
+            if (accountService.getCurrentAccountId() == accountId) it.copy(phase = SyncStatusPhase.PAIRING, lastError = null) else it
+        }
         return try {
-            val session = coordinator.initiatePairing(host, port)
-            // 网络握手返回时账户可能已改变，统一通过隔离后的会话发布入口。
-            publishPairingSessions(accountId, listOf(session))
-            session
+            // 只由会话流发布配对结果，避免旧动作返回时覆盖较新的会话。
+            coordinator.initiate(target, manual ?: coordinator.begin(accountId))
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             // 失败归属握手发起账户，保留原始异常但不污染新账户的状态。
             _syncState.update {
                 if (accountService.getCurrentAccountId() != accountId) return@update it
@@ -716,7 +676,9 @@ class AndroidSyncManager @Inject constructor(
         } catch (t: Throwable) {
             // 确认失败的迟到响应只更新原账户，异常仍向调用者暴露。
             _syncState.update {
-                if (accountService.getCurrentAccountId() == accountId) it.copy(lastError = "Confirm failed: ${t.message}") else it
+                if (accountService.getCurrentAccountId() == accountId && it.activePairingSession?.sessionId == sessionId) {
+                    it.copy(lastError = "Confirm failed: ${t.message}")
+                } else it
             }
             throw t
         }
@@ -726,15 +688,8 @@ class AndroidSyncManager @Inject constructor(
      * 用户取消配对。
      */
     suspend fun cancelPairing(sessionId: String, reason: String = "USER_CANCELLED") {
-        val accountId = accountService.getCurrentAccountId()
+        // 取消状态由同一会话流发布；不能在等待外部通知后清空后来打开的会话。
         pairingCoordinator?.cancelSession(sessionId, reason)
-        _syncState.update {
-            if (accountService.getCurrentAccountId() != accountId) return@update it
-            it.copy(
-                activePairingSession = null,
-                phase = SyncStatusPhase.IDLE,
-            )
-        }
     }
 
     /**
@@ -745,79 +700,40 @@ class AndroidSyncManager @Inject constructor(
         val spaceId = _syncState.value.syncSpaceId ?: return@withContext false
         val localDevice = database.syncRuntimeDao().findDeviceIdentity() ?: return@withContext false
 
-        var currentEpoch = 0L
-        val authSvc = authLedgerService
-        if (authSvc != null) {
-            // 验证本机是否是 OWNER
-            val page = authSvc.getAuthLedger(spaceId)
-            val head = page.objects.lastOrNull()
-            if (head?.ownerDeviceId != localDevice.deviceId) {
-                _syncState.update { it.copy(lastError = "AUTH_FAILED: Only the Sync Space OWNER can revoke members") }
-                return@withContext false
+        val ledger = checkNotNull(authLedgerService) { "AUTH ledger is unavailable" }
+        try {
+            // AUTH、信任投影、目标端点和游标必须共同提交；锁顺序与配对写入相同。
+            database.syncProjectionMutex.withLock {
+                database.withTransaction {
+                    val head = ledger.getAuthLedger(spaceId).objects.lastOrNull()
+                    check(head != null && head.ownerDeviceId == localDevice.deviceId) {
+                        "AUTH_FAILED: Only the Sync Space OWNER can revoke members"
+                    }
+                    val coverage = database.syncInboxDao().listCoverage(spaceId)
+                    val revoke = PairingRevocation(head, deviceId).signed(coverage, keyStore)
+                    ledger.appendAuthObjects(spaceId, listOf(revoke), refreshPeerCache = false)
+                    removePairedEndpoint(spaceId, deviceId)
+                }
+                ledger.refreshPeerAuthorizationCache(spaceId)
             }
-            currentEpoch = head.authEpoch
-
-            // 构造合规的 revokeCutoffByActorLane（修复 B11）
-            val currentCoverage = database.syncInboxDao().listCoverage(spaceId)
-            val cutoff: SyncCoverage = currentCoverage.groupBy { it.replicationLaneId }.mapValues { (_, rows) ->
-                rows.associate { it.actorIncarnationId to it.retainedPrefix }.filterValues { it > 0L }
-            }.filterValues { it.isNotEmpty() }
-
-            // 签发并写入 MEMBER_REVOKE
-            val payloadJson = SyncOperationCanonicalizer.canonicalJson(
-                kotlinx.serialization.json.buildJsonObject {
-                    put("targetDeviceId", deviceId)
-                }.toString()
-            )
-            val revokeObject = SyncAuthWireCodec.sign(
-                SyncAuthProtocolObject(
-                    authObjectId = "pending",
-                    syncSpaceId = spaceId,
-                    authEpoch = head.authEpoch,
-                    authSequence = head.authSequence + 1L,
-                    objectType = SyncAuthObjectType.MEMBER_REVOKE,
-                    authorDeviceId = localDevice.deviceId,
-                    ownerDeviceId = head.ownerDeviceId,
-                    targetDeviceId = deviceId,
-                    revokeCutoffByActorLane = cutoff,
-                    payloadJson = payloadJson,
-                    payloadHash = "pending",
-                    signingDigest = "pending",
-                    authorSignature = "pending",
-                ),
-                keyStore,
-            )
-            val appended = runCatching {
-                authSvc.appendAuthObjects(spaceId, listOf(revokeObject))
-                true
-            }.onFailure { e ->
-                android.util.Log.e("AndroidSyncManager", "Failed to append MEMBER_REVOKE", e)
-            }.getOrDefault(false)
-
-            if (!appended) {
-                _syncState.update { it.copy(lastError = "Failed to issue MEMBER_REVOKE") }
-                return@withContext false
+        } catch (failure: Exception) {
+            // 授权写入失败不继续移除端点；保留原始错误并限定为当前空间的诊断。
+            if (failure is CancellationException) throw failure
+            _syncState.update { current ->
+                if (current.syncSpaceId != spaceId) current else current.copy(lastError = failure.message ?: failure.javaClass.simpleName)
             }
+            return@withContext false
         }
-
-        // 更新本地持久化信任记录状态（修复 B11：使用正确的 authEpoch 纪元号而非系统毫秒时间戳）
-        val now = System.currentTimeMillis()
-        database.syncTrustedDeviceDao().updateTrustState(
-            syncSpaceId = spaceId,
-            deviceId = deviceId,
-            state = "REVOKED",
-            authEpoch = currentEpoch,
-            lastSeenAt = now,
-        )
-
-        // 从端点注册表中移除对应端点
-        val endpoints = registry.list()
-        endpoints.filter { it.endpointId.contains(deviceId) }.forEach {
-            registry.remove(it.endpointId)
-        }
-
         refreshTrustedDevices()
         true
+    }
+
+    /** 删除和游标清理使用同一事务，不能按设备 ID 的子串删除其他空间或相近设备。 */
+    private suspend fun removePairedEndpoint(space: String, device: String) {
+        database.withTransaction {
+            val key = SyncLanEndpointKey(space, device)
+            for (endpoint in registry.list().filter { key.matches(it) }) registry.remove(endpoint.endpointId)
+        }
     }
 
     /**
@@ -826,10 +742,7 @@ class AndroidSyncManager @Inject constructor(
     suspend fun forgetTrustedDevice(deviceId: String) = withContext(Dispatchers.IO) {
         val spaceId = _syncState.value.syncSpaceId ?: return@withContext
         database.syncTrustedDeviceDao().delete(spaceId, deviceId)
-        val endpoints = registry.list()
-        endpoints.filter { it.endpointId.contains(deviceId) }.forEach {
-            registry.remove(it.endpointId)
-        }
+        removePairedEndpoint(spaceId, deviceId)
         refreshTrustedDevices()
     }
 

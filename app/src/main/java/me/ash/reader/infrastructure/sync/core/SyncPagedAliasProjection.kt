@@ -41,6 +41,21 @@ class SyncPagedAliasProjection @Inject constructor(
         return options.record.copy(value = JsonObject(value + ("fields" to JsonObject(fields))))
     }
 
+    /** 文件阶段只重算正文寄存器；别名组件缺少正文版本时仍沿用实体阶段的相同合并顺序。 */
+    suspend fun articleAttachment(options: Options): SyncSnapshotRecord {
+        val value = options.record.value
+        val id = value.getValue("entitySyncId").jsonPrimitive.content
+        val generation = value.getValue("generation").jsonPrimitive.long
+        val members = aliases.componentMembers(options.space, "article", id, generation)
+        if (members.size != 1 || id !in members) return project(options)
+        val filter = SyncPagedSnapshotStore.RecordFilter(options.bundle, SyncReplicationLane.ARTICLE_STATE.wireName,
+            entityType = "article", generation = generation)
+        val winner = index.aliasWinner(filter, members, "fullContentHash") ?: return options.record
+        val hash = Json.parseToJsonElement(winner.value.getValue("valueJson").jsonPrimitive.content)
+        val fields = JsonObject(value.getValue("fields").jsonObject + ("fullContentHash" to hash))
+        return options.record.copy(value = JsonObject(value + ("fields" to fields)))
+    }
+
     /** 独立身份批读同一实体的所有胜者，仍逐字段核对业务投影，不直接相信实体内的初始值。 */
     private fun projectSingle(record: SyncSnapshotRecord, filter: SyncPagedSnapshotStore.RecordFilter, type: String): SyncSnapshotRecord {
         val fields = record.value.getValue("fields").jsonObject.toMutableMap()
@@ -48,7 +63,7 @@ class SyncPagedAliasProjection @Inject constructor(
         for (winner in index.winners(filter)) {
             val field = winner.value.getValue("fieldId").jsonPrimitive.content
             val name = if (type == "article" && field == SYNC_ARTICLE_FULL_CONTENT_FIELD) "fullContentHash" else field
-            if (!remaining.remove(name)) continue
+            if (!remaining.remove(name) && !(type == "article" && field == SYNC_ARTICLE_FULL_CONTENT_FIELD)) continue
             fields[name] = Json.parseToJsonElement(winner.value.getValue("valueJson").jsonPrimitive.content)
         }
         check(remaining.all { type == "article" && it == "fullContentHash" }) { "SNAPSHOT_CORRUPTED: field has no causally maximal candidate" }

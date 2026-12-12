@@ -18,11 +18,11 @@ class AndroidR11SyncFixesUnitTest {
         val salt = "SAS-1234-5678".toByteArray(Charsets.UTF_8)
         val info = SyncPairing.PAIRING_HKDF_INFO_SESSION_KEY.toByteArray(Charsets.UTF_8)
 
-        val key = SyncPairing.hkdfSha256(ikm, salt, info, 32)
+        val key = SyncPairing.hkdfSha256(ikm, salt, info)
         assertEquals(32, key.size)
 
         // 验证确定性
-        val key2 = SyncPairing.hkdfSha256(ikm, salt, info, 32)
+        val key2 = SyncPairing.hkdfSha256(ikm, salt, info)
         assertEquals(
             key.joinToString("") { "%02x".format(it) },
             key2.joinToString("") { "%02x".format(it) },
@@ -40,26 +40,22 @@ class AndroidR11SyncFixesUnitTest {
 
     @Test
     fun `B07 pairing payload includes negotiated listening ports`() {
-        val initPayloadWithPort = SyncPairing.pairingStartInitiatorPayload(
-            syncSpaceId = "space-1",
-            deviceId = "dev-1",
-            ephemeralKey = "ephem-key",
-            nonce = "nonce-1",
-            timestamp = 1000L,
-            initiatorPort = 8787,
+        val request = PairingStartRequest(
+            syncSpaceId = "space-1", initiatorDeviceId = "dev-1", initiatorDisplayName = "Phone",
+            initiatorPlatform = "ANDROID", initiatorStaticPublicKey = "pub", initiatorEphemeralPublicKey = "ephem-key",
+            initiatorPort = 8787, nonce = "nonce-1", timestamp = 1000L, signature = "",
         )
+        val initPayloadWithPort = SyncPairing.pairingStartInitiatorPayload(request)
         val payloadStr = String(initPayloadWithPort, Charsets.UTF_8)
         assertTrue(payloadStr.endsWith(":8787:MATCH_OR_JOIN"))
 
-        val respPayloadWithPort = SyncPairing.pairingStartResponderPayload(
-            sessionId = "sess-1",
-            syncSpaceId = "space-1",
-            deviceId = "dev-2",
-            ephemeralKey = "ephem-key-2",
-            nonce = "nonce-2",
-            sasCode = "AAAA-BBBB-CCCC",
-            responderPort = 8788,
+        val response = PairingStartResponse(
+            sessionId = "sess-1", syncSpaceId = "space-1", responderDeviceId = "dev-2", responderDisplayName = "Desktop",
+            responderPlatform = "DESKTOP", responderStaticPublicKey = "pub", responderEphemeralPublicKey = "ephem-key-2",
+            responderPort = 8788, nonce = "nonce-2", timestamp = 1000L, sasCode = "AAAA-BBBB-CCCC",
+            initiatorFingerprint = "initiator", responderFingerprint = "responder", expiresAt = 2000L, signature = "",
         )
+        val respPayloadWithPort = SyncPairing.pairingStartResponderPayload(response)
         val respPayloadStr = String(respPayloadWithPort, Charsets.UTF_8)
         assertTrue(respPayloadStr.endsWith(":8788"))
     }

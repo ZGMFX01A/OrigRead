@@ -8,6 +8,8 @@ import java.security.MessageDigest
 import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 private const val MAX_IN_MEMORY_BLOB_BYTES = 16L * 1024L * 1024L
 
@@ -205,25 +207,34 @@ class SyncBlobTransferCoordinator @Inject constructor(
         return finalAck
     }
 
-    suspend fun fetch(
-        syncSpaceId: String,
-        manifest: SyncBlobManifestWire,
-        session: SyncEndpointSession,
-        policyByLane: Map<String, String>,
-        persistVerified: suspend (ByteArray) -> Unit,
-        chunkBytes: Long = 1024L * 1024L,
-        now: Long = System.currentTimeMillis(),
-        onChunkReceived: suspend (Int) -> Unit = {},
-    ): ByteArray {
-        require(chunkBytes > 0)
+    /** 同一轮下载使用协商后的域、分块上限和字节计数器。 */
+    data class Download(
+        val syncSpaceId: String,
+        val manifest: SyncBlobManifestWire,
+        val session: SyncEndpointSession,
+        val policyByLane: Map<String, String>,
+        val chunkBytes: Long,
+        val now: Long,
+        val onChunkReceived: suspend (Int) -> Unit,
+    )
+
+    /** 字节与文件下载都必须先登记清单并按当前引用验证域策略。 */
+    private suspend fun begin(request: Download) {
+        require(request.chunkBytes > 0)
+        blobState.registerManifest(request.manifest, SyncBlobAvailabilityState.BLOB_MISSING, request.now)
+        check(blobState.transferAllowed(request.syncSpaceId, request.manifest.hash, request.policyByLane)) {
+            "Blob transfer is blocked by replication lane policy"
+        }
+        blobState.markFetching(request.manifest.hash, request.now)
+    }
+
+    /** 只对受内存上限保护的扩展内容使用字节数组；业务存储成功后才发布 READY。 */
+    suspend fun fetch(request: Download, persistVerified: suspend (ByteArray) -> Unit): ByteArray {
+        val (_, manifest, session, _, chunkBytes, now, onChunkReceived) = request
         require(manifest.totalBytes <= MAX_IN_MEMORY_BLOB_BYTES) {
             "Blob exceeds the in-memory fetch limit; use fetchToFile"
         }
-        blobState.registerManifest(manifest, SyncBlobAvailabilityState.BLOB_MISSING, now)
-        check(blobState.transferAllowed(syncSpaceId, manifest.hash, policyByLane)) {
-            "Blob transfer is blocked by replication lane policy"
-        }
-        blobState.markFetching(manifest.hash, now)
+        begin(request)
         try {
             if (manifest.totalBytes == 0L) {
                 val empty = ByteArray(0)
@@ -256,52 +267,65 @@ class SyncBlobTransferCoordinator @Inject constructor(
             blobState.markReadyVerified(manifest.hash, manifest.totalBytes, now)
             return bytes
         } catch (error: Throwable) {
-            blobState.markFailed(manifest.hash, error.message ?: error::class.java.simpleName, now)
-            throw error
+            // 网络、校验或投影失败都需要保留可恢复状态和原异常。
+            failTransfer(manifest.hash, error, now)
         }
     }
 
-    suspend fun fetchToFile(
-        syncSpaceId: String,
-        manifest: SyncBlobManifestWire,
-        session: SyncEndpointSession,
-        policyByLane: Map<String, String>,
-        stagedFile: File,
-        persistVerified: suspend (File) -> Unit,
-        chunkBytes: Long = 1024L * 1024L,
-        now: Long = System.currentTimeMillis(),
-        onChunkReceived: suspend (Int) -> Unit = {},
-    ) = downloads.run("$syncSpaceId:${manifest.hash}") {
-        require(chunkBytes > 0)
-        blobState.registerManifest(manifest, SyncBlobAvailabilityState.BLOB_MISSING, now)
-        check(blobState.transferAllowed(syncSpaceId, manifest.hash, policyByLane)) { "Blob transfer is blocked by replication lane policy" }
-        blobState.markFetching(manifest.hash, now)
-        stagedFile.parentFile?.mkdirs()
-        try {
-            val download = SyncBlobDownload(SyncBlobDownload.Input(stagedFile, syncSpaceId, manifest))
-            download.use {
-                while (download.offset < manifest.totalBytes) {
-                    val offset = download.offset
-                    val chunk = session.fetchBlob(manifest.hash, offset, chunkBytes)
-                    require(chunk.hash == manifest.hash && chunk.offset == offset && chunk.totalBytes == manifest.totalBytes) {
-                        "Fetched Blob chunk identity differs from download manifest"
+    /** 文章以文件为断点，持久化和缓存物化均在标记 READY 之前完成。 */
+    suspend fun fetchToFile(request: Download, stagedFile: File, persistVerified: suspend (File) -> Unit) =
+        downloads.run("${request.syncSpaceId}:${request.manifest.hash}") {
+            val (syncSpaceId, manifest, session, _, chunkBytes, now, onChunkReceived) = request
+            begin(request)
+            stagedFile.parentFile?.mkdirs()
+            try {
+                val download = SyncBlobDownload(SyncBlobDownload.Input(stagedFile, syncSpaceId, manifest))
+                download.use {
+                    while (download.offset < manifest.totalBytes) {
+                        val offset = download.offset
+                        val chunk = session.fetchBlob(manifest.hash, offset, chunkBytes)
+                        require(chunk.hash == manifest.hash && chunk.offset == offset && chunk.totalBytes == manifest.totalBytes) {
+                            "Fetched Blob chunk identity differs from download manifest"
+                        }
+                        val bytes = Base64.getDecoder().decode(chunk.bytesBase64)
+                        require(bytes.isNotEmpty() || chunk.isFinal) { "Blob fetch made no progress" }
+                        download.append(bytes)
+                        onChunkReceived(bytes.size)
+                        require(!chunk.isFinal || download.offset == manifest.totalBytes) { "Final Blob chunk is incomplete" }
                     }
-                    val bytes = Base64.getDecoder().decode(chunk.bytesBase64)
-                    require(bytes.isNotEmpty() || chunk.isFinal) { "Blob fetch made no progress" }
-                    download.append(bytes)
-                    onChunkReceived(bytes.size)
-                    require(!chunk.isFinal || download.offset == manifest.totalBytes) { "Final Blob chunk is incomplete" }
+                    download.verify()
                 }
-                download.verify()
+                publishDownload(download, persistVerified)
+                blobState.markReadyVerified(manifest.hash, manifest.totalBytes, now)
+            } catch (error: Throwable) {
+                // 网络中断保留已提交前缀；损坏任务由下载对象清除且错误继续上抛。
+                failTransfer(manifest.hash, error, now)
             }
+        }
+
+    /** 文件原子移入正式卷后，即使投影写入失败，后续也从正式副本恢复，不留失效断点。 */
+    private suspend fun publishDownload(download: SyncBlobDownload, persistVerified: suspend (File) -> Unit) {
+        try {
             persistVerified(download.file)
-            blobState.markReadyVerified(manifest.hash, manifest.totalBytes, now)
-            download.complete()
         } catch (error: Throwable) {
-            // 网络中断保留已提交前缀；损坏任务由下载对象清除且错误继续上抛。
-            blobState.markFailed(manifest.hash, error.message ?: error::class.java.simpleName, now)
+            // 尚未移走文件时保留可用前缀；已移走时需删除悬空检查点。
+            if (!download.file.exists()) download.complete()
             throw error
         }
+        download.complete()
+    }
+
+    /** 即使协程被取消也登记缺件；状态落库错误附到原始失败，不覆盖正文或缓存异常。 */
+    internal suspend fun failTransfer(hash: String, error: Throwable, now: Long): Nothing {
+        try {
+            withContext(NonCancellable) {
+                blobState.markFailed(hash, error.message ?: error::class.java.simpleName, now)
+            }
+        } catch (stateError: Throwable) {
+            // 两个失败都交给会话历史，便于定位为何补齐记录没有提交。
+            if (stateError !== error) error.addSuppressed(stateError)
+        }
+        throw error
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

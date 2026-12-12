@@ -159,46 +159,39 @@ object SyncPairing {
         return encodeBase64(signer.sign())
     }
 
+    /** 无法解码的对端签名视为验签失败；密钥和算法初始化错误直接暴露。 */
     fun verifySignature(publicKey: PublicKey, data: ByteArray, signatureBase64: String): Boolean =
-        runCatching {
+        try {
             val verifier = Signature.getInstance(SIGNATURE_ALGORITHM)
             verifier.initVerify(publicKey)
             verifier.update(data)
             verifier.verify(decodeBase64(signatureBase64))
-        }.getOrDefault(false)
+        } catch (_: java.security.SignatureException) {
+            // 对端发送的不是有效 ECDSA 签名。
+            false
+        } catch (_: IllegalArgumentException) {
+            // 对端签名无法按 Base64 解码。
+            false
+        }
 
-    fun pairingStartInitiatorPayload(
-        syncSpaceId: String,
-        deviceId: String,
-        ephemeralKey: String,
-        nonce: String,
-        timestamp: Long,
-        initiatorPort: Int = 0,
-        mode: String = "MATCH_OR_JOIN",
-    ): ByteArray =
-        "$syncSpaceId:$deviceId:$ephemeralKey:$nonce:$timestamp:$initiatorPort:$mode".toByteArray(Charsets.UTF_8)
+    /** 仅编码握手签名约定的字段，保持端口和旧版协商模式的顺序。 */
+    fun pairingStartInitiatorPayload(request: PairingStartRequest): ByteArray = with(request) {
+        "$syncSpaceId:$initiatorDeviceId:$initiatorEphemeralPublicKey:$nonce:$timestamp:$initiatorPort:$mode"
+            .toByteArray(Charsets.UTF_8)
+    }
 
-    fun pairingStartResponderPayload(
-        sessionId: String,
-        syncSpaceId: String,
-        deviceId: String,
-        ephemeralKey: String,
-        nonce: String,
-        sasCode: String,
-        responderPort: Int = 0,
-    ): ByteArray =
-        "$sessionId:$syncSpaceId:$deviceId:$ephemeralKey:$nonce:$sasCode:$responderPort".toByteArray(Charsets.UTF_8)
+    /** 目标空间与监听端口由应答方共同签名。 */
+    fun pairingStartResponderPayload(response: PairingStartResponse): ByteArray = with(response) {
+        "$sessionId:$syncSpaceId:$responderDeviceId:$responderEphemeralPublicKey:$nonce:$sasCode:$responderPort"
+            .toByteArray(Charsets.UTF_8)
+    }
 
-    fun pairingConfirmPayload(
-        sessionId: String,
-        syncSpaceId: String,
-        deviceId: String,
-        sasCode: String,
-        confirmed: Boolean,
-        timestamp: Long,
-    ): ByteArray =
+    /** 验签使用对方原始 SAS，不得用本地值覆盖后再计算。 */
+    fun pairingConfirmPayload(request: PairingConfirmRequest): ByteArray = with(request) {
         "$sessionId:$syncSpaceId:$deviceId:$sasCode:$confirmed:$timestamp".toByteArray(Charsets.UTF_8)
+    }
 
+    /** 初次确认与重放回执采用相同的签名材料。 */
     fun pairingConfirmResponsePayload(
         sessionId: String,
         status: String,
@@ -206,13 +199,10 @@ object SyncPairing {
     ): ByteArray =
         "$sessionId:$status:$timestamp".toByteArray(Charsets.UTF_8)
 
-    fun pairingCancelPayload(
-        sessionId: String,
-        deviceId: String,
-        reason: String,
-        timestamp: Long,
-    ): ByteArray =
+    /** 取消原因受签名保护。 */
+    fun pairingCancelPayload(request: PairingCancelRequest): ByteArray = with(request) {
         "$sessionId:$deviceId:$reason:$timestamp".toByteArray(Charsets.UTF_8)
+    }
 
     /**
      * 修复 C02：公钥挑战认证签名负载
@@ -257,28 +247,18 @@ object SyncPairing {
         return ka.generateSecret()
     }
 
-    fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
+    /** 配对协议只派生一个 SHA-256 输出块的会话密钥。 */
+    fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray): ByteArray {
         val mac = javax.crypto.Mac.getInstance("HmacSHA256")
-        val prkKey = javax.crypto.spec.SecretKeySpec(if (salt.isNotEmpty()) salt else ByteArray(32), "HmacSHA256")
+        val prkKey = javax.crypto.spec.SecretKeySpec(if (salt.isNotEmpty()) salt else ByteArray(mac.macLength), "HmacSHA256")
         mac.init(prkKey)
         val prk = mac.doFinal(ikm)
 
         val macExpand = javax.crypto.Mac.getInstance("HmacSHA256")
         macExpand.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
-        val result = java.io.ByteArrayOutputStream()
-        var t = ByteArray(0)
-        var counter = 1
-        while (result.size() < length) {
-            macExpand.reset()
-            macExpand.update(t)
-            macExpand.update(info)
-            macExpand.update(counter.toByte())
-            t = macExpand.doFinal()
-            val toWrite = kotlin.math.min(t.size, length - result.size())
-            result.write(t, 0, toWrite)
-            counter++
-        }
-        return result.toByteArray()
+        macExpand.update(info)
+        macExpand.update(1.toByte())
+        return macExpand.doFinal()
     }
 
     /**
@@ -337,17 +317,9 @@ object SyncPairing {
             .digest(value)
             .joinToString("") { byte -> "%02x".format(byte) }
 
-    internal fun encodeBase64(bytes: ByteArray): String =
-        try {
-            java.util.Base64.getEncoder().encodeToString(bytes)
-        } catch (e: Throwable) {
-            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-        }
+    internal fun encodeBase64(bytes: ByteArray): String = java.util.Base64.getEncoder().encodeToString(bytes)
 
+    /** 对齐 Android Base64.DEFAULT 对既有带换行密钥的兼容行为。 */
     internal fun decodeBase64(base64: String): ByteArray =
-        try {
-            java.util.Base64.getDecoder().decode(base64)
-        } catch (e: Throwable) {
-            android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
-        }
+        java.util.Base64.getDecoder().decode(base64.filterNot(Char::isWhitespace))
 }

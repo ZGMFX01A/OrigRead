@@ -169,6 +169,8 @@ class SyncRuntimeCoordinator @Inject constructor(
             database.withTransaction {
                 database.syncRuntimeDao().findBinding(localAccountId)?.let { binding ->
                     actors.detach(binding.syncSpaceId, now)
+                    // 解绑只收回本机投影工作，保留同步历史及其他空间引用。
+                    database.syncBlobDao().forgetArticleProjections(binding.syncSpaceId)
                     database.syncRuntimeDao().deleteBinding(localAccountId)
                 }
                 block()
@@ -188,6 +190,8 @@ class SyncRuntimeCoordinator @Inject constructor(
                 val orphans = database.syncRuntimeDao().listOrphanBindings()
                 orphans.forEach { binding ->
                     actors.detach(binding.syncSpaceId, now)
+                    // 解绑只收回本机投影工作，保留同步历史及其他空间引用。
+                    database.syncBlobDao().forgetArticleProjections(binding.syncSpaceId)
                     database.syncRuntimeDao().deleteBinding(binding.localAccountId)
                 }
                 orphans.size

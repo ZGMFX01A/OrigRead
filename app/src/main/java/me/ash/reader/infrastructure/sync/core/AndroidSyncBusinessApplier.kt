@@ -73,6 +73,7 @@ class AndroidSyncBusinessApplier @Inject constructor(
     private val websiteParsePreferenceRepository: WebsiteParsePreferenceRepository,
     private val projectionExtensions: Set<@JvmSuppressWildcards SyncBusinessProjectionExtension> = emptySet(),
 ) : SyncRemoteApplyHandler {
+    @Inject lateinit var articleBodies: SyncArticleBodySelection
     @Inject lateinit var boundedArticles: SyncBoundedArticleRows
     @Inject lateinit var fieldRows: SyncFieldStateRows
     @Inject lateinit var retainedFields: SyncRetainedFieldMerge
@@ -367,38 +368,6 @@ class AndroidSyncBusinessApplier @Inject constructor(
             ?.canApplyWithoutBlob(entityType, referenceKind)
             ?: false
 
-    internal suspend fun shouldRefillReferencedBlob(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        entityGeneration: Long,
-        referenceKind: String,
-    ): Boolean {
-        if (
-            entityType == SyncEntityType.ARTICLE.wireName &&
-            referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-        ) {
-            if (
-                localEviction.isEvicted(
-                    syncSpaceId,
-                    entityType,
-                    entitySyncId,
-                    entityGeneration,
-                    referenceKind,
-                )
-            ) {
-                return false
-            }
-            return aliasResolver.resolveMapping(
-                syncSpaceId,
-                entityType,
-                entitySyncId,
-                entityGeneration,
-            ) != null
-        }
-        return canApplyWithoutBlob(entityType, referenceKind)
-    }
-
     internal suspend fun persistFetchedBlob(
         syncSpaceId: String,
         entityType: String,
@@ -425,117 +394,24 @@ class AndroidSyncBusinessApplier @Inject constructor(
             ?: throw SyncApplyDeferredException("No Blob materializer for entity type " + entityType)
     }
 
-    internal suspend fun persistAndMaterializeFetchedBlob(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        entityGeneration: Long,
-        referenceKind: String,
-        manifest: SyncBlobManifestWire,
-        bytes: ByteArray,
-    ) {
-        if (database.syncBlobDao().listReferencesForBlob(syncSpaceId, manifest.hash).none {
-            it.ownerEntityType == entityType && it.ownerEntitySyncId == entitySyncId &&
-                it.ownerEntityGeneration == entityGeneration && it.referenceKind == referenceKind
-        }) {
+    /** 延迟的扩展域内容到达时重新核对实体代次；已失效引用仅保留字节，不覆盖扩展投影。 */
+    internal suspend fun refillExtension(owner: SyncBlobReferenceEntity, manifest: SyncBlobManifestWire, bytes: ByteArray) {
+        val current = database.syncBlobDao().listReferencesForBlob(owner.syncSpaceId, manifest.hash)
+        if (current.none { it.replicationLaneId == owner.replicationLaneId &&
+                it.ownerEntityType == owner.ownerEntityType && it.ownerEntitySyncId == owner.ownerEntitySyncId &&
+                it.ownerEntityGeneration == owner.ownerEntityGeneration && it.referenceKind == owner.referenceKind }) {
             localBlobStore.putVerified(manifest.hash, bytes)
             return
         }
         persistFetchedBlob(
-            syncSpaceId = syncSpaceId,
-            entityType = entityType,
-            entitySyncId = entitySyncId,
-            entityGeneration = entityGeneration,
-            referenceKind = referenceKind,
+            syncSpaceId = owner.syncSpaceId,
+            entityType = owner.ownerEntityType,
+            entitySyncId = owner.ownerEntitySyncId,
+            entityGeneration = owner.ownerEntityGeneration,
+            referenceKind = owner.referenceKind,
             manifest = manifest,
             bytes = bytes,
         )
-        if (
-            entityType != SyncEntityType.ARTICLE.wireName ||
-            referenceKind != SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-        ) {
-            return
-        }
-        val binding =
-            database.syncRuntimeDao().findBindingBySpace(syncSpaceId)
-                ?: throw SyncApplyDeferredException("Missing local Space binding for Blob refill")
-        val mapping =
-            aliasResolver.resolveMapping(
-                syncSpaceId,
-                entityType,
-                entitySyncId,
-                entityGeneration,
-            ) ?: throw SyncApplyDeferredException("Missing Article mapping for Blob refill")
-        materializeSnapshotArticleFullContent(
-            syncSpaceId = syncSpaceId,
-            entitySyncId = entitySyncId,
-            generation = entityGeneration,
-            localAccountId = binding.localAccountId,
-            localArticleId = mapping.localId,
-            hash = manifest.hash,
-        )
-    }
-
-    internal suspend fun materializeArticleBlobOwnersFromLocal(
-        syncSpaceId: String,
-        manifest: SyncBlobManifestWire,
-        owners: List<SyncBlobReferenceEntity>,
-    ) {
-        val currentReferences =
-            database.syncBlobDao().listReferencesForBlob(syncSpaceId, manifest.hash)
-                .associateBy {
-                    listOf(
-                        it.ownerEntityType,
-                        it.ownerEntitySyncId,
-                        it.ownerEntityGeneration.toString(),
-                        it.referenceKind,
-                    ).joinToString("|")
-                }
-        val articleOwners =
-            owners.filter { owner ->
-                owner.ownerEntityType == SyncEntityType.ARTICLE.wireName &&
-                    owner.referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND &&
-                    listOf(
-                        owner.ownerEntityType,
-                        owner.ownerEntitySyncId,
-                        owner.ownerEntityGeneration.toString(),
-                        owner.referenceKind,
-                    ).joinToString("|") in currentReferences
-            }
-        if (articleOwners.isEmpty()) return
-        val bytes = localBlobStore.readVerified(manifest.hash)
-        if (bytes == null || bytes.size.toLong() != manifest.totalBytes) {
-            blobState.markMissing(manifest.hash)
-            return
-        }
-        val binding =
-            database.syncRuntimeDao().findBindingBySpace(syncSpaceId)
-                ?: throw SyncApplyDeferredException("Missing local Space binding for Blob refill")
-        val content = bytes.toString(Charsets.UTF_8)
-        blobState.markReadyVerified(manifest.hash, bytes.size.toLong())
-        articleOwners.forEach { owner ->
-            if (
-                localEviction.isEvicted(
-                    syncSpaceId,
-                    SyncEntityType.ARTICLE.wireName,
-                    owner.ownerEntitySyncId,
-                    owner.ownerEntityGeneration,
-                    SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-                )
-            ) return@forEach
-            val mapping =
-                aliasResolver.resolveMapping(
-                    syncSpaceId,
-                    SyncEntityType.ARTICLE.wireName,
-                    owner.ownerEntitySyncId,
-                    owner.ownerEntityGeneration,
-                ) ?: throw SyncApplyDeferredException("Missing Article mapping for Blob refill")
-            readerCacheHelper.writeContentToCacheFromSync(
-                binding.localAccountId,
-                content,
-                mapping.localId,
-            )
-        }
     }
 
     internal suspend fun shouldFetchBlob(
@@ -2030,135 +1906,90 @@ class AndroidSyncBusinessApplier @Inject constructor(
         }
     }
 
-    private suspend fun applyArticleFullContent(
-        operation: SyncOperationEntity,
-        payload: JsonObject,
-    ) {
-        val hash =
-            payload["value"]?.jsonPrimitive?.content
-                ?: throw SyncApplyDeferredException("Article full-content operation has no Blob hash")
-        val reference =
-            SyncBlobPayloadCodec.references(operation.payloadJson)
-                .singleOrNull {
-                    it.field == SYNC_ARTICLE_FULL_CONTENT_FIELD &&
-                        it.referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-                }
-                ?: throw SyncApplyDeferredException("Article full-content operation has no Blob reference")
-        require(reference.manifest.hash == hash) {
-            "Article full-content field hash does not match Blob manifest"
-        }
-
-        val binding =
-            database.syncRuntimeDao().findBindingBySpace(operation.syncSpaceId)
-                ?: throw SyncApplyDeferredException("Missing local Space binding")
-        val mapping =
-            aliasResolver.resolveMapping(
-                operation.syncSpaceId,
-                SyncEntityType.ARTICLE.wireName,
-                operation.entitySyncId,
-                operation.entityGeneration,
-            ) ?: throw SyncApplyDeferredException("Missing article identity mapping")
-        val article =
-            boundedArticles.queryById(mapping.localId)?.article
-                ?: throw SyncApplyDeferredException("Missing article row")
+    /** 先登记候选并裁决，只有胜者可替换当前引用，避免晚到败者破坏下次恢复。 */
+    private suspend fun applyArticleFullContent(operation: SyncOperationEntity, payload: JsonObject) {
+        val reference = articleBodyReference(operation, payload)
+        val mapping = aliasResolver.resolveMapping(operation.syncSpaceId, SyncEntityType.ARTICLE.wireName,
+            operation.entitySyncId, operation.entityGeneration)
+            ?: throw SyncApplyDeferredException("Missing article identity mapping")
+        val binding = database.syncRuntimeDao().findBindingBySpace(operation.syncSpaceId)
+            ?: throw SyncApplyDeferredException("Missing local Space binding")
+        val article = boundedArticles.queryById(mapping.localId)?.article
+            ?: throw SyncApplyDeferredException("Missing article row")
         check(article.accountId == binding.localAccountId) { "Article belongs to another account" }
+        if (!winsArticleBody(operation, reference.manifest.hash)) return
 
+        val hash = reference.manifest.hash
         val bytes = localBlobStore.readVerified(hash)
-        blobState.registerManifest(
-            reference.manifest,
-            if (bytes == null) SyncBlobAvailabilityState.BLOB_MISSING else SyncBlobAvailabilityState.READY,
-        )
+        blobState.registerManifest(reference.manifest,
+            if (bytes == null) SyncBlobAvailabilityState.BLOB_MISSING else SyncBlobAvailabilityState.READY)
         blobState.replaceOwnerReference(
-            syncSpaceId = operation.syncSpaceId,
-            lane = operation.replicationLaneId,
-            ownerEntityType = operation.entityType,
-            ownerEntitySyncId = operation.entitySyncId,
-            ownerEntityGeneration = operation.entityGeneration,
-            referenceKind = reference.referenceKind,
-            hash = hash,
+            syncSpaceId = operation.syncSpaceId, lane = operation.replicationLaneId,
+            ownerEntityType = operation.entityType, ownerEntitySyncId = operation.entitySyncId,
+            ownerEntityGeneration = operation.entityGeneration, referenceKind = reference.referenceKind, hash = hash,
         )
-
-        val token =
-            SyncVersionToken.operation(
-                operation.actorIncarnationId,
-                operation.replicationLaneId,
-                operation.sequence,
-            )
-        val current =
-            fieldRows.find(SyncFieldStateRows.Field(
-                operation.syncSpaceId,
-                operation.entityType,
-                operation.entitySyncId,
-                SYNC_ARTICLE_FULL_CONTENT_FIELD,
-            ))
-        val winner =
-            resolveRetainedField(
-                operation,
-                SYNC_ARTICLE_FULL_CONTENT_FIELD,
-                JsonPrimitive(hash).toString(),
-                current,
-                SyncGenesisMergePolicy.DETERMINISTIC,
-            )
-        if (winner.token != token) return
-
-        if (
-            localEviction.isEvicted(
-                operation.syncSpaceId,
-                operation.entityType,
-                operation.entitySyncId,
-                operation.entityGeneration,
-                SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-            )
-        ) {
-            return
-        }
+        // 身份自身的胜者仍可保留引用；只有组件胜者可以写入共享业务行。
+        val target = articleBodies.currentArticle(mapping, operation.entitySyncId, hash) ?: return
         if (bytes == null || bytes.size.toLong() != reference.manifest.totalBytes) {
             blobState.markMissing(hash)
             throw SyncApplyDeferredException("BLOB_MISSING:$hash")
         }
-        blobState.markReadyVerified(hash, bytes.size.toLong())
-        if (
-            !readerCacheHelper.writeContentToCacheFromSync(
-                binding.localAccountId,
-                bytes.toString(Charsets.UTF_8),
-                mapping.localId,
-            )
-        ) {
+        // 单篇只能写这一篇缓存，不代表其他空间或同一哈希的全部引用已经物化。
+        if (!readerCacheHelper.writeContentToCacheFromSync(binding.localAccountId, bytes.toString(Charsets.UTF_8), target)) {
             throw SyncApplyDeferredException("Unable to materialize synced article full content")
         }
     }
 
-    internal suspend fun materializeSnapshotArticleFullContent(
-        syncSpaceId: String,
-        entitySyncId: String,
-        generation: Long,
-        localAccountId: Int,
-        localArticleId: String,
-        hash: String,
-    ) {
-        if (
-            localEviction.isEvicted(
-                syncSpaceId,
-                SyncEntityType.ARTICLE.wireName,
-                entitySyncId,
-                generation,
-                SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-            )
-        ) {
-            return
+    /** 核对协议字段和值指向同一篇正文，缺失依赖仍按原操作语义等待。 */
+    private fun articleBodyReference(operation: SyncOperationEntity, payload: JsonObject): SyncPayloadBlobRefWire {
+        val hash = payload["value"]?.jsonPrimitive?.content
+            ?: throw SyncApplyDeferredException("Article full-content operation has no Blob hash")
+        val reference = SyncBlobPayloadCodec.references(operation.payloadJson).singleOrNull {
+            it.field == SYNC_ARTICLE_FULL_CONTENT_FIELD && it.referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
+        } ?: throw SyncApplyDeferredException("Article full-content operation has no Blob reference")
+        require(reference.manifest.hash == hash) { "Article full-content field hash does not match Blob manifest" }
+        return reference
+    }
+
+    /** 使用与其它增量字段一致的完整历史裁决，不按接收顺序选正文。 */
+    private suspend fun winsArticleBody(operation: SyncOperationEntity, hash: String): Boolean {
+        val token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
+        val current = fieldRows.find(SyncFieldStateRows.Field(operation.syncSpaceId, operation.entityType,
+            operation.entitySyncId, SYNC_ARTICLE_FULL_CONTENT_FIELD))
+        val winner = resolveRetainedField(operation, SYNC_ARTICLE_FULL_CONTENT_FIELD,
+            JsonPrimitive(hash).toString(), current, SyncGenesisMergePolicy.DETERMINISTIC)
+        return winner.token == token
+    }
+
+    internal data class ArticleAttachment(
+        val syncSpaceId: String, val entitySyncId: String, val generation: Long,
+        val localAccountId: Int, val localArticleId: String, val hash: String,
+    )
+
+    /** 单包由外层事务保护，分页由外层投影屏障保护；单篇无权确认共享内容已经全部投影。 */
+    internal suspend fun materializeSnapshotArticleFullContent(input: ArticleAttachment) {
+        if (localEviction.isEvicted(input.syncSpaceId, SyncEntityType.ARTICLE.wireName, input.entitySyncId,
+                input.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)) return
+        try {
+            val manifest = database.syncBlobDao().findManifest(input.hash)
+                ?: throw SnapshotCorruptedError("Snapshot article has no Blob manifest: ${input.hash}")
+            val bytes = localBlobStore.readVerified(input.hash)
+            if (bytes == null) {
+                blobState.markArticleMissing(input.syncSpaceId, input.hash)
+                return
+            }
+            // 文件已按内容哈希校验；长度仍不一致说明清单矛盾，不能作为普通缺件反复下载。
+            if (bytes.size.toLong() != manifest.totalBytes) {
+                throw SnapshotCorruptedError("Snapshot article Blob size differs from its manifest: ${input.hash}")
+            }
+            check(readerCacheHelper.writeContentToCacheFromSync(input.localAccountId, bytes.toString(Charsets.UTF_8), input.localArticleId)) {
+                "Unable to materialize snapshot article full content"
+            }
+        } catch (failure: Throwable) {
+            // 单包回滚由外层 journal 继续；分页已提交的引用必须保留可补齐事实。
+            if (!database.inTransaction()) blobState.recordArticleFailure(input.syncSpaceId, input.hash, failure)
+            throw failure
         }
-        val manifest = database.syncBlobDao().findManifest(hash) ?: return
-        val bytes = localBlobStore.readVerified(hash)
-        if (bytes == null || bytes.size.toLong() != manifest.totalBytes) {
-            blobState.markMissing(hash)
-            return
-        }
-        blobState.markReadyVerified(hash, bytes.size.toLong())
-        readerCacheHelper.writeContentToCacheFromSync(
-            localAccountId,
-            bytes.toString(Charsets.UTF_8),
-            localArticleId,
-        )
     }
 
     /**

@@ -516,6 +516,32 @@ class AndroidSnapshotInstallServiceTest {
         assertEquals(SyncSpaceLifecycleState.ACTIVE.name, fixture.binding.lifecycleState)
     }
 
+    /** CORE 已观察后，FULL 的 STARTED 和 READY 都不能被 CORE 的迟到 tail 激活。 */
+    @Test fun staleTailCannotActivateAnotherInstall(): Unit = runBlocking {
+        val f = DatabaseFixture(1, "space-1")
+        val core = createValidBundleAndShards().first.copy(schemaVersion = PAGED_SNAPSHOT_FORMAT)
+        val full = core.copy(snapshotBundleId = "full", rootHash = "full-root")
+        val installer = f.createInstaller().also { it.transactionRunner = { block -> block() } }
+        `when`(f.syncGenesisDao.findBundle(core.snapshotBundleId)).thenReturn(core)
+        `when`(f.syncGenesisDao.findBundle(full.snapshotBundleId)).thenReturn(full)
+        `when`(f.syncInboxDao.listPending("space-1", 1)).thenReturn(emptyList())
+        val lanes = setOf("CORE_META", "AUTH", "AI_HISTORY")
+        SyncSnapshotInstallJournal.start(f.database, full, lanes, SyncCoverageVector(), 1L)
+        f.binding = f.binding.copy(lifecycleState = "REBASE_PREPARE")
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { installer.activateAfterTail(1, core.snapshotBundleId) }
+        }
+        assertEquals("REBASE_PREPARE", f.binding.lifecycleState)
+        SyncSnapshotInstallJournal.record(f.database, full, lanes, 2L)
+        f.binding = f.binding.copy(lifecycleState = "STAGING")
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { installer.activateAfterTail(1, core.snapshotBundleId) }
+        }
+        assertEquals("STAGING", f.binding.lifecycleState)
+        installer.activateAfterTail(1, full.snapshotBundleId)
+        assertEquals("ACTIVE", f.binding.lifecycleState)
+    }
+
     @Test fun completedStagingInstallDoesNotRematerializeConfig(): Unit = runBlocking {
         val fixture = DatabaseFixture(1, "space-1")
         val (bundle, shards) = createValidBundleAndShards()

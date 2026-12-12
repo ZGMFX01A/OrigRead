@@ -64,23 +64,27 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         emitAll(database.syncRunHistoryDao().observeForSpace(syncSpaceId, limit.coerceIn(1, HISTORY_RETENTION)))
     }
 
+    /** 端点键分配与写入同一事务，跨空间配对不得清除原端点的游标。 */
     suspend fun save(config: AndroidSyncEndpointConfig, now: Long = System.currentTimeMillis()) {
         require(config.syncSpaceId.isNotBlank()) { "syncSpaceId must not be blank" }
         val transport = config.transport.trim().ifBlank { "CLOUD" }.uppercase()
         val normalizedUrl = normalizeBaseUrl(config.baseUrl, transport)
-        val existing = database.syncEndpointDao().listAll().firstOrNull { it.endpointId == config.endpointId }
         database.withTransaction {
+            val records = database.syncEndpointDao().listAll()
+            val device = if (transport == "LAN") lanDeviceId(config.syncSpaceId, config.endpointId) else null
+            val id = if (device == null) config.endpointId else SyncLanEndpointKey(config.syncSpaceId, device).resolve(records)
+            val existing = records.firstOrNull { it.endpointId == id }
             if (
                 existing != null &&
                 (existing.syncSpaceId != config.syncSpaceId ||
                     existing.baseUrl != normalizedUrl ||
                     existing.transport != transport)
             ) {
-                database.syncPeerCursorDao().deleteCursor(config.endpointId)
+                database.syncPeerCursorDao().deleteCursor(id)
             }
             database.syncEndpointDao().upsert(
                 SyncEndpointEntity(
-                    endpointId = config.endpointId,
+                    endpointId = id,
                     syncSpaceId = config.syncSpaceId,
                     baseUrl = normalizedUrl,
                     accessToken = config.accessToken,
@@ -188,10 +192,12 @@ class AndroidSyncEndpointRegistry @Inject constructor(
                 coordinator.run(
                     syncSpaceId = current.syncSpaceId,
                     session = session,
-                    maxOperations = round.maxOperations,
-                    endpointId = current.endpointId,
-                    automaticMaintenance = true,
-                    onProgress = { journal.report(it, round.onProgress) },
+                    options = SyncSessionOptions(
+                        maxOperations = round.maxOperations,
+                        endpointId = current.endpointId,
+                        automaticMaintenance = true,
+                        onProgress = { journal.report(it, round.onProgress) },
+                    ),
                 )
             }
         }

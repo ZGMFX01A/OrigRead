@@ -1,91 +1,107 @@
 package me.ash.reader.infrastructure.sync.core
 
 import kotlinx.coroutines.CancellationException
-import me.ash.reader.infrastructure.db.AndroidDatabase
 
-/** Durable Peer 旧格式基线恢复独立编译，避免会话协程超过 JVM 单方法字节码上限。 */
-internal object SyncLegacyBaselineRecovery {
-    data class Input(
-        val space: String, val account: Int, val lanes: Set<String>, val now: Long,
-        val session: SyncEndpointSession, val installer: AndroidSnapshotInstallService,
-        val remote: SyncRemoteApplyCoordinator, val database: AndroidDatabase, val streaming: Boolean,
-        val report: suspend () -> Unit,
-        val stage: suspend (SyncSnapshotStreamManifestWire, Set<String>) -> ((String) -> SyncSnapshotShardWire),
-        val fetchBlobs: suspend (List<SyncSnapshotBlobIndex>, Set<String>) -> Unit,
-        val recover: suspend (Int, SyncSnapshotBundleWire?) -> Unit,
+/** Cloud 单包与流式恢复共用验证及安装规则；仅获取/暂存方式不同。 */
+internal class SyncLegacyBaselineRecovery(
+    private val peer: SyncSessionPeer,
+    private val input: Input,
+    private val publication: SyncLegacyPublication,
+) : SyncSnapshotExchange {
+    class Input(
+        val remote: SyncRemoteApplyCoordinator,
+        val installer: AndroidSnapshotInstallService,
+        val staging: SyncStreamStaging,
+        val blobs: SyncSnapshotBlobs,
+        val progress: SyncSessionProgressLog,
     )
 
-    /** 同步格式由协商能力决定；远端缺失基线时沿用真实本地 Recovery，不制造空快照。 */
-    suspend fun run(input: Input): String? {
-        if (input.streaming) {
-            val manifest = input.session.getLatestSnapshotStreamManifest("GC_BASELINE", input.lanes.toList())
-                ?: input.session.getLatestSnapshotStreamManifest("WORKING", input.lanes.toList())
-            if (manifest != null) return installStream(input, manifest)
+    /** 按协商能力读取对应格式；没有远端目标时直接走本机历史补齐。 */
+    override suspend fun baseline(lanes: Set<String>): String? {
+        if (peer.capabilities.streamingSnapshots) {
+            val manifest = peer.session.getLatestSnapshotStreamManifest("GC_BASELINE", lanes.toList())
+                ?: peer.session.getLatestSnapshotStreamManifest("WORKING", lanes.toList())
+            if (manifest != null) return stream(manifest, lanes)
         } else {
-            val snapshot = input.session.getLatestSnapshot("GC_BASELINE", input.lanes.toList())
-                ?: input.session.getLatestSnapshot("WORKING", input.lanes.toList())
-            if (snapshot != null) return installWire(input, snapshot)
+            val snapshot = peer.session.getLatestSnapshot("GC_BASELINE", lanes.toList())
+                ?: peer.session.getLatestSnapshot("WORKING", lanes.toList())
+            if (snapshot != null) return wire(snapshot, lanes)
         }
-        input.recover(input.account, null)
-        return null
+        return rewind(lanes)
     }
 
-    /** 完整流式清单必须匹配空间/域；只有完成安装才删除暂存 shard。 */
-    private suspend fun installStream(input: Input, manifest: SyncSnapshotStreamManifestWire): String? {
-        requireScope(input, manifest.syncSpaceId, manifest.shardDescriptors.map { it.replicationLaneId }.toSet())
-        val peer = trustedAuthor(input, manifest.authorDeviceId)
-        input.report()
-        try {
-            val loader = input.stage(manifest, input.lanes)
-            val result = input.installer.installStream(input.account, manifest, peer, loader, input.now, input.lanes)
-            input.database.syncGenesisDao().deleteStreamShards(input.space, manifest.snapshotBundleId)
-            input.database.syncGenesisDao().deleteStreamStage(input.space, manifest.snapshotBundleId)
-            input.report()
-            return result.snapshotBundleId
-        } catch (error: Throwable) {
-            // 取消必须向上抛出；需要本地恢复时重新核对不可变远端目标，其他安装错误显式失败。
-            if (error is CancellationException) throw error
-            if (error !is SyncLocalRecoverySnapshotRequiredException) throw SyncSessionSnapshotInstallException(
-                "Failed to install streamed baseline snapshot: ${error.message}", error)
-            val target = input.session.getLatestSnapshot(manifest.snapshotClass, input.lanes.toList())
+    /** 流式安装拒绝覆盖本机事实时，重新取得完全相同的目标用于因果合并。 */
+    private suspend fun stream(manifest: SyncSnapshotStreamManifestWire, lanes: Set<String>): String? {
+        requireScope(manifest.syncSpaceId, manifest.shardDescriptors.map { it.replicationLaneId }, lanes)
+        val author = trustedAuthor(manifest.authorDeviceId)
+        input.progress.report("SYNCING_SNAPSHOT")
+        val result = try {
+            val loader = input.staging.stage(manifest, lanes)
+            input.installer.installStream(peer.account, manifest, author, loader, peer.now, lanes)
+        } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
+            // 不能用移动中的新远端头替代已经暂存的目标。
+            val target = peer.session.getLatestSnapshot(manifest.snapshotClass, lanes.toList())
                 ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: recovery target disappeared while streamed baseline was staged")
             check(target.snapshotBundleId == manifest.snapshotBundleId && target.rootHash == manifest.rootHash) {
                 "REBASE_UNSAFE: recovery target changed while streamed baseline was staged"
             }
-            input.recover(input.account, target)
+            publication.recover(lanes, target)
             return null
+        } catch (failure: Exception) {
+            // 保留安装阶段与底层异常，取消原样交还上层。
+            throw installationError(failure)
         }
+        input.staging.complete(manifest.snapshotBundleId)
+        input.progress.report("SYNCING_SNAPSHOT")
+        return result.snapshotBundleId
     }
 
-    /** 聚合旧格式仅用于既有 Durable Peer；LAN 继续使用分页协议。 */
-    private suspend fun installWire(input: Input, snapshot: SyncSnapshotBundleWire): String? {
-        requireScope(input, snapshot.syncSpaceId, snapshot.shards.map { it.replicationLaneId }.toSet())
-        val peer = trustedAuthor(input, snapshot.authorDeviceId)
-        input.report()
-        try {
-            input.fetchBlobs(snapshot.shards.map(SyncSnapshotBlobIndex::fromShard), input.lanes)
-            val result = input.installer.installWire(input.account, snapshot, peer, input.now, input.lanes)
-            input.report()
-            return result.snapshotBundleId
-        } catch (error: Throwable) {
-            // Recovery 请求沿用原始目标；普通错误不退化为成功结果。
-            if (error is CancellationException) throw error
-            if (error !is SyncLocalRecoverySnapshotRequiredException) throw SyncSessionSnapshotInstallException(
-                "Failed to install baseline snapshot: ${error.message}", error)
-            input.recover(input.account, snapshot)
+    /** 单包仅处理选择域内的正文，再将原包交给正式安装器。 */
+    private suspend fun wire(snapshot: SyncSnapshotBundleWire, lanes: Set<String>): String? {
+        requireScope(snapshot.syncSpaceId, snapshot.shards.map { it.replicationLaneId }, lanes)
+        val author = trustedAuthor(snapshot.authorDeviceId)
+        input.progress.report("SYNCING_SNAPSHOT")
+        val result = try {
+            for (shard in snapshot.shards) {
+                if (shard.replicationLaneId in lanes) input.blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard))
+            }
+            input.installer.installWire(peer.account, snapshot, author, peer.now, lanes)
+        } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
+            // 旧协议只发布本地恢复视图，未发生本机安装，不产生待激活 ID。
+            publication.recover(lanes, snapshot)
             return null
+        } catch (failure: Exception) {
+            // 普通安装失败不得退化为成功结果。
+            throw installationError(failure)
         }
+        input.progress.report("SYNCING_SNAPSHOT")
+        return result.snapshotBundleId
     }
 
-    /** 作者身份通过当前已验证空间信任查找，不能接受清单自报公钥。 */
-    private suspend fun trustedAuthor(input: Input, author: String?): SyncPeerKey {
+    /** 保留取消语义，普通错误保留原因供端点历史展示。 */
+    private fun installationError(error: Exception): Exception =
+        if (error is CancellationException) error
+        else SyncSessionSnapshotInstallException("Failed to install baseline snapshot: ${error.message}", error)
+
+    /** 作者通过当前空间信任记录查找，不能接受清单自报公钥。 */
+    private fun trustedAuthor(author: String?): SyncPeerKey {
         val id = author ?: throw SyncSessionBaselineMissingException("Baseline snapshot has no author")
-        return input.remote.trustedPeer(input.space, id)
+        return input.remote.trustedPeer(peer.space, id)
             ?: throw SyncSessionBaselineMissingException("Baseline snapshot author is not trusted")
     }
 
-    /** 旧格式也必须覆盖所有协商域，不能把部分视图安装成完整基线。 */
-    private fun requireScope(input: Input, space: String, lanes: Set<String>) {
-        check(space == input.space && lanes.containsAll(input.lanes)) { "Snapshot is outside the negotiated space or lane policy" }
+    /** 部分范围不能冒充完整安装。 */
+    private fun requireScope(space: String, available: List<String>, lanes: Set<String>) {
+        check(space == peer.space && available.containsAll(lanes)) { "Snapshot is outside the negotiated space or lane policy" }
     }
+
+    /** 仅在服务端需要历史时反向发布，本机没有新增安装。 */
+    override suspend fun rewind(lanes: Set<String>): String? {
+        publication.recover(lanes, null)
+        return null
+    }
+
+    /** Cloud 晋升和发送使用同一份已选定的持久化清单。 */
+    override suspend fun publishGc(working: String, lanes: Set<String>, checkpoint: String): String =
+        publication.publishGc(working, lanes, checkpoint)
 }

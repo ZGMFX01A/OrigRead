@@ -30,6 +30,7 @@ class SyncPagedSessionSnapshots @Inject constructor(
     @Inject lateinit var merger: SyncPagedRecoveryMerge
     @Inject lateinit var promotion: SyncPagedSnapshotPromotion
     @Inject lateinit var runtime: SyncRuntimeCoordinator
+    @Inject lateinit var owners: SyncSnapshotSpaceOwner
     data class Context(val session: SyncEndpointSession, val now: Long, val authorize: suspend () -> Unit,
         val fetchBlobs: suspend (SyncSnapshotBlobIndex) -> Unit, val uploadBlobs: suspend (SyncSnapshotBlobIndex) -> Unit) {
         // 队列归属单次 Peer 会话，失败时随 Context 释放，不跨并发会话共享可变状态。
@@ -64,7 +65,10 @@ class SyncPagedSessionSnapshots @Inject constructor(
         transfer.receive(SyncPagedSnapshotTransfer.Options(manifest, context.session, context.authorize, context.now))
         verifyForSession(manifest)
         context.lazyDownloads[manifest.snapshotBundleId] = manifest
-        for (index in blobIndexes(manifest)) if (index.replicationLaneId != "ARTICLE_STATE") context.fetchBlobs(index)
+        for (index in blobIndexes(manifest, articles = false)) {
+            context.authorize()
+            context.fetchBlobs(index)
+        }
         return manifest
     }
 
@@ -73,11 +77,11 @@ class SyncPagedSessionSnapshots @Inject constructor(
         val manifest = exporter.manifest(scope)
         hold(context, manifest.snapshotBundleId)
         verifyForSession(manifest)
-        for (index in blobIndexes(manifest)) {
-            if (index.replicationLaneId == "ARTICLE_STATE") {
-                context.lazyUploads[manifest.snapshotBundleId] = manifest
-                continue
-            }
+        // 延迟队列保存清单身份，不在元数据阶段反复查找所有文章引用。
+        if (manifest.lanes.any { it.replicationLaneId == SyncReplicationLane.ARTICLE_STATE.wireName }) {
+            context.lazyUploads[manifest.snapshotBundleId] = manifest
+        }
+        for (index in blobIndexes(manifest, articles = false)) {
             context.authorize()
             context.uploadBlobs(index)
         }
@@ -92,12 +96,14 @@ class SyncPagedSessionSnapshots @Inject constructor(
 
     /** 每个 Peer 使用自己的队列；正文引用仍从持久索引逐条读取。 */
     suspend fun flushLazyBlobs(context: Context) {
-        for (manifest in context.lazyUploads.values) for (index in blobIndexes(manifest)) {
-            if (index.replicationLaneId == "ARTICLE_STATE") { context.authorize(); context.uploadBlobs(index) }
+        for (manifest in context.lazyUploads.values) for (index in blobIndexes(manifest, articles = true)) {
+            context.authorize()
+            context.uploadBlobs(index)
         }
         context.lazyUploads.clear()
-        for (manifest in context.lazyDownloads.values) for (index in blobIndexes(manifest)) {
-            if (index.replicationLaneId == "ARTICLE_STATE") { context.authorize(); context.fetchBlobs(index) }
+        for (manifest in context.lazyDownloads.values) for (index in blobIndexes(manifest, articles = true)) {
+            context.authorize()
+            context.fetchBlobs(index)
         }
         context.lazyDownloads.clear()
     }
@@ -109,8 +115,29 @@ class SyncPagedSessionSnapshots @Inject constructor(
         return installer.install(SyncPagedSnapshotInstaller.Options(accountId, json.decodeFromString(stored.manifestJson), now))
     }
 
+    internal data class Observation(val mergeRequired: Boolean, val staged: String? = null)
+
+    /** 接收页期间可能已有同空间安装在建索引。等其退出再判断，不能拿旧 CORE 观察触发一次全库合并。 */
+    internal suspend fun observe(context: Context, account: Int, target: SyncPagedSnapshotManifest): Observation =
+        owners.afterPending(target.syncSpaceId) {
+            // 此处仅读取本地授权和策略；网络收发、合并和捕获均在准入锁外进行。
+            context.authorize()
+            val binding = database.syncRuntimeDao().findBinding(account)
+            check(binding != null && binding.syncSpaceId == target.syncSpaceId) {
+                "REBASE_UNSAFE: account changed during Snapshot observation"
+            }
+            check(binding.lifecycleState != SyncSpaceLifecycleState.REBASE_PREPARE.name) {
+                "SNAPSHOT_JOB_CONFLICT: incomplete installation must resume before observing Genesis"
+            }
+            if (hasUnobservedGenesis(target)) return@afterPending Observation(mergeRequired = true)
+            val staged = if (binding.lifecycleState == SyncSpaceLifecycleState.STAGING.name) {
+                SyncSnapshotInstallJournal.read(database, target.syncSpaceId)?.targetSnapshotBundleId
+            } else null
+            Observation(mergeRequired = false, staged = staged)
+        }
+
     /** Genesis 可以具有零前缀，是否已经观察必须读取轻量基线身份。 */
-    suspend fun hasUnobservedGenesis(manifest: SyncPagedSnapshotManifest): Boolean {
+    private suspend fun hasUnobservedGenesis(manifest: SyncPagedSnapshotManifest): Boolean {
         val observed = runtime.observedGenesisBaselines(manifest.syncSpaceId)
         return manifest.lanes.any { lane -> store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId,
             lane.replicationLaneId, "GENESIS")).any {
@@ -136,13 +163,14 @@ class SyncPagedSessionSnapshots @Inject constructor(
     }
 
     /** 操作已全部保留时直接发送；真实历史缺口才由 OWNER 接受最终不可变身份。 */
-    suspend fun recover(context: Context, input: Recovery) {
+    suspend fun recover(context: Context, input: Recovery): String {
         val preview = mergeLocal(context, input.baseline)
-        install(context, input.baseline, preview)
+        // 本机安装的是 preview；对外晋升的变体身份不能用来激活本机 journal。
+        val installed = install(context, input.baseline, preview)
         input.pushOperations()
         if (coverageDominates(input.retained(), preview.coverage)) {
             push(context, SyncPagedSnapshotExport.Scope(preview.snapshotBundleId, input.baseline.lanes))
-            return
+            return installed
         }
         val id = promotion.variantId(preview, SyncSnapshotClass.BOOTSTRAP_RECOVERY.name)
         val acceptance = input.accept(id, input.baseline.target?.coverage)
@@ -151,6 +179,7 @@ class SyncPagedSessionSnapshots @Inject constructor(
         push(context, SyncPagedSnapshotExport.Scope(recovery.snapshotBundleId, input.baseline.lanes))
         context.authorize()
         context.session.acceptRecoverySnapshot(recovery.snapshotBundleId, acceptance)
+        return installed
     }
 
     /** GC 晋升同样使用固定 scope 和新 ID，失败必须显式暴露。 */
@@ -162,8 +191,21 @@ class SyncPagedSessionSnapshots @Inject constructor(
 
     /** finally 释放本轮全部消费根；失败队列不会遗留给其他会话。 */
     fun release(context: Context) {
-        context.leases.forEach { (bundle, owner) -> store.lifecycle.release(bundle, owner) }
-        context.leases.clear(); context.lazyDownloads.clear(); context.lazyUploads.clear()
+        var failure: Exception? = null
+        for ((bundle, owner) in context.leases) {
+            try {
+                store.lifecycle.release(bundle, owner)
+            } catch (error: Exception) {
+                // 一个根释放失败也要尝试归还其他租约，保留首个失败和后续原因。
+                val primary = failure ?: error
+                if (primary !== error) primary.addSuppressed(error)
+                failure = primary
+            }
+        }
+        context.leases.clear()
+        context.lazyDownloads.clear()
+        context.lazyUploads.clear()
+        failure?.let { throw it }
     }
 
     /** 每个根的租约覆盖页面、安装、合并以及延迟正文消费。 */
@@ -172,8 +214,9 @@ class SyncPagedSessionSnapshots @Inject constructor(
     }
 
     /** 每个拥有者单独沿用正文的授权接口，内存与当前记录有关而不与总库大小有关。 */
-    private fun blobIndexes(manifest: SyncPagedSnapshotManifest): Sequence<SyncSnapshotBlobIndex> = sequence {
+    private fun blobIndexes(manifest: SyncPagedSnapshotManifest, articles: Boolean): Sequence<SyncSnapshotBlobIndex> = sequence {
         for (lane in manifest.lanes) {
+            if ((lane.replicationLaneId == SyncReplicationLane.ARTICLE_STATE.wireName) != articles) continue
             for (reference in store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, lane.replicationLaneId, "BLOB_REFERENCE"))) {
                 val hash = reference.value.getValue("hash").jsonPrimitive.content
                 val blob = checkNotNull(store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId,

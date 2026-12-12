@@ -959,14 +959,11 @@ class AndroidSnapshotInstallService @Inject constructor(
                     newLocalId
                 }
                 articleSnapshot.fullContentHash?.let { hash ->
-                    businessApplier?.materializeSnapshotArticleFullContent(
-                        syncSpaceId = bundle.syncSpaceId,
-                        entitySyncId = articleSnapshot.syncId,
-                        generation = articleGeneration,
-                        localAccountId = localAccountId,
-                        localArticleId = localArticleId,
-                        hash = hash,
-                    )
+                    businessApplier?.materializeSnapshotArticleFullContent(AndroidSyncBusinessApplier.ArticleAttachment(
+                        syncSpaceId = bundle.syncSpaceId, entitySyncId = articleSnapshot.syncId,
+                        generation = articleGeneration, localAccountId = localAccountId,
+                        localArticleId = localArticleId, hash = hash,
+                    ))
                 }
                 materializedCount++
             }
@@ -2127,38 +2124,32 @@ class AndroidSnapshotInstallService @Inject constructor(
         return RssHubSettings(enabled = enabled, instances = instances)
     }
 
+    /** 尾部拉取期间可能被另一安装替换。绑定、完成回执、待应用日志和 ACTIVE 必须在同一事务核对并发布。 */
     suspend fun activateAfterTail(
         localAccountId: Int,
         snapshotBundleId: String,
         now: Long = System.currentTimeMillis(),
         pausedLanes: List<String> = emptyList(),
-    ) {
+    ): Unit = runInTransaction {
         val binding = database.syncRuntimeDao().findBinding(localAccountId)
             ?: error("Local account $localAccountId has no sync space binding")
-        check(
-            binding.lifecycleState in
-                setOf(
-                    SyncSpaceLifecycleState.STAGING.name,
-                    SyncSpaceLifecycleState.REBASE_PREPARE.name,
-                )
-        ) {
-            "Snapshot baseline is not in REBASE_PREPARE"
+        check(binding.lifecycleState == SyncSpaceLifecycleState.STAGING.name) {
+            "SNAPSHOT_JOB_CONFLICT: installation is not waiting for tail activation"
         }
         val bundle = database.syncGenesisDao().findBundle(snapshotBundleId)
             ?: error("Staged Snapshot $snapshotBundleId was not found")
         check(bundle.syncSpaceId == binding.syncSpaceId) { "Staged Snapshot belongs to another Sync Space" }
+        val ready = SyncSnapshotInstallJournal.read(database, binding.syncSpaceId)
+        check(ready?.targetSnapshotBundleId == snapshotBundleId &&
+            SyncSnapshotInstallJournal.scope(ready).rootHash == bundle.rootHash) {
+            "SNAPSHOT_JOB_CONFLICT: staged Snapshot changed during tail replay"
+        }
         val pending = if (pausedLanes.isEmpty()) database.syncInboxDao().listPending(binding.syncSpaceId, 1)
             else database.syncInboxDao().listPendingAllowed(binding.syncSpaceId, pausedLanes, 1)
-        check(pending.isEmpty()) {
-            "Snapshot Tail still has unapplied operations"
-        }
-        database.syncRuntimeDao().upsertBinding(
-            binding.copy(
-                lifecycleState = SyncSpaceLifecycleState.ACTIVE.name,
-                genesisSessionId = null,
-                updatedAt = now,
-            )
-        )
+        check(pending.isEmpty()) { "Snapshot Tail still has unapplied operations" }
+        database.syncRuntimeDao().upsertBinding(binding.copy(
+            lifecycleState = SyncSpaceLifecycleState.ACTIVE.name, genesisSessionId = null, updatedAt = now,
+        ))
     }
 
     private fun decodeLibraryState(value: String): GenesisLibraryState {

@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
@@ -83,11 +84,18 @@ class SyncPagedReaderRestore @Inject constructor(
     suspend fun materializeAttachment(options: Options) {
         check(!database.inTransaction()) { "Snapshot article attachment cannot inherit Reader transaction" }
         val fields = options.value.getValue("fields").jsonObject
+        val hash = nullableText(fields, "fullContentHash") ?: return
         val id = options.value.getValue("entitySyncId").jsonPrimitive.content
-        val mapping = checkNotNull(database.syncIdentityMappingDao().findBySyncId(options.space, "article", id))
-        nullableText(fields, "fullContentHash")?.let { hash ->
-            applier.materializeSnapshotArticleFullContent(syncSpaceId = options.space, entitySyncId = mapping.syncId,
-                generation = mapping.generation, localAccountId = options.accountId, localArticleId = mapping.localId, hash = hash)
+        // 分页实体事务已经结束；从确认当前身份、驱逐状态到写缓存必须与本机清理串行。
+        database.syncProjectionMutex.withLock {
+            val generation = options.value.getValue("generation").jsonPrimitive.long
+            val mapping = checkNotNull(identities.aliases.resolveMapping(options.space, "article", id, generation)) {
+                "REBASE_UNSAFE: article attachment identity or generation changed"
+            }
+            applier.materializeSnapshotArticleFullContent(AndroidSyncBusinessApplier.ArticleAttachment(
+                syncSpaceId = options.space, entitySyncId = mapping.syncId, generation = mapping.generation,
+                localAccountId = options.accountId, localArticleId = mapping.localId, hash = hash,
+            ))
         }
     }
 
