@@ -28,7 +28,13 @@ internal class SyncPagedSnapshotDatabase(context: Context) :
         if (oldVersion < CLEANUP_STORE_VERSION) database.execSQL(PAGED_SNAPSHOT_CLEANUP_SCHEMA)
         if (oldVersion < SOURCE_STORE_VERSION) PAGED_SNAPSHOT_SOURCE_SCHEMA.split(';').filter { it.isNotBlank() }.forEach { database.execSQL(it) }
         if (oldVersion < SOURCE_STORE_VERSION) database.execSQL(PAGED_SNAPSHOT_BATCH_SCHEMA)
-        if (oldVersion < STORE_VERSION) PAGED_SNAPSHOT_DERIVED_SCHEMA.forEach(database::execSQL)
+        if (oldVersion < DERIVED_STORE_VERSION) PAGED_SNAPSHOT_DERIVED_SCHEMA.forEach(database::execSQL)
+        // 私有库升级后由验证缓存安装新触发器，旧修订和已下载页面原样保留。
+        for (table in REVISION_TABLES) {
+            for (action in listOf("insert", "update", "delete", "update_old")) {
+                database.execSQL("DROP TRIGGER IF EXISTS ${table}_${action}_revision")
+            }
+        }
     }
 
     companion object {
@@ -43,7 +49,9 @@ internal class SyncPagedSnapshotDatabase(context: Context) :
         /** v5 仅增加本地来源池，v4 已有跨库级联正文清理计划。 */
         private const val SOURCE_STORE_VERSION = 5
         /** v6 新增可重建字段轻索引与实体关系索引，原始页和签名继续保留。 */
-        private const val STORE_VERSION = 6
+        private const val DERIVED_STORE_VERSION = 6
+        /** 修订触发器不再受外层冲突处理覆盖。 */
+        private const val STORE_VERSION = 7
     }
 }
 

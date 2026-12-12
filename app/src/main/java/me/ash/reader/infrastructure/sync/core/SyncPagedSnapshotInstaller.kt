@@ -155,7 +155,7 @@ class SyncPagedSnapshotInstaller @Inject constructor(
             SyncSnapshotCancellation.checkpoint()
             try {
                 validation.verifyWithinProjectionBarrier(manifest)
-                sourceCompletion.complete(manifest, options.now)
+                sourceCompletion.complete(SyncSnapshotSourceCompletion.Publication(manifest, options.now, validation))
                 database.withTransaction {
                     validation.verifyWithinDatabaseTransaction(manifest)
                     val currentBinding = checkNotNull(database.syncRuntimeDao().findBinding(options.accountId))

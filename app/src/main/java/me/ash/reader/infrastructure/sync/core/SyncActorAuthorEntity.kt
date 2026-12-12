@@ -20,10 +20,13 @@ val MIGRATION_24_25 = object : Migration(24, 25) {
     }
 }
 
+/** 已绑定的作者不能被外层 REPLACE 改写；异主操作始终中止。 */
 fun installActorAuthorTrigger(db: SupportSQLiteDatabase) {
     db.execSQL("""
         CREATE TRIGGER IF NOT EXISTS sync_operation_bind_author BEFORE INSERT ON sync_operation_log BEGIN
-          INSERT OR IGNORE INTO sync_actor_author VALUES(NEW.syncSpaceId,NEW.actorIncarnationId,NEW.authorDeviceId);
+          INSERT INTO sync_actor_author SELECT NEW.syncSpaceId,NEW.actorIncarnationId,NEW.authorDeviceId
+          WHERE NOT EXISTS(SELECT 1 FROM sync_actor_author WHERE syncSpaceId=NEW.syncSpaceId
+            AND actorIncarnationId=NEW.actorIncarnationId);
           SELECT CASE WHEN EXISTS(SELECT 1 FROM sync_actor_author WHERE syncSpaceId=NEW.syncSpaceId
             AND actorIncarnationId=NEW.actorIncarnationId AND authorDeviceId<>NEW.authorDeviceId)
             THEN RAISE(ABORT,'AUTH_FAILED: actor belongs to another author') END;

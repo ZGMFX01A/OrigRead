@@ -8,7 +8,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.WeakHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 /** 单行字段按小块读取，巨大的消息/正文不会作为一个 CursorWindow 单元格返回。 */
 class SyncSnapshotSqlRows @Inject constructor() {
@@ -18,27 +17,24 @@ class SyncSnapshotSqlRows @Inject constructor() {
     private data class Schema(val version: Long, val tables: MutableMap<String, List<String>>)
     private val schemas = WeakHashMap<SupportSQLiteDatabase, Schema>()
 
-    /** 业务源只查询 rowid 游标，实际字段在需要输出当前记录时读取。 */
+    /**
+     * 按原始字段或 Dot 顺序一次读出轻量行号。Room 的 WAL 读写可能使用不同连接，
+     * 不能跨挂起点复用 TEMP 表。七万行约占 547 KiB，不加载任何正文或 JSON。
+     */
     suspend fun forEachRowId(selection: Selection, consume: suspend (Long) -> Unit) {
         refreshSchema(selection.database)
-        val database = selection.database
-        val name = "snapshot_row_ids_${selectionSequence.incrementAndGet()}"
-        // 原查询可能按字段或 Dot 排序；一次固化顺序后用 ordinal 分批，不能改为 rowid 顺序改变 wire。
-        database.execSQL("CREATE TEMP TABLE $name(ordinal INTEGER PRIMARY KEY,source_id INTEGER NOT NULL)")
-        try {
-            database.execSQL("INSERT INTO $name(source_id) ${selection.sql}", selection.arguments)
-            var after = 0L
-            while (true) {
-                SyncSnapshotCancellation.checkpoint()
-                val batch = database.query("SELECT ordinal,source_id FROM $name WHERE ordinal>? ORDER BY ordinal LIMIT $ROW_ID_BATCH", arrayOf(after)).use { cursor ->
-                    buildList { while (cursor.moveToNext()) add(cursor.getLong(0) to cursor.getLong(1)) }
-                }
-                if (batch.isEmpty()) return
-                for ((ordinal, sourceId) in batch) { consume(sourceId); after = ordinal }
+        val ids = selection.database.query(selection.sql, selection.arguments).use { cursor ->
+            val ordered = LongArray(cursor.count)
+            while (cursor.moveToNext()) {
+                if (cursor.position % ROW_ID_BATCH == 0) SyncSnapshotCancellation.checkpoint()
+                ordered[cursor.position] = cursor.getLong(0)
             }
-        } finally {
-            // 消费会进入其他数据库，所有源 Cursor 在回调前关闭，临时轻索引退出时删除。
-            database.execSQL("DROP TABLE $name")
+            ordered
+        }
+        // 回调可写入其他数据库；此时源 Cursor 已释放，不拉长连接租期。
+        ids.forEachIndexed { index, id ->
+            if (index % ROW_ID_BATCH == 0) SyncSnapshotCancellation.checkpoint()
+            consume(id)
         }
     }
 
@@ -113,9 +109,7 @@ class SyncSnapshotSqlRows @Inject constructor() {
     }
 
     companion object {
-        /** 临时元数据索引名称仅来自进程内序号，不含外部 SQL 标识符。 */
-        private val selectionSequence = AtomicLong()
-        /** 固定顺序元数据按 256 行读取，回调不持有源库 Cursor。 */
+        /** 在行号读取和消费阶段按批检查取消。 */
         private const val ROW_ID_BATCH = 256
         /** 每列只预读 2 KiB，超长正文继续走原有无总量截断的 UTF-8 分块读取器。 */
         private const val SCALAR_TEXT_BYTES = 2048

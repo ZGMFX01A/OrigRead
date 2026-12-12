@@ -1,7 +1,6 @@
 package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
-import androidx.room.withTransaction
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -12,10 +11,8 @@ import me.ash.reader.infrastructure.db.AndroidDatabase
 class SyncPagedFieldRestore @Inject constructor(
     private val database: AndroidDatabase,
     private val store: SyncPagedSnapshotStore,
-    private val resolver: SyncPagedFieldResolver,
+    private val index: SyncSnapshotFieldIndex,
 ) {
-    @Inject lateinit var index: SyncSnapshotFieldIndex
-    @Inject lateinit var operationEvidence: SyncPagedOperationEvidence
     @Inject lateinit var batches: SyncSnapshotReaderBatches
     data class Options(val manifest: SyncPagedSnapshotManifest, val lane: String, val now: Long) {
         val bundleId get() = manifest.snapshotBundleId
@@ -28,11 +25,11 @@ class SyncPagedFieldRestore @Inject constructor(
         batches.apply(SyncSnapshotReaderBatches.Phase(options.manifest, "fields:${options.lane}"), store.compactRecords(filter)) { record ->
             database.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(restoredVersion(options, record)))
         }
-        index.forEach(SyncSnapshotFieldIndex.Options(options.bundleId, options.lane) { field ->
-            val records = filter.copy(entityType = field.type, entitySyncId = field.id, generation = field.generation, fieldId = field.field)
-            val winner = resolver.resolve(SyncPagedFieldResolver.Options(records, field.field, includeSource = false))
-            database.withTransaction { database.syncInboxDao().upsertFieldVersion(restoredVersion(options, winner)) }
-        })
+        // 候选全部持久化后再按相同的字节和条数预算恢复胜者，不为每个字段单独提交事务。
+        val phase = SyncSnapshotReaderBatches.Phase(options.manifest, "winners:${options.lane}")
+        batches.apply(phase, index.winners(filter)) { record ->
+            database.syncInboxDao().upsertFieldVersion(restoredVersion(options, record))
+        }
     }
 
     /** 原操作和候选同事务恢复；sourceOperationId 不能在快照安装时清空。 */

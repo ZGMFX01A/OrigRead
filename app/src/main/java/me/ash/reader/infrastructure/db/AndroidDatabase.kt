@@ -53,6 +53,7 @@ import me.ash.reader.infrastructure.sync.core.MIGRATION_29_30
 import me.ash.reader.infrastructure.sync.core.MIGRATION_30_31
 import me.ash.reader.infrastructure.sync.core.MIGRATION_32_33
 import me.ash.reader.infrastructure.sync.core.MIGRATION_33_34
+import me.ash.reader.infrastructure.sync.core.MIGRATION_35_36
 import me.ash.reader.infrastructure.sync.core.SyncSnapshotInstallProgress
 import me.ash.reader.infrastructure.sync.core.SyncSnapshotInstallProgressDao
 import me.ash.reader.infrastructure.sync.core.SyncSnapshotAuthorityRevision
@@ -148,7 +149,7 @@ import java.util.*
         SyncSnapshotInstallProgress::class,
         SyncSnapshotAuthorityRevision::class,
     ],
-    version = 35,
+    version = 36,
     autoMigrations = [
         AutoMigration(from = 5, to = 6),
         AutoMigration(from = 5, to = 7),
@@ -277,4 +278,5 @@ val allMigrations = arrayOf(
     MIGRATION_32_33,
     MIGRATION_33_34,
     MIGRATION_34_35,
+    MIGRATION_35_36,
 )

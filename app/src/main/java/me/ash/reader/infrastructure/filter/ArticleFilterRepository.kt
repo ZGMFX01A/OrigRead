@@ -15,9 +15,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import androidx.room.InvalidationTracker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
+/** 跨端同步和过滤器共用的本地文档键。 */
+private const val FILTER_STATE_KEY = "article-filter.rules"
+/** 只保留最近的本机过滤命中历史。 */
 private const val ARTICLE_FILTER_HISTORY_LIMIT = 200
 
 @Serializable
@@ -113,15 +119,20 @@ class ArticleFilterRepository @Inject constructor(
     private val mutableRulesFlow = MutableStateFlow(cachedBundle.rules)
     val rulesFlow: StateFlow<List<ArticleFilterRule>> = mutableRulesFlow.asStateFlow()
 
-    private val configObserver = object : InvalidationTracker.Observer("local_config_state") {
-        override fun onInvalidated(tables: Set<String>) {
-            val rules = cachedBundle.rules
-            cachedCompiledRules = ArticleFilterMatcher.compile(rules)
-            mutableRulesFlow.value = rules
+    /** 快照期间订阅由可见性 DAO 挂起；不要在 Room 失效回调线程直接读取被围栏保护的业务表。 */
+    @Inject
+    internal fun observeCommittedRules(@ApplicationScope scope: CoroutineScope) {
+        val store = requireNotNull(liveDatabase)
+        scope.launch {
+            store.localConfigStateDao().observe(FILTER_STATE_KEY).distinctUntilChanged().collect { raw ->
+                val bundle = json.decodeFromString<ArticleFilterRuleBundle>(requireNotNull(raw))
+                if (bundle.rules != mutableRulesFlow.value) {
+                    cachedCompiledRules = ArticleFilterMatcher.compile(bundle.rules)
+                    mutableRulesFlow.value = immutableRules(bundle.rules)
+                }
+            }
         }
     }
-
-    init { database?.invalidationTracker?.addObserver(configObserver) }
 
     fun getAll(): List<ArticleFilterRule> = cachedBundle.rules
 
@@ -292,11 +303,11 @@ class ArticleFilterRepository @Inject constructor(
         val store = database
         if (store == null) AtomicJsonFileStore.writeAtomicText(ruleFile, content)
         else store.openHelper.writableDatabase.execSQL(
-            "INSERT OR REPLACE INTO local_config_state (`key`,value) VALUES('article-filter.rules',?)", arrayOf(content))
+            "INSERT OR REPLACE INTO local_config_state (`key`,value) VALUES(?,?)", arrayOf(FILTER_STATE_KEY, content))
     }
 
     private fun readDatabaseBundle(): ArticleFilterRuleBundle? =
-        database?.openHelper?.writableDatabase?.query("SELECT value FROM local_config_state WHERE `key`='article-filter.rules'")?.use {
+        database?.openHelper?.writableDatabase?.query("SELECT value FROM local_config_state WHERE `key`=?", arrayOf(FILTER_STATE_KEY))?.use {
             if (it.moveToFirst()) json.decodeFromString<ArticleFilterRuleBundle>(it.getString(0)) else null
         }
 

@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.db
 
+import kotlinx.coroutines.flow.Flow
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import androidx.room.Dao
@@ -16,6 +17,10 @@ data class LocalConfigStateEntity(@PrimaryKey val key: String, val value: String
 interface LocalConfigStateDao {
     @Query("SELECT value FROM local_config_state WHERE `key`=:key")
     suspend fun read(key: String): String?
+
+    /** 订阅已提交配置，通过同一 DAO 可见性协议等待快照正式发布。 */
+    @Query("SELECT value FROM local_config_state WHERE `key`=:key")
+    fun observe(key: String): Flow<String?>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun write(value: LocalConfigStateEntity)

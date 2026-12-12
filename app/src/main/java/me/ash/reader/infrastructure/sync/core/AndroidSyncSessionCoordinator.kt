@@ -1042,6 +1042,8 @@ class AndroidSyncSessionCoordinator @Inject constructor(
                 remoteReceived = pushResult.coverage.received
                 reportStage("SYNCING_OPERATIONS")
             }
+            // OWNER 收到本轮日志后才可能签发其稳定证明；回执本身不能替代 AUTH。
+            if (batches > 0) syncAuthLedger(syncSpaceId, session, now)
         }
         pushMissing()
 

@@ -24,7 +24,10 @@ internal class LlmFrozenGenesis @Inject constructor(
     /** 专用转换库保留 SQL 原始类型；缺失、损坏或复制失败直接暴露。 */
     fun open(cut: String, progress: me.ash.reader.infrastructure.sync.core.SyncSourceCopyProgress? = null): LlmChatDatabase {
         val frozen = Room.databaseBuilder(context, LlmChatDatabase::class.java,
-            "snapshot-chat-${SyncOperationCanonicalizer.sha256Hex(cut)}.db").build()
+            "snapshot-chat-${SyncOperationCanonicalizer.sha256Hex(cut)}.db")
+            // ATTACH 复制要求单连接；直接使用回滚日志，避免切换 WAL 时丢失 Room 失效跟踪表。
+            .setJournalMode(androidx.room.RoomDatabase.JournalMode.TRUNCATE)
+            .build()
         try {
             SyncRawSnapshotFreeze.copy(SyncRawSnapshotFreeze.Copy(chat, frozen, cut, progress, sourceName = "chat"))
             return frozen

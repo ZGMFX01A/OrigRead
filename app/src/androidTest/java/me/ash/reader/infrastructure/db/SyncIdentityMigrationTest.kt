@@ -304,6 +304,23 @@ class SyncIdentityMigrationTest {
         }
     }
 
+    /** 真实 Room 插入使用 ABORT，重复空间必须只递增修订，REPLACE 也不能将它清零。 */
+    @Test
+    fun migration35To36_preservesAuthorityAcrossActorInserts() {
+        helper.createDatabase(TEST_DATABASE_NAME, MERGED_VERSION).apply {
+            execSQL("INSERT INTO sync_snapshot_authority_revision VALUES ('space', 7)")
+            close()
+        }
+        helper.runMigrationsAndValidate(TEST_DATABASE_NAME, 36, true, *allMigrations).use { db ->
+            db.execSQL("INSERT OR ABORT INTO sync_actor_incarnation VALUES ('first','space','device','ACTIVE',1,1)")
+            db.execSQL("INSERT OR REPLACE INTO sync_actor_incarnation VALUES ('next','space','device','ACTIVE',2,2)")
+            db.query("SELECT revision FROM sync_snapshot_authority_revision WHERE space='space'").use {
+                check(it.moveToFirst())
+                assertEquals(9, it.getInt(0))
+            }
+        }
+    }
+
     private companion object {
         /** 主线和同步分支首次共享的完整结构。 */
         const val MERGED_VERSION = 35

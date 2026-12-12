@@ -11,16 +11,15 @@ internal class SyncSnapshotValidationCache(private val database: SQLiteDatabase)
         database.execSQL("CREATE TABLE IF NOT EXISTS sync_snapshot_revision(bundle_id TEXT PRIMARY KEY,revision INTEGER NOT NULL)")
         database.execSQL("""CREATE TABLE IF NOT EXISTS sync_snapshot_index_receipt(
             bundle TEXT PRIMARY KEY,root TEXT NOT NULL,revision INTEGER NOT NULL,index_version INTEGER NOT NULL)""")
-        (listOf("sync_paged_snapshot", "sync_paged_snapshot_page", "sync_paged_snapshot_record", "sync_snapshot_source_link") + SNAPSHOT_DERIVED_TABLES).forEach { table ->
+        REVISION_TABLES.forEach { table ->
             listOf("INSERT", "UPDATE", "DELETE").forEach { action ->
                 val row = if (action == "DELETE") "OLD" else "NEW"
                 database.execSQL("""CREATE TRIGGER IF NOT EXISTS ${table}_${action.lowercase()}_revision AFTER $action ON $table
-                    BEGIN INSERT OR IGNORE INTO sync_snapshot_revision VALUES($row.snapshot_bundle_id,0);
-                    UPDATE sync_snapshot_revision SET revision=revision+1 WHERE bundle_id=$row.snapshot_bundle_id; END""")
+                    BEGIN ${bumpRevision(row)} END""")
             }
             database.execSQL("""CREATE TRIGGER IF NOT EXISTS ${table}_update_old_revision AFTER UPDATE ON $table
-                BEGIN INSERT OR IGNORE INTO sync_snapshot_revision VALUES(OLD.snapshot_bundle_id,0);
-                UPDATE sync_snapshot_revision SET revision=revision+1 WHERE bundle_id=OLD.snapshot_bundle_id; END""")
+                WHEN OLD.snapshot_bundle_id IS NOT NEW.snapshot_bundle_id
+                BEGIN ${bumpRevision("OLD")} END""")
         }
         listOf("UPDATE", "DELETE").forEach { action ->
             database.execSQL("""CREATE TRIGGER IF NOT EXISTS sync_snapshot_source_${action.lowercase()}_revision AFTER $action ON sync_snapshot_source
@@ -64,3 +63,14 @@ internal class SyncSnapshotValidationCache(private val database: SQLiteDatabase)
         private const val INDEX_VERSION = 2
     }
 }
+
+/** 这些表的记录参与根与验证收据；版本迁移共用同一清单。 */
+internal val REVISION_TABLES = (listOf("sync_paged_snapshot", "sync_paged_snapshot_page", "sync_paged_snapshot_record", "sync_snapshot_source_link") + SNAPSHOT_DERIVED_TABLES)
+
+/** 不继承外层 INSERT 的冲突处理；相同 bundle 的修订只会递增。 */
+private fun bumpRevision(row: String) = """
+    INSERT INTO sync_snapshot_revision(bundle_id,revision)
+    SELECT $row.snapshot_bundle_id,0 WHERE NOT EXISTS(
+        SELECT 1 FROM sync_snapshot_revision WHERE bundle_id=$row.snapshot_bundle_id);
+    UPDATE sync_snapshot_revision SET revision=revision+1 WHERE bundle_id=$row.snapshot_bundle_id;
+"""

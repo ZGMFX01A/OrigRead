@@ -14,12 +14,18 @@ class SyncSnapshotSourceCompletion @Inject constructor(
     private val database: AndroidDatabase,
     private val store: SyncPagedSnapshotStore,
 ) {
-    @Inject lateinit var validation: SyncPagedInstallValidation
+    /** 一次安装的校验器持有该次证明；重新注入另一实例将无法核对已验证的修订。 */
+    data class Publication(
+        val manifest: SyncPagedSnapshotManifest,
+        val now: Long,
+        val validation: SyncPagedInstallValidation,
+    )
     /** 仅编码不同的承诺字段需要精确读取原值，其余字段通过已验证的值摘要核对。 */
     private data class Effect(val field: SyncSnapshotFieldMetadata, val readValue: () -> String)
     private data class Prepared(val source: SyncOperationEnvelope, val key: String, val bytes: Long)
     /** 每个承诺字段有真实候选或高代删除证明，全部 effect 通过后才确认原操作。 */
-    suspend fun complete(manifest: SyncPagedSnapshotManifest, now: Long) {
+    suspend fun complete(publication: Publication) {
+        val manifest = publication.manifest
         for (lane in manifest.lanes) {
             val phase = "source-complete:v2:" + lane.replicationLaneId
             val progress = database.snapshotInstallProgressDao().find(manifest.snapshotBundleId, phase)
@@ -27,7 +33,7 @@ class SyncSnapshotSourceCompletion @Inject constructor(
             val filter = SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, lane.replicationLaneId, "FIELD_VERSION")
             val sources = preparedSources(manifest, filter, progress?.cursor)
             for (batch in sourceBatches(sources)) {
-                completeBatch(manifest, batch, now)
+                completeBatch(publication, batch)
                 SyncSnapshotTrace.add(SyncSnapshotTrace.Work(rows = batch.size.toLong(), bytes = batch.sumOf { it.bytes }))
             }
         }
@@ -93,7 +99,8 @@ class SyncSnapshotSourceCompletion @Inject constructor(
     }
 
     /** 状态与最后完整来源的逻辑回执同库提交，拒绝不能伪装成 Applied，修订失效整批回滚。 */
-    private suspend fun completeBatch(manifest: SyncPagedSnapshotManifest, batch: List<Prepared>, now: Long) {
+    private suspend fun completeBatch(publication: Publication, batch: List<Prepared>) {
+        val (manifest, now, validation) = publication
         val phase = "source-complete:v2:" + batch.last().source.replicationLaneId
         database.withTransaction {
             val started = System.nanoTime()

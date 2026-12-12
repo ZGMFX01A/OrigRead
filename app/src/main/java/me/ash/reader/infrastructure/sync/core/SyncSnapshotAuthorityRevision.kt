@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.sync.core
 
+import androidx.room.migration.Migration
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.PrimaryKey
@@ -69,5 +70,32 @@ object SyncSnapshotAuthorityRevisions {
         db.execSQL("CREATE TRIGGER IF NOT EXISTS ${input.table}_authority_$suffix ${input.event} ON ${input.table} WHEN ${input.condition} BEGIN ${bump(input.space)} END")
     }
 
-    private fun bump(space: String): String = "INSERT OR IGNORE INTO sync_snapshot_authority_revision VALUES($space,0); UPDATE sync_snapshot_authority_revision SET revision=revision+1 WHERE space=$space;"
+    /** 外层 Room 写入的 ABORT/REPLACE 会覆盖触发器的 OR IGNORE，故只在确实缺行时插入。 */
+    private fun bump(space: String): String = """
+        INSERT INTO sync_snapshot_authority_revision(space,revision)
+        SELECT $space,0 WHERE NOT EXISTS(SELECT 1 FROM sync_snapshot_authority_revision WHERE space=$space);
+        UPDATE sync_snapshot_authority_revision SET revision=revision+1 WHERE space=$space;
+    """
+
+    /** 升级时原子替换已安装的同名触发器，不重置修订号。 */
+    fun replaceTriggers(db: SupportSQLiteDatabase) {
+        for (source in sources) {
+            for (suffix in listOf("before_insert", "after_update", "after_delete", "old_space", "replace_old_space")) {
+                db.execSQL("DROP TRIGGER IF EXISTS ${source.table}_authority_$suffix")
+            }
+        }
+        for (suffix in listOf("before_insert", "after_update", "after_delete", "old_key")) {
+            db.execSQL("DROP TRIGGER IF EXISTS local_config_state_authority_$suffix")
+        }
+        install(db)
+    }
+}
+
+/** 为已升级的同步库替换修订与作者触发器，保留全部已签名操作。 */
+val MIGRATION_35_36 = object : Migration(35, 36) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        SyncSnapshotAuthorityRevisions.replaceTriggers(db)
+        db.execSQL("DROP TRIGGER IF EXISTS sync_operation_bind_author")
+        installActorAuthorTrigger(db)
+    }
 }
