@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import android.util.Log
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
 import me.ash.reader.BuildConfig
@@ -13,6 +14,8 @@ import org.json.JSONObject
 internal object SyncSnapshotTrace {
     data class Run(val runId: String, val ownerGeneration: Long, val inputRootDigest: String)
     data class Work(val rows: Long = 0L, val bytes: Long = 0L, val uniqueSources: Long = 0L, val signatureChecks: Long = 0L)
+    /** 仅复用同一模板的匿名指纹，动态 SQL 随原调用方释放。 */
+    private val fingerprints = WeakHashMap<String, String>()
     private val sequence = AtomicLong()
     private val run = ThreadLocal<Run?>()
     private val current = ThreadLocal<Phase?>()
@@ -125,9 +128,18 @@ internal object SyncSnapshotTrace {
 
     /** 查询指纹消除 SQL 字面值，日志不暴露绑定或原 SQL。 */
     fun sql(sql: String) {
-        if (!BuildConfig.DEBUG || current.get() == null) return
+        if (!BuildConfig.DEBUG) return
+        val phase = current.get() ?: return
+        val digest = synchronized(fingerprints) { fingerprints[sql] } ?: fingerprint(sql)
+        phase.sql(digest)
+    }
+
+    /** 规范化和摘要计算不占用共享锁；每次实际执行仍独立计数。 */
+    private fun fingerprint(sql: String): String {
         val normalized = sql.replace(SQL_LITERAL, "?").replace(SQL_WHITESPACE, " ").trim().uppercase()
-        current.get()?.sql(SyncOperationCanonicalizer.sha256Hex(normalized))
+        val digest = SyncOperationCanonicalizer.sha256Hex(normalized)
+        synchronized(fingerprints) { fingerprints[sql] = digest }
+        return digest
     }
 
     /** 纳秒仅在输出时转换为毫秒。 */

@@ -6,13 +6,32 @@ import android.content.Context
 internal class SyncSnapshotAccess(context: Context) {
     private val control = SyncSnapshotJobsDatabase(context).writableDatabase
 
+    /** 仅保存模板决定的占位符位置；账户、政策键和围栏必须在执行时取值。 */
+    data class Scope(val accountIndex: Int?, val policyKeyIndex: Int?) {
+        val needsBindings: Boolean get() = accountIndex != null || policyKeyIndex != null
+    }
+
+    /** 业务表和占位符由完整 SQL 决定，值不同的两次执行共享解析结果，不共享许可。 */
+    fun scope(sql: String): Scope? {
+        if (!BUSINESS_TABLE.containsMatchIn(sql)) return null
+        val account = ACCOUNT_FILTER.find(sql)?.let { bindingIndex(sql, it) }
+        val key = if (sql.contains("local_config_state", ignoreCase = true)) policyIndex(sql) else null
+        return Scope(accountIndex = account, policyKeyIndex = key)
+    }
+
+    /** 保留原有 Room 语句中参数顺序，政策表插入时仅首列是 key 才检查首个值。 */
+    private fun policyIndex(sql: String): Int? = KEY_FILTER.find(sql)?.let { bindingIndex(sql, it) }
+        ?: if (KEY_FIRST_INSERT.containsMatchIn(sql)) 0 else null
+
+    private fun bindingIndex(sql: String, match: MatchResult): Int =
+        sql.substring(0, match.range.first).count { it == '?' }
+
     /** 有账户过滤的查询只检查该账户；不带账户条件的全局查询必须排除全部未完成空间。 */
-    fun requireAllowed(sql: String, arguments: List<Any?>) {
-        if (!BUSINESS_TABLE.containsMatchIn(sql)) return
-        // 本机政策仍允许暂停/撤销；它不属于可见业务图，原子修订会使最终证明失效。
-        if (isPolicyAccess(sql, arguments)) return
-        val match = ACCOUNT_FILTER.find(sql)
-        val account = match?.let { arguments.getOrNull(sql.substring(0, it.range.first).count { char -> char == '?' }) }
+    fun requireAllowed(scope: Scope, arguments: List<Any?>) {
+        // 仅按本次绑定的 key 放行暂停/撤销；业务 value 含相同前缀不构成许可。
+        val policyKey = scope.policyKeyIndex?.let(arguments::getOrNull)
+        if (policyKey?.toString()?.startsWith("sync.lane-policy:") == true) return
+        val account = scope.accountIndex?.let(arguments::getOrNull)
         val condition = if (account == null) "" else "WHERE account=?"
         val bindings = if (account == null) emptyArray() else arrayOf(account.toString())
         val owner = ownedSpace.get()
@@ -24,15 +43,6 @@ internal class SyncSnapshotAccess(context: Context) {
             }
         }
         if (pending()) throw SyncSnapshotInstallingException(pending)
-    }
-
-    /** 仅按真实 key 绑定识别政策访问，正文/配置 value 恰好含前缀不能获得写入许可。 */
-    private fun isPolicyAccess(sql: String, arguments: List<Any?>): Boolean {
-        if (!sql.contains("local_config_state", ignoreCase = true)) return false
-        val filter = KEY_FILTER.find(sql)
-        val index = filter?.let { sql.substring(0, it.range.first).count { char -> char == '?' } }
-            ?: if (KEY_FIRST_INSERT.containsMatchIn(sql)) 0 else return false
-        return arguments.getOrNull(index)?.toString()?.startsWith("sync.lane-policy:") == true
     }
 
     companion object {

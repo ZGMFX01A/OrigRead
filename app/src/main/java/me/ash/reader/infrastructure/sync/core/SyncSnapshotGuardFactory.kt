@@ -14,10 +14,21 @@ import java.util.WeakHashMap
 
 /** 正式 Room 连接统一拦截查询和已缓存语句执行，所有业务 DAO 都必须遵守持久安装围栏。 */
 class SyncSnapshotGuardFactory(context: Context) : SupportSQLiteOpenHelper.Factory {
-    private data class Execution(val database: SupportSQLiteDatabase, val sql: String, val arguments: List<Any?>)
+    private data class Plan(val writes: Boolean, val scope: SyncSnapshotAccess.Scope?)
+    private data class Execution(val database: SupportSQLiteDatabase, val sql: String, val plan: Plan)
+    // 弱键不延长动态语句寿命；计划内只有语句类型和绑定位置，不保留 SQL、业务值或访问许可。
+    private val plans = WeakHashMap<String, Plan>()
     private val access = SyncSnapshotAccess(context)
     private val delegate = FrameworkSQLiteOpenHelperFactory()
     private val connections = WeakHashMap<SupportSQLiteDatabase, SupportSQLiteDatabase>()
+
+    /** 相同模板在大量字段写入中复用解析，连接和参数始终属于当前调用。 */
+    private fun execution(database: SupportSQLiteDatabase, sql: String): Execution {
+        val plan = synchronized(plans) {
+            plans.getOrPut(sql) { Plan(writes = WRITE_SQL.containsMatchIn(sql), scope = access.scope(sql)) }
+        }
+        return Execution(database, sql, plan)
+    }
 
     override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
         val helper = delegate.create(configuration)
@@ -39,37 +50,43 @@ class SyncSnapshotGuardFactory(context: Context) : SupportSQLiteOpenHelper.Facto
             is String -> if (method.name in SQL_METHODS) first else null
             else -> null
         }
-        if (method.name == "compileStatement") return@proxy statement(database, database.compileStatement(checkNotNull(sql)), sql)
+        if (method.name == "compileStatement") {
+            val input = execution(database, checkNotNull(sql))
+            return@proxy statement(input, database.compileStatement(input.sql))
+        }
         val statementSql = if (method.name in TABLE_METHODS) "UPDATE ${args.first()}" else sql
         if (statementSql == null) return@proxy invoke(database, method, args)
-        val arguments = (args.firstOrNull() as? SupportSQLiteQuery)?.let(::queryBindings)
+        val input = execution(database, statementSql)
+        val arguments = if (input.plan.scope?.needsBindings != true) emptyList()
+        else (args.firstOrNull() as? SupportSQLiteQuery)?.let(::queryBindings)
             ?: (args.getOrNull(1) as? Array<*>)?.toList().orEmpty()
-        execute(Execution(database, statementSql, arguments)) { invoke(database, method, args) }
+        execute(input, arguments) { invoke(database, method, args) }
     }
 
     /** 保存当前语句绑定，访问检查不改变 SQL、绑定值或执行结果。 */
-    private fun statement(database: SupportSQLiteDatabase, statement: SupportSQLiteStatement, sql: String): SupportSQLiteStatement {
-        val bindings = sortedMapOf<Int, Any?>()
+    private fun statement(input: Execution, statement: SupportSQLiteStatement): SupportSQLiteStatement {
+        // 没有动态范围的语句直接向 SQLite 绑定，尤其避免为每个候选复制整行及正文。
+        val bindings = if (input.plan.scope?.needsBindings == true) mutableMapOf<Int, Any?>() else null
         return proxy(SupportSQLiteStatement::class.java) { method, args ->
-            if (method.name.startsWith("bind")) bindings[args[0] as Int] = args.getOrNull(1)
-            if (method.name == "clearBindings") bindings.clear()
+            if (bindings != null && method.name.startsWith("bind")) bindings[args[0] as Int] = args.getOrNull(1)
+            if (method.name == "clearBindings") bindings?.clear()
             if (method.name !in EXECUTION_METHODS) return@proxy invoke(statement, method, args)
-            val values = (1..(bindings.keys.maxOrNull() ?: 0)).map { bindings[it] }
-            execute(Execution(database, sql, values)) { invoke(statement, method, args) }
+            val values = if (bindings == null) emptyList() else (1..(bindings.keys.maxOrNull() ?: 0)).map { bindings[it] }
+            execute(input, values) { invoke(statement, method, args) }
         }
     }
 
     /** 写入先取得本库写锁再检查 fence；围栏建立后的排队写入不能使用检查前的旧许可。 */
-    private fun execute(input: Execution, action: () -> Any?): Any? {
+    private fun execute(input: Execution, arguments: List<Any?>, action: () -> Any?): Any? {
         val database = input.database
         SyncSnapshotTrace.sql(input.sql)
-        val ownTransaction = WRITE_SQL.containsMatchIn(input.sql) && !database.inTransaction()
+        val ownTransaction = input.plan.writes && !database.inTransaction()
         val waiting = System.nanoTime()
         if (ownTransaction) database.beginTransaction()
         val started = System.nanoTime()
         if (ownTransaction) SyncSnapshotTrace.lockWait(started - waiting)
         try {
-            access.requireAllowed(input.sql, input.arguments)
+            input.plan.scope?.let { access.requireAllowed(it, arguments) }
             return action().also { if (ownTransaction) database.setTransactionSuccessful() }
         } finally {
             // 原有 Room 事务仍由 Room 结束；这里只负责原本 autocommit 的单语句写入。
