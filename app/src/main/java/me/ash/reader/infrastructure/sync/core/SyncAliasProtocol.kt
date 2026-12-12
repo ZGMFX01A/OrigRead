@@ -90,9 +90,6 @@ interface SyncAliasDao {
     @Query("SELECT * FROM sync_alias_edge WHERE syncSpaceId = :syncSpaceId ORDER BY entityType, leftGeneration, leftSyncId, rightSyncId")
     suspend fun listEdges(syncSpaceId: String): List<SyncAliasEdgeEntity>
 
-    @Query("UPDATE sync_alias_edge SET sourceOperationId=NULL WHERE syncSpaceId=:syncSpaceId AND sourceOperationId=:operationId")
-    suspend fun clearSourceOperation(syncSpaceId: String, operationId: String): Int
-
     @Query("DELETE FROM sync_entity_alias WHERE syncSpaceId = :syncSpaceId AND entityType = :entityType")
     suspend fun clearProjection(syncSpaceId: String, entityType: String): Int
 

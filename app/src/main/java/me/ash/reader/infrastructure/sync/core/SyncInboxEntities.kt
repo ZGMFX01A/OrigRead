@@ -419,16 +419,4 @@ interface SyncInboxDao {
         """,
     )
     suspend fun markAuthorizationStable(operationId: String, checkpointId: String): Int
-
-    @Query("UPDATE sync_field_version SET sourceOperationId=NULL WHERE syncSpaceId=:syncSpaceId AND sourceOperationId=:operationId")
-    suspend fun clearFieldVersionSource(syncSpaceId: String, operationId: String): Int
-
-    @Query("UPDATE sync_tombstone SET sourceOperationId=NULL WHERE syncSpaceId=:syncSpaceId AND sourceOperationId=:operationId")
-    suspend fun clearTombstoneSource(syncSpaceId: String, operationId: String): Int
-
-    @Query("DELETE FROM sync_apply_journal WHERE operationId=:operationId")
-    suspend fun deleteApplyJournal(operationId: String): Int
-
-    @Query("DELETE FROM sync_inbox_operation WHERE operationId=:operationId")
-    suspend fun deleteInbox(operationId: String): Int
 }

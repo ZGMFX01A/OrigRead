@@ -146,23 +146,6 @@ interface SyncOperationDao {
 
     @Query(
         """
-        SELECT * FROM sync_operation_log
-        WHERE syncSpaceId=:syncSpaceId
-          AND replicationLaneId=:lane
-          AND actorIncarnationId=:actor
-          AND sequence<=:prefix
-        ORDER BY sequence
-        """
-    )
-    suspend fun listThroughPrefix(
-        syncSpaceId: String,
-        lane: String,
-        actor: String,
-        prefix: Long,
-    ): List<SyncOperationEntity>
-
-    @Query(
-        """
         DELETE FROM sync_operation_log
         WHERE syncSpaceId=:syncSpaceId
           AND replicationLaneId=:lane

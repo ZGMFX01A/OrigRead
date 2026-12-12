@@ -402,9 +402,6 @@ interface SyncGenesisDao {
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.REPLACE)
     suspend fun upsertOperationCoverage(coverage: SyncGenesisOperationCoverageEntity)
 
-    @androidx.room.Query("DELETE FROM sync_genesis_operation_coverage WHERE operationId=:operationId")
-    suspend fun deleteOperationCoverage(operationId: String): Int
-
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.REPLACE)
     suspend fun upsertRecoveryCapsule(capsule: SyncRecoveryCapsuleEntity)
 

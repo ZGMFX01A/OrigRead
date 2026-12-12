@@ -39,6 +39,12 @@ internal class SyncSnapshotLifecycle(private val database: SQLiteDatabase) {
         database.execSQL("UPDATE sync_snapshot_reservation SET updated_at=? WHERE bundle_id=?", arrayOf(now, bundle))
         return owner
     }
+    /** 复制或压缩期间固定每个输入和输出，仅在本消费者退出时释放租约。 */
+    suspend fun <T> withLease(bundle: String, action: suspend () -> T): T {
+        val owner = hold(bundle)
+        return withSyncRelease({ release(bundle, owner) }, action)
+    }
+
     /** 安装、合并和正文消费共用会话租约，长会话不因续传期限而被回收。 */
     fun hold(bundle: String): String {
         val owner = UUID.randomUUID().toString()

@@ -3,10 +3,7 @@ package me.ash.reader.infrastructure.sync.core
 import androidx.room.withTransaction
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
+import kotlinx.coroutines.sync.withLock
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
 data class SyncStableGcResult(
@@ -16,190 +13,80 @@ data class SyncStableGcResult(
     val stableCoverage: SyncCoverage,
 )
 
-/**
- * R10 irreversible local history compaction.
- *
- * A prefix is eligible only when the persisted Snapshot is a GC_BASELINE and the current
- * AuthStabilityCheckpoint dominates that Snapshot frontier. Provisional/rejected/pending remote
- * effects are never compacted. Field/Tombstone/Alias state is preserved while historical
- * provenance pointers are detached before deleting canonical Operation rows.
- */
+/** 本机压缩不要求所有端点在线。投影屏障串行化授权和业务写，Reader 只在最终提交时占用写者。 */
 @Singleton
 class SyncStableGcCoordinator @Inject constructor(
     private val database: AndroidDatabase,
-    private val localBlobStore: SyncLocalBlobStore,
-    private val projectionExtensions: Set<@JvmSuppressWildcards SyncBusinessProjectionExtension> = emptySet(),
+    private val history: SyncStableHistory,
+    private val store: SyncPagedSnapshotStore,
 ) {
-    @Inject lateinit var pagedGc: SyncPagedStableGc
-    private val json = Json { ignoreUnknownKeys = true }
-    private val blobState = SyncBlobStateService(database)
+    @Inject lateinit var paged: SyncPagedStableGc
+    @Inject lateinit var legacy: SyncLegacyStableGc
+    @Inject lateinit var localBlobStore: SyncLocalBlobStore
+    @Inject lateinit var blobState: SyncBlobStateService
+    @Inject lateinit var extensions: Set<@JvmSuppressWildcards SyncBusinessProjectionExtension>
 
-    suspend fun compact(
-        snapshotBundleId: String,
-        now: Long = System.currentTimeMillis(),
-    ): SyncStableGcResult {
-        val bundle =
-            requireNotNull(database.syncGenesisDao().findBundle(snapshotBundleId)) {
+    /** 各格式独立取得证明，扩展库只在 Reader 提交后幂等回收自身的 BUILT 日志。 */
+    suspend fun compact(snapshotBundleId: String, now: Long = System.currentTimeMillis()): SyncStableGcResult =
+        database.syncProjectionMutex.withLock {
+            val bundle = requireNotNull(database.syncGenesisDao().findBundle(snapshotBundleId)) {
                 "GC baseline Snapshot was not found: $snapshotBundleId"
             }
-        if (bundle.schemaVersion == PAGED_SNAPSHOT_FORMAT) return pagedGc.compact(SyncPagedStableGc.Options(bundle, now))
-        require(bundle.snapshotClass == SyncSnapshotClass.GC_BASELINE.name) {
-            "Stable GC requires a GC_BASELINE Snapshot"
-        }
-        val checkpointId =
-            requireNotNull(bundle.authStabilityCheckpointId) {
-                "GC baseline has no AuthStabilityCheckpoint"
-            }
-        val authHistory =
-            database.syncAuthLedgerDao().list(bundle.syncSpaceId)
-                .map { SyncAuthWireCodec.decode(it.authObjectJson) }
-                .sortedWith(AndroidSyncAuthLedgerService.AUTH_ORDER)
-        val checkpoint =
-            authHistory.lastOrNull { it.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT }
-                ?: error("Stable GC requires an AuthStabilityCheckpoint")
-        require(checkpoint.authObjectId == checkpointId) {
-            "GC baseline does not reference the current AuthStabilityCheckpoint"
-        }
-
-        val shards = database.syncGenesisDao().listShards(snapshotBundleId)
-        require(shards.isNotEmpty()) { "GC baseline has no Snapshot shards" }
-        val snapshotCoverage =
-            shards.associate { shard ->
-                shard.replicationLaneId to
-                    (SyncGenesisCodec.decodeFrontiers(shard.frontierByActorJson)[shard.replicationLaneId]
-                        ?: emptyMap())
-            }.filterValues { it.isNotEmpty() }
-        val acceptedCoverage = checkpointCoverage(checkpoint)
-        require(coverageDominates(acceptedCoverage, snapshotCoverage)) {
-            "GC baseline exceeds stable authorized coverage"
-        }
-
-        var compacted = 0
-        database.withTransaction {
-            snapshotCoverage.forEach { (lane, actors) ->
-                actors.forEach actorLoop@{ (actor, prefix) ->
-                    if (prefix <= 0L) return@actorLoop
-                    check(
-                        !database.syncInboxDao().hasAppliedProvisionalAtOrBefore(
-                            bundle.syncSpaceId,
-                            lane,
-                            actor,
-                            prefix,
-                        )
-                    ) { "Stable GC cannot cross provisional effect $lane/$actor<=$prefix" }
-
-                    val operations =
-                        database.syncOperationDao()
-                            .listThroughPrefix(bundle.syncSpaceId, lane, actor, prefix)
-                    operations.forEach { operation ->
-                        check(operation.buildStatus == SyncOperationBuildStatus.SIGNED.name) {
-                            "Stable GC cannot remove non-signed canonical operation ${operation.operationId} (${operation.buildStatus})"
-                        }
-                        val inbox = database.syncInboxDao().find(operation.operationId)
-                        if (inbox != null) {
-                            check(inbox.state == "APPLIED") {
-                                "Stable GC cannot remove ${inbox.state} operation ${operation.operationId}"
-                            }
-                            check(inbox.authorizationState == "STABLE_AUTHORIZED") {
-                                "Stable GC cannot remove non-stable operation ${operation.operationId}"
-                            }
-                        }
-                        database.syncInboxDao()
-                            .clearFieldVersionSource(bundle.syncSpaceId, operation.operationId)
-                        database.syncInboxDao()
-                            .clearTombstoneSource(bundle.syncSpaceId, operation.operationId)
-                        database.syncAliasDao()
-                            .clearSourceOperation(bundle.syncSpaceId, operation.operationId)
-                        blobState.removeOwnerReferences(
-                            syncSpaceId = bundle.syncSpaceId,
-                            lane = lane,
-                            ownerEntityType = "__operation__",
-                            ownerEntitySyncId = operation.operationId,
-                            ownerEntityGeneration = 0L,
-                        )
-                        database.syncInboxDao().deleteApplyJournal(operation.operationId)
-                        database.syncInboxDao().deleteInbox(operation.operationId)
-                        database.syncGenesisDao().deleteOperationCoverage(operation.operationId)
-                    }
-                    compacted +=
-                        database.syncOperationDao()
-                            .deleteThroughPrefix(bundle.syncSpaceId, lane, actor, prefix)
-                    database.syncOutboxDao()
-                        .deleteBuiltThroughPrefix(bundle.syncSpaceId, lane, actor, prefix)
-
-                    val current =
-                        database.syncInboxDao()
-                            .findCoverage(bundle.syncSpaceId, lane, actor)
-                    database.syncInboxDao().upsertCoverage(
-                        SyncCoverageEntity(
-                            syncSpaceId = bundle.syncSpaceId,
-                            replicationLaneId = lane,
-                            actorIncarnationId = actor,
-                            receivedPrefix = maxOf(current?.receivedPrefix ?: 0L, prefix),
-                            appliedPrefix = maxOf(current?.appliedPrefix ?: 0L, prefix),
-                            retainedPrefix = maxOf(current?.retainedPrefix ?: 0L, prefix),
-                            snapshotPrefix = maxOf(current?.snapshotPrefix ?: 0L, prefix),
-                            stableGcPrefix = maxOf(current?.stableGcPrefix ?: 0L, prefix),
-                            updatedAt = now,
-                        )
-                    )
+            require(bundle.snapshotClass == SyncSnapshotClass.GC_BASELINE.name) { "Stable GC requires a GC_BASELINE Snapshot" }
+            val result = if (bundle.schemaVersion == PAGED_SNAPSHOT_FORMAT) {
+                store.lifecycle.withLease(snapshotBundleId) {
+                    val manifest = paged.prepare(bundle)
+                    commit(bundle, now) { paged.confirmedCoverage(manifest) }
                 }
+            } else {
+                val manifest = legacy.prepare(bundle)
+                commit(bundle, now) { legacy.confirmedCoverage(manifest) }
             }
+            for (extension in extensions) extension.compactStableCoverage(bundle.syncSpaceId, result.stableCoverage)
+            result
         }
 
-        // Cross-DB cleanup is deliberately idempotent and post-commit. A failure leaves only
-        // redundant BUILT journal rows in the edition DB, never missing canonical state.
-        projectionExtensions.forEach { extension ->
-            extension.compactStableCoverage(bundle.syncSpaceId, snapshotCoverage)
+    /** 证明失效、设备切换或任一来源尚不稳定时，整个 Reader 事务都不得生效。 */
+    private suspend fun commit(
+        bundle: SyncSnapshotBundleEntity,
+        now: Long,
+        confirmedCoverage: suspend () -> SyncCoverage,
+    ): SyncStableGcResult = database.withTransaction {
+        check(database.syncGenesisDao().findBundle(bundle.snapshotBundleId) == bundle) {
+            "REVALIDATION_REQUIRED: GC baseline changed before compaction"
         }
-
-        return SyncStableGcResult(
-            snapshotBundleId = snapshotBundleId,
-            checkpointId = checkpointId,
-            compactedOperations = compacted,
-            stableCoverage = snapshotCoverage,
-        )
+        check(database.syncRuntimeDao().findDeviceIdentity()?.deviceId == bundle.createdByDeviceId &&
+            database.syncRuntimeDao().findBindingBySpace(bundle.syncSpaceId) != null) {
+            "REBASE_UNSAFE: GC baseline is no longer owned by a local binding"
+        }
+        val checkpoint = checkNotNull(bundle.authStabilityCheckpointId) { "GC baseline has no checkpoint" }
+        val coverage = confirmedCoverage()
+        val count = history.compact(SyncStableCheckpoints.Claim(bundle.syncSpaceId, checkpoint, coverage), now)
+        SyncStableGcResult(bundle.snapshotBundleId, checkpoint, count, coverage)
     }
 
+    /** 只释放无有效引用且不负有最后保管责任的本地副本。 */
     suspend fun sweepUnreferencedBlobs(
         syncSpaceId: String,
         localReplicaId: String,
-        limit: Int = 500,
+        limit: Int = SWEEP_BATCH,
         now: Long = System.currentTimeMillis(),
-    ): Int {
+    ): Int = database.syncProjectionMutex.withLock {
         require(syncSpaceId.isNotBlank() && localReplicaId.isNotBlank())
         require(limit > 0)
         var removed = 0
-        database.syncBlobDao().listUnreferencedManifests(limit).forEach { manifest ->
-            if (!blobState.canAutoGc(syncSpaceId, manifest.hash, localReplicaId)) return@forEach
+        for (manifest in database.syncBlobDao().listUnreferencedManifests(limit)) {
+            if (!blobState.canAutoGc(syncSpaceId, manifest.hash, localReplicaId)) continue
             if (localBlobStore.remove(manifest.hash)) {
                 blobState.markMissing(manifest.hash, now)
                 removed++
             }
         }
-        return removed
+        removed
     }
 
-    private fun checkpointCoverage(checkpoint: SyncAuthProtocolObject): SyncCoverage {
-        val root =
-            runCatching { json.parseToJsonElement(checkpoint.payloadJson).jsonObject }
-                .getOrElse { throw IllegalArgumentException("Invalid AuthStabilityCheckpoint payload", it) }
-        val accepted =
-            root["acceptedPrefixByActorLane"]?.jsonObject
-                ?: error("AuthStabilityCheckpoint acceptedPrefixByActorLane is missing")
-        return accepted.entries.associate { (lane, actorsElement) ->
-            lane to actorsElement.jsonObject.entries.associate { (actor, prefixElement) ->
-                val prefix =
-                    prefixElement.jsonPrimitive.longOrNull
-                        ?: error("Invalid AuthStabilityCheckpoint prefix for $lane/$actor")
-                require(prefix >= 0L) { "AuthStabilityCheckpoint prefix cannot be negative" }
-                actor to prefix
-            }
-        }
+    companion object {
+        /** 保持原维护轮次批量，避免单轮占用全部文件 IO。 */
+        private const val SWEEP_BATCH = 500
     }
-
-    private fun coverageDominates(left: SyncCoverage, right: SyncCoverage): Boolean =
-        right.all { (lane, actors) ->
-            actors.all { (actor, prefix) -> (left[lane]?.get(actor) ?: 0L) >= prefix }
-        }
 }

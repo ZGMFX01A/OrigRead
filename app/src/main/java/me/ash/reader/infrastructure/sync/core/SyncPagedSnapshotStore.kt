@@ -251,14 +251,6 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
         lifecycle.budget.complete(bundleId)
     }
 
-    /** P-256 合法重签的字节可能不同，同一固定视图复用持久签名而非重新生成。 */
-    fun publishedManifest(rooted: SyncPagedSnapshotManifest): SyncPagedSnapshotManifest? {
-        val saved = find(rooted.snapshotBundleId)?.takeIf { it.state == "VERIFIED" } ?: return null
-        val published = json.decodeFromString<SyncPagedSnapshotManifest>(saved.manifestJson)
-        check(published.copy(authorSignature = "") == rooted) { "SNAPSHOT_CONFLICT: Snapshot ID names another fixed view" }
-        return published
-    }
-
     /** 策略收窄按完整页和稳定记录键恢复，所有派生事实与原记录一起提交。 */
     fun copyScope(options: Scope) = SyncSnapshotScopeCopy(this).copy(options)
 

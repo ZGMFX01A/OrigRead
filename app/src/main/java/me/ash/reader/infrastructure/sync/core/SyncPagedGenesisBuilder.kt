@@ -8,8 +8,6 @@ import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.ash.reader.infrastructure.db.AndroidDatabase
@@ -28,7 +26,7 @@ class SyncPagedGenesisBuilder @Inject constructor(
     @Inject lateinit var reader: SyncReaderSnapshotSource
     @Inject lateinit var config: SyncConfigSnapshotSource
     @Inject lateinit var content: SyncSnapshotArticleContent
-    @Inject lateinit var blobs: SyncLocalBlobStore
+    @Inject lateinit var requiredBlobs: SyncRequiredSnapshotBlobs
     @Inject lateinit var capture: SyncPagedSnapshotCapture
     @Inject lateinit var metadata: SyncSnapshotMetadataSource
     @Inject lateinit var publication: SyncPagedGenesisPublication
@@ -110,7 +108,7 @@ class SyncPagedGenesisBuilder @Inject constructor(
     private suspend fun publishFrozen(options: Options, bundleId: String): SyncPagedSnapshotManifest {
         if (store.find(bundleId)?.state != "FROZEN") convertRaw(options, bundleId)
         check(store.find(bundleId)?.state == "FROZEN") { "SNAPSHOT_CONFLICT: immutable record cut is missing" }
-        SyncSnapshotTrace.phase("capture.verify_blobs", bundleId) { verifyRequiredBlobs(bundleId) }
+        SyncSnapshotTrace.phase("capture.verify_blobs", bundleId) { requiredBlobs.verify(bundleId) }
         val lanes = SyncSnapshotTrace.suspendPhase("capture.pages", bundleId) { SyncFrozenSnapshotPages.build(SyncFrozenSnapshotPages.Options(store, bundleId, options.cut)) }
         val unsigned = unsignedManifest(options, bundleId, lanes)
         val rooted = unsigned.copy(rootHash = SyncPagedSnapshotWire.rootHash(unsigned))
@@ -162,17 +160,6 @@ class SyncPagedGenesisBuilder @Inject constructor(
             genesisBaselineId = options.cut.genesisBaselineId, now = options.cut.capturedAt, deferBlobVerification = true) { entity ->
             capture.appendEntity(SyncPagedSnapshotCapture.Entity(context, "AI_HISTORY", entity))
         })
-    }
-
-    /** 必需文件验证仅消费固定索引，不在 barrier 内重新读取或 hash 正文。 */
-    private fun verifyRequiredBlobs(bundle: String) {
-        for (record in store.records(SyncPagedSnapshotStore.RecordFilter(bundle, "AI_HISTORY", "BLOB_MANIFEST"))) {
-            val hash = record.value.getValue("hash").jsonPrimitive.content
-            val file = checkNotNull(blobs.getBlobFile(hash)) { "Genesis AI_HISTORY Blob is missing: $hash" }
-            check(file.length() == record.value.getValue("totalBytes").jsonPrimitive.long && blobs.verifyFile(hash, file)) {
-                "Genesis AI_HISTORY Blob size or digest mismatch: $hash"
-            }
-        }
     }
 
     /** CORE 只描述当前空间来源；业务身份由每条 ENTITY 的类型、同步 ID 和代次明确携带。 */

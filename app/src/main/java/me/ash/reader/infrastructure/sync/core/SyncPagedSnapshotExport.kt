@@ -21,6 +21,7 @@ class SyncPagedSnapshotExport @Inject constructor(
         val stored = requireNotNull(store.find(options.bundleId)) { "SNAPSHOT_INCOMPATIBLE: source has no paged Snapshot" }
         check(stored.state == "VERIFIED") { "SNAPSHOT_CORRUPTED: Snapshot pages are not verified" }
         val manifest = json.decodeFromString<SyncPagedSnapshotManifest>(stored.manifestJson)
+        check(manifest.snapshotBundleId == options.bundleId) { "SNAPSHOT_CORRUPTED: Snapshot identity differs from page store" }
         requireOwnedSource(manifest)
         val selected = options.selectedLanes ?: manifest.lanes.map { it.replicationLaneId }.toSet()
         val names = manifest.lanes.map { it.replicationLaneId }.toSet()
@@ -37,11 +38,28 @@ class SyncPagedSnapshotExport @Inject constructor(
             policyHash = policy, lanes = manifest.lanes.filter { it.replicationLaneId in selected },
             coverage = manifest.coverage.filterKeys { it in selected }, rootHash = "", authorSignature = "")
         val rooted = unsigned.copy(rootHash = SyncPagedSnapshotWire.rootHash(unsigned))
-        store.publishedManifest(rooted)?.let { return it }
-        val signed = rooted.copy(authorSignature = keys.signBase64(manifest.authorDeviceId,
-            SyncPagedSnapshotWire.signingMaterial(rooted).toByteArray(Charsets.UTF_8)))
+        val signed = signLocal(rooted)
         store.copyScope(SyncPagedSnapshotStore.Scope(manifest.snapshotBundleId, signed, System.currentTimeMillis()))
         return signed
+    }
+
+    /** P-256 重签可能产生不同签名字节；断点也必须验签并沿用原清单，不能直接视作已发布。 */
+    internal fun signLocal(rooted: SyncPagedSnapshotManifest): SyncPagedSnapshotManifest {
+        val stored = store.find(rooted.snapshotBundleId)
+        if (stored == null) {
+            val signature = keys.signBase64(rooted.authorDeviceId,
+                SyncPagedSnapshotWire.signingMaterial(rooted).toByteArray(Charsets.UTF_8))
+            return rooted.copy(authorSignature = signature)
+        }
+        check(stored.state == "RECEIVING" || stored.state == "VERIFIED") {
+            "SNAPSHOT_CONFLICT: variant ID is occupied by another capture"
+        }
+        val saved = json.decodeFromString<SyncPagedSnapshotManifest>(stored.manifestJson)
+        check(stored.syncSpaceId == rooted.syncSpaceId && saved.copy(authorSignature = "") == rooted) {
+            "SNAPSHOT_CONFLICT: Snapshot ID names another fixed view"
+        }
+        SyncPagedSnapshotWire.verifyManifest(saved, SyncPeerKey(keys.publicKeySpkiBase64(rooted.authorDeviceId)), keys)
+        return saved
     }
 
     /** 字节页路径使用收窄后的固定身份，页号与摘要均由该签名清单决定。 */
@@ -58,16 +76,34 @@ class SyncPagedSnapshotExport @Inject constructor(
 
     /** 接收方暂存的别人的页面不允许冒充本机来源；已完成的 Reader 发布记录才可发送。 */
     private suspend fun requireOwnedSource(manifest: SyncPagedSnapshotManifest) {
+        if (manifest.snapshotClass != SyncSnapshotClass.WORKING.name) requirePromoted(manifest)
         val origin = requireNotNull(database.syncGenesisDao().findBundle(manifest.sourceSnapshotBundleId)) {
             "SNAPSHOT_INCOMPATIBLE: Snapshot source is not published"
         }
         val device = requireNotNull(database.syncRuntimeDao().findDeviceIdentity())
-        requireNotNull(database.syncGenesisDao().findPublishedSessionForBundle(manifest.syncSpaceId, origin.snapshotBundleId)) {
+        val journal = requireNotNull(database.syncGenesisDao().findPublishedSessionForBundle(manifest.syncSpaceId, origin.snapshotBundleId)) {
             "SNAPSHOT_INCOMPATIBLE: Snapshot capture has no published Genesis journal"
+        }
+        if (manifest.snapshotClass == SyncSnapshotClass.GC_BASELINE.name) {
+            check(journal.state == SyncGenesisStage.ACTIVE.name) { "REBASE_UNSAFE: GC requires an active Genesis" }
         }
         require(origin.syncSpaceId == manifest.syncSpaceId && origin.createdByDeviceId == device.deviceId &&
             manifest.authorDeviceId == device.deviceId && origin.schemaVersion == PAGED_SNAPSHOT_FORMAT) {
             "SNAPSHOT_INCOMPATIBLE: Snapshot source is not owned by this device"
+        }
+    }
+
+    /** 晋升的页面先于 Reader 提交；即使知道变体 ID，未提交的私有页也不能导出。 */
+    private suspend fun requirePromoted(manifest: SyncPagedSnapshotManifest) {
+        val id = manifest.snapshotBundleId
+        val base = id.substringBeforeLast(":scope:")
+        val scoped = id == SyncSnapshotWireCodec.scopedSnapshotBundleId(base, manifest.policyHash)
+        val published = database.syncGenesisDao().findBundle(if (scoped) base else id)
+        check(published != null && published.syncSpaceId == manifest.syncSpaceId &&
+            published.snapshotClass == manifest.snapshotClass && published.createdByDeviceId == manifest.authorDeviceId &&
+            published.authStabilityCheckpointId == manifest.authStabilityCheckpoint &&
+            (scoped || published.rootHash == manifest.rootHash)) {
+            "REBASE_UNSAFE: promoted Snapshot has no matching Reader publication"
         }
     }
 }
