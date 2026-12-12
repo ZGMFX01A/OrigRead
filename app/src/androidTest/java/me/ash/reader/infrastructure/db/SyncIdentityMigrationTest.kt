@@ -7,7 +7,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import me.ash.reader.infrastructure.sync.core.MIGRATION_13_14
 import me.ash.reader.infrastructure.sync.core.MIGRATION_14_15
 import me.ash.reader.infrastructure.sync.core.MIGRATION_15_16
 import me.ash.reader.infrastructure.sync.core.MIGRATION_16_17
@@ -37,14 +36,14 @@ class SyncIdentityMigrationTest {
         )
 
     @Test
-    fun migration12To13_addsEmptyIdentityLayerAndAllowsCanonicalCandidates() {
+    fun migration12To35_addsEmptyIdentityLayerAndAllowsCanonicalCandidates() {
         helper.createDatabase(TEST_DATABASE_NAME, 12).close()
 
         helper.runMigrationsAndValidate(
             TEST_DATABASE_NAME,
-            13,
+            MERGED_VERSION,
             true,
-            MIGRATION_12_13,
+            *allMigrations,
         ).apply {
             query("SELECT COUNT(*) FROM `sync_spaces`").use { cursor ->
                 check(cursor.moveToFirst())
@@ -83,14 +82,14 @@ class SyncIdentityMigrationTest {
     }
 
     @Test
-    fun migration13To14_addsRuntimeActorLaneAndOutboxFoundation() {
+    fun releasedMain13To35_addsRuntimeActorLaneAndOutboxFoundation() {
         helper.createDatabase(TEST_DATABASE_NAME, 13).close()
 
         helper.runMigrationsAndValidate(
             TEST_DATABASE_NAME,
-            14,
+            MERGED_VERSION,
             true,
-            MIGRATION_13_14,
+            *allMigrations,
         ).apply {
             listOf(
                 "sync_local_space_binding",
@@ -289,7 +288,26 @@ class SyncIdentityMigrationTest {
         }
     }
 
+    /** 旧同步分支的身份映射不可因主线归档列补迁而丢失。 */
+    @Test
+    fun sync34To35_preservesIdentityAndAddsArchiveColumn() {
+        helper.createDatabase(TEST_DATABASE_NAME, 34).apply {
+            execSQL("INSERT INTO sync_spaces(syncSpaceId,createdAt,updatedAt) VALUES ('existing',1,1)")
+            close()
+        }
+        helper.runMigrationsAndValidate(TEST_DATABASE_NAME, MERGED_VERSION, true, MIGRATION_34_35).use { db ->
+            db.query("SELECT syncSpaceId FROM sync_spaces").use {
+                check(it.moveToFirst())
+                assertEquals("existing", it.getString(0))
+            }
+            db.query("SELECT articleId FROM archived_article LIMIT 0").close()
+        }
+    }
+
     private companion object {
+        /** 主线和同步分支首次共享的完整结构。 */
+        const val MERGED_VERSION = 35
+        /** 迁移测试独立数据库。 */
         const val TEST_DATABASE_NAME = "reader-sync-identity-migration-test"
     }
 }

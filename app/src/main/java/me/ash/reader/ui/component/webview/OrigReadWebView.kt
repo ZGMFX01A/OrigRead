@@ -43,7 +43,6 @@ import me.ash.reader.infrastructure.preference.ReadingFontsPreference
 import me.ash.reader.ui.component.reader.ReaderEvidenceMarkerSnapshot
 import me.ash.reader.ui.component.reader.ReaderEvidenceMarkerNavigationTarget
 import me.ash.reader.ui.component.reader.readerEvidenceMarkerDisplayOrder
-import me.ash.reader.ui.ext.ExternalFonts
 import me.ash.reader.ui.ext.openURL
 import me.ash.reader.ui.ext.surfaceColorAtElevation
 import me.ash.reader.ui.theme.palette.alwaysLight
@@ -106,9 +105,9 @@ fun OrigReadWebView(
 
     val fontPath =
         if (readingFonts is ReadingFontsPreference.External)
-            ExternalFonts.FontType.ReadingFont.toPath(context)
+            EXTERNAL_READING_FONT_URL
         else if (readingFonts is ReadingFontsPreference.GoogleSans) {
-            "/android_res/font/google_sans_flex.ttf"
+            GOOGLE_SANS_FONT_URL
         } else null
 
     val preparedContent =
@@ -151,6 +150,8 @@ fun OrigReadWebView(
     val viewportInsets = Triple(headerHeightPx, footerHeightPx, readableTopInsetPx)
     val currentViewportInsets by rememberUpdatedState(viewportInsets)
     val currentViewportScrollState by rememberUpdatedState(viewportScrollState)
+    val currentReaderAnchorState by rememberUpdatedState(readerAnchorState)
+    val boundReaderAnchorState = remember { mutableStateOf<WebViewReaderAnchorState?>(null) }
     val appliedViewportInsets = remember { mutableStateOf<Triple<Int, Int, Int>?>(null) }
 
     AndroidView(
@@ -191,12 +192,12 @@ fun OrigReadWebView(
                                         override fun onComplete(requestId: Long) {
                                             if (
                                                 requestId == generation &&
-                                                    renderGuard.isCurrentGeneration(generation)
+                                                    renderGuard.markDocumentReady(generation)
                                             ) {
                                                 (view as? ArticleSelectionWebView)?.let {
                                                     currentViewportScrollState?.markDocumentReady(it)
                                                 }
-                                                readerAnchorState?.markRenderReady(view, generation)
+                                                currentReaderAnchorState?.markRenderReady(view, generation)
                                             }
                                         }
                                     },
@@ -222,10 +223,13 @@ fun OrigReadWebView(
                     appliedViewportInsets.value = viewportInsets
                     applyReaderViewportInsets(viewportInsets)
                 }
-                renderGuard.beginReload(renderSpec)?.let { renderGeneration ->
-                    viewportScrollState?.prepareReload()
-                    Log.i("RLog", "maxWidth: ${maxWidth}")
-                    Log.i("RLog", "readingFont: ${context.filesDir.absolutePath}")
+                val nextGeneration = renderGuard.beginReload(renderSpec)
+                if (nextGeneration != null || boundReaderAnchorState.value !== readerAnchorState) {
+                    if (boundReaderAnchorState.value !== readerAnchorState) {
+                        boundReaderAnchorState.value?.unbind(this)
+                    }
+                    boundReaderAnchorState.value = readerAnchorState
+                    val renderGeneration = renderGuard.currentGeneration
                     readerAnchorState?.bindRender(
                         articleId = articleId,
                         originalContent = isOriginalContent,
@@ -236,16 +240,13 @@ fun OrigReadWebView(
                         markerForegroundCss = citationMarkerForegroundCss,
                         markerBackgroundCss = citationMarkerBackgroundCss,
                         highlightDurationMillis = citationHighlightDurationMillis,
-                        outerScrollHost =
-                            outerScrollState?.let { scrollState ->
-                                WebViewReaderOuterScrollHost(
-                                    scrollState = scrollState,
-                                    webViewTopInScrollContentPx = {
-                                        webViewTopInScrollContentPx.intValue
-                                    },
-                                    coroutineScope = citationScrollScope,
-                                )
-                            },
+                        outerScrollHost = outerScrollState?.let { scrollState ->
+                            WebViewReaderOuterScrollHost(
+                                scrollState = scrollState,
+                                webViewTopInScrollContentPx = { webViewTopInScrollContentPx.intValue },
+                                coroutineScope = citationScrollScope,
+                            )
+                        },
                         viewportScrollHost = viewportScrollState?.let {
                             WebViewReaderViewportScrollHost(
                                 coroutineScope = citationScrollScope,
@@ -253,9 +254,16 @@ fun OrigReadWebView(
                             )
                         },
                     )
+                    readerAnchorState?.setMarkerSnapshot(markerSnapshot)
+                    if (renderGuard.isDocumentReady) readerAnchorState?.markRenderReady(this, renderGeneration)
+                }
+                nextGeneration?.let { renderGeneration ->
+                    viewportScrollState?.prepareReload()
+                    Log.i("RLog", "maxWidth: ${maxWidth}")
+                    Log.i("RLog", "readingFont: ${context.filesDir.absolutePath}")
                     loadDataWithBaseURL(
                         webViewReaderBaseUrl(sourceUrl, renderGeneration),
-                        WebViewHtml.HTML.format(
+                        WebViewHtml.render(
                             WebViewStyle.get(
                                 fontSize = fontSize,
                                 fontPath = fontPath,
@@ -277,7 +285,7 @@ fun OrigReadWebView(
                                 selectionTextColor = selectionTextColor,
                                 selectionBgColor = selectionBgColor,
                             ) + readerViewportStyle(viewportInsets, density),
-                            webViewHtmlAttributeEscape(sourceUrl.orEmpty()),
+                            sourceUrl,
                             preparedContent.html,
                             WebViewScript.get(boldCharacters.value),
                         ),
@@ -294,7 +302,8 @@ fun OrigReadWebView(
             view.onReaderUserDrag = null
             view.stopReaderFling()
             renderGuard.reset()
-            readerAnchorState?.unbind(view)
+            boundReaderAnchorState.value?.unbind(view)
+            boundReaderAnchorState.value = null
             view.stopLoading()
             view.configureSelectionAction(null, null)
             view.removeJavascriptInterface(JavaScriptInterface.NAME)

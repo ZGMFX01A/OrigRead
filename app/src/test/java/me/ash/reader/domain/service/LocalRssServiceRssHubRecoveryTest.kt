@@ -79,7 +79,7 @@ class LocalRssServiceRssHubRecoveryTest {
             LocalSourceService.SyncFetchResult(FeedWithArticle(recovered, emptyList()))
         )
         whenever(filter.filterBeforeInsert(any(), any())).thenReturn(emptyList())
-        whenever(articleDao.insertListIfNotExist(any(), any())).thenReturn(emptyList())
+        whenever(articleDao.insertRssWithCache(any(), any(), org.mockito.kotlin.anyOrNull())).thenReturn(emptyList())
         whenever(syncMutations.captureLibraryMutation<List<me.ash.reader.domain.model.article.Article>>(eq(1), any(), any()))
             .thenAnswer { invocation ->
                 runBlocking { invocation.getArgument<suspend () -> List<me.ash.reader.domain.model.article.Article>>(2)() }

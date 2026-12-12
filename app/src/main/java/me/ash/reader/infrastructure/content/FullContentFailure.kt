@@ -6,6 +6,8 @@ import java.net.UnknownHostException
 
 /** 全文抓取失败原因。UI 只展示稳定原因，不直接暴露底层异常文本。 */
 enum class FullContentFailureReason {
+    /** 请求的文章已删除或不再可用，不能打开邻近文章替代。 */
+    ARTICLE_UNAVAILABLE,
     NO_CONTENT,
     DYNAMIC_CONTENT,
     ACCESS_RESTRICTED,
@@ -13,6 +15,8 @@ enum class FullContentFailureReason {
     INVALID_URL,
     NETWORK,
     SYNC_PENDING,
+    /** 正文缓存读写、空间或权限故障，与网络请求失败分开提示。 */
+    STORAGE,
     UNKNOWN,
 }
 
@@ -22,6 +26,9 @@ class FullContentException(
     message: String,
     cause: Throwable? = null,
 ) : IOException(message, cause)
+
+/** 本地正文缓存失败保留底层异常，用于离线保存提示和后台失败报告。 */
+class FullContentCacheException(message: String, cause: Throwable) : IOException(message, cause)
 
 /** 根据静态 HTML 特征区分动态页面、访问限制和普通正文缺失。 */
 object FullContentFailureClassifier {
@@ -42,6 +49,7 @@ object FullContentFailureClassifier {
 
     fun classifyThrowable(throwable: Throwable): FullContentFailureReason = when (throwable) {
         is FullContentException -> throwable.reason
+        is FullContentCacheException -> FullContentFailureReason.STORAGE
         is SocketTimeoutException, is UnknownHostException, is IOException ->
             FullContentFailureReason.NETWORK
         else -> FullContentFailureReason.UNKNOWN

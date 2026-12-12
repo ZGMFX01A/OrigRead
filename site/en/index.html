@@ -1,0 +1,575 @@
+<!doctype html>
+<html lang="en" data-color="sage">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f7f8f2">
+    <!-- SEO metadata is maintained by site/maintenance/update-seo.py. -->
+    <title>OrigRead — Open-source Android RSS Reader &amp; AI Citations</title>
+    <meta name="description" content="An open-source Android reader for RSS, full articles, bilingual translation and optional AI. Follow bidirectional citations back to the source on phones and tablets.">
+    <meta name="robots" content="index, follow, max-image-preview:large">
+    <link rel="canonical" href="https://zgmfx01a.github.io/OrigRead/en/">
+    <link rel="alternate" hreflang="zh-CN" href="https://zgmfx01a.github.io/OrigRead/">
+    <link rel="alternate" hreflang="en" href="https://zgmfx01a.github.io/OrigRead/en/">
+    <link rel="alternate" hreflang="x-default" href="https://zgmfx01a.github.io/OrigRead/">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="OrigRead">
+    <meta property="og:title" content="OrigRead — Open-source Android RSS Reader &amp; AI Citations">
+    <meta property="og:description" content="An open-source Android reader for RSS, full articles, bilingual translation and optional AI. Follow bidirectional citations back to the source on phones and tablets.">
+    <meta property="og:url" content="https://zgmfx01a.github.io/OrigRead/en/">
+    <meta property="og:locale" content="en_US">
+    <meta property="og:locale:alternate" content="zh_CN">
+    <meta property="og:image" content="https://zgmfx01a.github.io/OrigRead/assets/og-en.png">
+    <meta property="og:image:secure_url" content="https://zgmfx01a.github.io/OrigRead/assets/og-en.png">
+    <meta property="og:image:alt" content="OrigRead: Read what matters to you. Stay close to the source. An open-source Android reader with bidirectional AI citations.">
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="OrigRead — Open-source Android RSS Reader &amp; AI Citations">
+    <meta name="twitter:description" content="An open-source Android reader for RSS, full articles, bilingual translation and optional AI. Follow bidirectional citations back to the source on phones and tablets.">
+    <meta name="twitter:image" content="https://zgmfx01a.github.io/OrigRead/assets/og-en.png">
+    <meta name="twitter:image:alt" content="OrigRead: Read what matters to you. Stay close to the source. An open-source Android reader with bidirectional AI citations.">
+    <script id="site-seo" type="application/json">{"zh-CN":{"url":"https://zgmfx01a.github.io/OrigRead/","title":"OrigRead 原读 — 开源 Android RSS 阅读器与 AI 引用溯源","description":"原读 OrigRead 是开源 Android 阅读器，支持 RSS、多源发现、全文阅读、双语翻译与可选 AI。沿着双向引用核对原文，在手机和平板上按自己的节奏阅读。","locale":"zh_CN","alternateLocale":"en_US","image":"https://zgmfx01a.github.io/OrigRead/assets/og-zh-CN.png","imageAlt":"OrigRead 原读：读你想读，离原文更近。开源 Android 阅读器，支持双向 AI 引用。"},"en":{"url":"https://zgmfx01a.github.io/OrigRead/en/","title":"OrigRead — Open-source Android RSS Reader & AI Citations","description":"An open-source Android reader for RSS, full articles, bilingual translation and optional AI. Follow bidirectional citations back to the source on phones and tablets.","locale":"en_US","alternateLocale":"zh_CN","image":"https://zgmfx01a.github.io/OrigRead/assets/og-en.png","imageAlt":"OrigRead: Read what matters to you. Stay close to the source. An open-source Android reader with bidirectional AI citations."}}</script>
+    <link rel="icon" type="image/png" href="../assets/logo.png">
+    <link rel="stylesheet" href="../styles.css">
+    <script src="../app.js" defer></script>
+  </head>
+  <body>
+    <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-download" viewBox="0 0 24 24">
+      <path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/>
+    </symbol>
+    <symbol id="i-github" viewBox="0 0 24 24">
+      <path d="M9 19c-4.5 1.5-4.5-2.5-6-3m12 6v-4a3.5 3.5 0 0 0-1-2.7c3.3-.4 6.7-1.6 6.7-7.3A5.7 5.7 0 0 0 19.2 4a5.3 5.3 0 0 0-.1-4S17.8-.4 15 1.5a14 14 0 0 0-7 0C5.2-.4 3.9 0 3.9 0a5.3 5.3 0 0 0-.1 4A5.7 5.7 0 0 0 2.3 8c0 5.7 3.4 6.9 6.7 7.3A3.5 3.5 0 0 0 8 18v4" transform="translate(1 2) scale(.9)"/>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20.5 13A8.5 8.5 0 0 1 11 3.5 8.5 8.5 0 1 0 20.5 13Z"/>
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+    </symbol>
+    <symbol id="i-book" viewBox="0 0 24 24">
+      <path d="M12 6v15m0-15C9 3 5 3 2 4v15c4-1 7-1 10 2 3-3 6-3 10-2V4c-3-1-7-1-10 2Z"/>
+    </symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24">
+      <path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Zm7-1v4m-2-2h4"/>
+    </symbol>
+    <symbol id="i-rss" viewBox="0 0 24 24">
+      <path d="M5 4a15 15 0 0 1 15 15M5 10a9 9 0 0 1 9 9"/><circle cx="5" cy="19" r="1"/>
+    </symbol>
+    <symbol id="i-language" viewBox="0 0 24 24">
+      <path d="M3 5h12M9 3v2m-4 3c1 4 4 7 8 8M13 5c-1 6-5 10-10 12m11 4 4-11 4 11m-6.5-4h5"/>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6l8-3Z"/><path d="m8 12 3 3 5-6"/>
+    </symbol>
+    <symbol id="i-tablet" viewBox="0 0 24 24">
+      <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M14 4v16M5 8h6m-6 4h6m6-4h2m-2 4h2"/>
+    </symbol>
+    <symbol id="i-note" viewBox="0 0 24 24">
+      <path d="M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 12h8m-8 4h5"/>
+    </symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24">
+      <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24">
+      <path d="m6 6 12 12M6 18 18 6"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="m5 12 4 4L19 6"/>
+    </symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24">
+      <path d="M4 7h16M4 12h16M4 17h16"/>
+    </symbol>
+    </svg> <a class="skip-link" href="#main" data-en="Skip to content" data-zh="跳到正文">Skip to content</a>
+    <header class="nav-wrap">
+      <nav class="nav" aria-label="Main navigation" data-en-label="Main navigation" data-zh-label="主导航">
+        <a class="brand" href="#" aria-label="OrigRead home" data-en-label="OrigRead home" data-zh-label="OrigRead 首页"><img src="../assets/logo.png" alt="" width="34" height="34"><span>OrigRead<span class="brand-cn">原读</span></span></a>
+        <div class="nav-links" id="nav-links">
+          <a href="#citation" data-en="Citation" data-zh="双向溯源">Citation</a><a href="#features" data-en="Features" data-zh="核心特性">Features</a><a href="#screenshots" data-en="Preview" data-zh="界面预览">Preview</a><a href="#download" data-en="Download" data-zh="下载">Download</a>
+        </div>
+        <div class="nav-tools">
+          <div class="color-picker" role="group" aria-label="Accent color" data-en-label="Accent color" data-zh-label="主题色">
+            <button class="swatch sage" data-color="sage" aria-label="Sage" data-en-label="Sage" aria-pressed="true" data-zh-label="鼠尾草绿"></button> <button class="swatch indigo" data-color="indigo" aria-label="Indigo" data-en-label="Indigo" aria-pressed="false" data-zh-label="靛蓝"></button> <button class="swatch clay" data-color="clay" aria-label="Terracotta" data-en-label="Terracotta" aria-pressed="false" data-zh-label="陶土橘"></button> <button class="swatch violet" data-color="violet" aria-label="Twilight" data-en-label="Twilight" aria-pressed="false" data-zh-label="暮光紫"></button>
+          </div>
+          <a class="language-button" id="language" href="../" hreflang="zh-CN" aria-label="切换到简体中文">中</a> <button class="icon-button" id="theme" aria-label="Switch to dark mode" aria-pressed="false"><svg class="icon"><use href="#i-moon"/></svg></button> <a class="github-nav icon-button" href="https://github.com/ZGMFX01A/OrigRead" aria-label="GitHub"><svg class="icon"><use href="#i-github"/></svg></a> <button class="menu-button icon-button" id="menu-toggle" aria-controls="nav-links" aria-expanded="false" aria-label="Toggle navigation" data-en-label="Toggle navigation" data-zh-label="展开导航"><svg class="icon"><use href="#i-menu"/></svg></button>
+        </div>
+      </nav>
+    </header>
+    <main id="main">
+      <section class="hero section-width">
+        <div class="hero-heading">
+          <div class="hero-kicker">
+            <span class="tiny-book"><svg class="icon"><use href="#i-book"/></svg></span><span data-en="A little more room for reading." data-zh="给阅读，多留一点空间。">A little more room for reading.</span>
+          </div>
+          <h1>
+            <span data-en="Read what matters." data-zh="读你想读，">Read what matters.</span><br><em data-en="Stay close to the source." data-zh="离原文更近。">Stay close to the source.</em>
+          </h1>
+        </div>
+        <div class="hero-intro">
+          <p class="hero-description" data-en="Your sources. Full articles. A calmer place to think — with optional AI that keeps the original within reach." data-zh="
+            你的订阅，完整的文章，安静的思考空间。&lt;br&gt;让阅读回到自己手里，让 AI 的每个线索都有迹可循。
+          ">Your sources. Full articles. A calmer place to think — with optional AI that keeps the original within reach.</p>
+          <div class="hero-actions">
+            <a class="button primary" data-apk="standard" href="https://github.com/ZGMFX01A/OrigRead/releases/latest"><svg class="icon"><use href="#i-download"/></svg><span data-en="Download for Android" data-zh="下载 Android 版">Download for Android</span></a><a class="button secondary" data-guide href="https://github.com/ZGMFX01A/OrigRead/blob/main/USER_GUIDE.md" data-en="User guide" data-zh="阅读指南">User guide</a>
+          </div>
+          <div class="hero-meta">
+            <span>Android 8.0+ · ARM64</span><span class="meta-divider"></span><a href="https://github.com/ZGMFX01A/OrigRead/blob/main/LICENSE">AGPL-3.0</a><a class="source-link" href="https://github.com/ZGMFX01A/OrigRead" data-en="Source code" data-zh="查看源码">Source code</a>
+          </div>
+          <a class="desktop-link" href="https://github.com/ZGMFX01A/OrigRead-Desktop"><svg class="icon"><use href="#i-monitor"/></svg><span data-en="More at home on a big screen? Meet OrigRead Desktop." data-zh="也在电脑上阅读？认识 OrigRead Desktop。">More at home on a big screen? Meet OrigRead Desktop.</span></a>
+        </div>
+      </section>
+      <section id="citation" class="experience section-width" aria-labelledby="experience-title">
+        <div class="experience-heading">
+          <h2 id="experience-title" data-en="A good answer brings you back to the text." data-zh="
+            好的回答，带你回到原文。
+          ">A good answer brings you back to the text.</h2>
+          <div class="segmented hero-tabs" role="group" aria-label="Hero preview" data-en-label="Hero preview" data-zh-label="首屏演示">
+            <button data-hero="demo" aria-pressed="true" data-en="Try Citation" data-zh="体验双向引用">Try Citation</button><button data-hero="phone" aria-pressed="false" data-en="Phone" data-zh="手机实拍">Phone</button><button data-hero="tablet" aria-pressed="false" data-en="Tablet" data-zh="平板实拍">Tablet</button>
+          </div>
+        </div>
+        <div id="demo-stage">
+          <div class="sandbox-toolbar">
+            <span class="sandbox-label"><svg class="icon"><use href="#i-spark"/></svg><span data-en="Citation playground" data-zh="双向引用沙盒">Citation playground</span></span>
+            <div class="sandbox-controls">
+              <button class="translation-toggle" id="translation" role="switch" aria-checked="false"><span class="switch-track"></span><span data-en="Bilingual" data-zh="双语对照翻译">Bilingual</span></button><button class="view-toggle" id="view-toggle" aria-pressed="false"><svg class="icon"><use href="#i-tablet"/></svg><span id="view-label" data-en="Tablet view" data-zh="平板分屏">Tablet view</span></button>
+            </div>
+          </div>
+          <div class="device" id="citation-device">
+            <div class="device-top">
+              <span class="device-brand"><img src="../assets/logo.png" width="22" height="22" alt="">OrigRead</span><span class="device-top-title" data-en="Reading, with context." data-zh="阅读，始终带着上下文。">Reading, with context.</span><span class="device-dots" aria-hidden="true">•••</span>
+            </div>
+            <div class="mobile-panel-tabs segmented" role="group" aria-label="Reading panel" data-en-label="Reading panel" data-zh-label="阅读面板">
+              <button data-panel="article" aria-pressed="true" data-en="Article" data-zh="文章原文">Article</button><button data-panel="assistant" aria-pressed="false" data-en="AI assistant" data-zh="AI 阅读助手">AI assistant</button>
+            </div>
+            <div class="reading-layout" data-panel="article">
+              <article class="reader-pane" aria-label="Original article" data-en-label="Original article" data-zh-label="文章原文">
+                <div class="pane-heading">
+                  <span><svg class="icon"><use href="#i-book"/></svg><span data-en="ORIGINAL ARTICLE" data-zh="文章原文">ORIGINAL ARTICLE</span></span><span data-en="4 min read" data-zh="4 分钟阅读">4 min read</span>
+                </div>
+                <div class="pane-scroll article-scroll" tabindex="0" aria-label="Scrollable sample article" data-en-label="Scrollable sample article" data-zh-label="可滚动的示例原文">
+                  <div class="article-meta" data-en="THE READING ROOM / A SAMPLE ESSAY" data-zh="
+                    THE READING ROOM / 虚构示例文章
+                  ">THE READING ROOM / A SAMPLE ESSAY</div>
+                  <h3 class="article-title">
+                    The quiet art of<br>paying attention
+                  </h3>
+                  <p class="article-deck">
+                    A slower way to read in a world that never stops refreshing.
+                  </p>
+                  <div class="article-paragraph" id="source-1" tabindex="-1">
+                    <p>
+                      We open a feed to find something worth our time. Too often, we leave with a dozen open tabs and very little we can remember.
+                    </p>
+                    <div class="translation">
+                      <p>
+                        我们打开订阅列表，是为了找到值得花时间的内容。却常常带着十几个标签页离开，真正记住的寥寥无几。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="article-paragraph cited" id="source-2" tabindex="-1">
+                    <button class="citation source-marker" data-cite="1" data-direction="reverse" aria-label="Citation 1: return to AI answer" data-en-label="Citation 1: return to AI answer" data-zh-label="引用 1：返回 AI 回答">[1]</button>
+                    <p>
+                      Reading well is not about collecting more information. It is about giving one idea enough space to become your own.
+                    </p>
+                    <div class="translation">
+                      <p>
+                        好的阅读不在于收集更多信息，而在于给一个想法足够的空间，让它成为自己的理解。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="article-paragraph" id="source-3" tabindex="-1">
+                    <p>
+                      A margin, a pause, a question: these small gestures turn an endless stream into a conversation with the text.
+                    </p>
+                    <div class="translation">
+                      <p>
+                        一处留白、一次停顿、一个问题：这些小小的动作，让无尽的信息流变成与文字的对话。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="article-paragraph cited" id="source-4" tabindex="-1">
+                    <button class="citation source-marker" data-cite="2" data-direction="reverse" aria-label="Citation 2: return to AI answer" data-en-label="Citation 2: return to AI answer" data-zh-label="引用 2：返回 AI 回答">[2]</button>
+                    <p>
+                      An assistant can offer a useful interpretation, but the original passage is where we return to test it. Context is part of the meaning, not an optional extra.
+                    </p>
+                    <div class="translation">
+                      <p>
+                        助手可以提供有用的解读，但我们仍要回到原文检验。上下文是含义的一部分，并非可有可无的附加项。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="article-paragraph">
+                    <p>
+                      The best tools make this return effortless. They leave the path open between an answer and the words that inspired it.
+                    </p>
+                    <div class="translation">
+                      <p>
+                        好的工具让这个返回变得自然，让回答与启发它的文字之间始终留有一条通路。
+                      </p>
+                    </div>
+                  </div>
+                  <p class="article-end" data-en="Less noise. More understanding." data-zh="
+                    少一点噪声，多一点理解。
+                  ">Less noise. More understanding.</p>
+                </div>
+              </article>
+              <aside class="assistant-pane" aria-label="AI reading assistant" data-en-label="AI reading assistant" data-zh-label="AI 阅读助手">
+                <div class="pane-heading">
+                  <span><svg class="icon"><use href="#i-spark"/></svg><span data-en="AI READING ASSISTANT" data-zh="AI 阅读助手">AI READING ASSISTANT</span></span><span class="sample-label" data-en="Demo" data-zh="演示">Demo</span>
+                </div>
+                <div class="pane-scroll assistant-scroll" tabindex="0" aria-label="Scrollable sample answer" data-en-label="Scrollable sample answer" data-zh-label="可滚动的示例回答">
+                  <div class="question" data-en="What makes a good reading experience?" data-zh="
+                    怎样才算一次好的阅读？
+                  ">What makes a good reading experience?</div>
+                  <div class="answer-intro">
+                    <span class="assistant-avatar"><svg class="icon"><use href="#i-spark"/></svg></span><span data-en="Let's look at the author's words." data-zh="从作者的文字里，找找答案。">Let's look at the author's words.</span>
+                  </div>
+                  <div class="answer-block" id="answer-1" tabindex="-1">
+                    <h4 data-en="Make space for an idea." data-zh="
+                      给想法留出空间。
+                    ">Make space for an idea.</h4>
+                    <p>
+                      <span data-en="The author values understanding over volume: stay with an idea long enough to form your own perspective." data-zh="作者强调的不是读了多少，而是理解多少。为一个想法停留，才有机会形成自己的判断。">The author values understanding over volume: stay with an idea long enough to form your own perspective.</span> <button class="citation" data-cite="1" data-direction="forward" aria-label="Citation 1: locate original paragraph 2" data-en-label="Citation 1: locate original paragraph 2" data-zh-label="引用 1：定位原文第 2 段">[1]</button>
+                    </p>
+                  </div>
+                  <div class="answer-block">
+                    <p data-en="Pause, ask questions, and let the text become a conversation rather than another item to clear from a list." data-zh="
+                      可以停下来，提出问题，让阅读成为与文字的对话，而不只是清空列表里的下一条。
+                    ">Pause, ask questions, and let the text become a conversation rather than another item to clear from a list.</p>
+                  </div>
+                  <div class="answer-block" id="answer-2" tabindex="-1">
+                    <h4 data-en="Keep the source within reach." data-zh="
+                      让原文，始终在手边。
+                    ">Keep the source within reach.</h4>
+                    <p>
+                      <span data-en="An AI interpretation is a starting point. Return to the cited passage and its context before accepting a conclusion." data-zh="AI 的解读是一个起点。回到被引用的段落，连同上下文一起读，再决定是否认同这个结论。">An AI interpretation is a starting point. Return to the cited passage and its context before accepting a conclusion.</span> <button class="citation" data-cite="2" data-direction="forward" aria-label="Citation 2: locate original paragraph 4" data-en-label="Citation 2: locate original paragraph 4" data-zh-label="引用 2：定位原文第 4 段">[2]</button>
+                    </p>
+                  </div>
+                  <div class="answer-footnote" data-en="A citation helps you check an answer. It does not guarantee the interpretation is correct." data-zh="
+                    引用帮助你核对回答；AI 是否理解正确，仍由你结合原文判断。
+                  ">A citation helps you check an answer. It does not guarantee the interpretation is correct.</div>
+                </div>
+                <div class="assistant-bottom">
+                  <svg class="icon"><use href="#i-check"/></svg><span data-en="Article context attached" data-zh="已附带文章上下文">Article context attached</span><span>OpenAI compatible</span>
+                </div>
+              </aside>
+            </div>
+          </div>
+          <div class="sandbox-footer">
+            <p id="citation-status" role="status" data-en="Click [1] or [2] in an answer. Then try the markers beside the original." data-zh="
+              点击回答中的 [1] / [2]，再试试原文旁的标记。
+            ">Click [1] or [2] in an answer. Then try the markers beside the original.</p>
+            <span class="demo-disclaimer" data-en="Illustrative text · no AI requests" data-zh="示例内容 · 不调用 AI">Illustrative text · no AI requests</span>
+          </div>
+        </div>
+        <div class="hero-photo" id="hero-photo" hidden>
+          <button id="hero-photo-open" class="photo-button" aria-label="Enlarge app screenshot" data-en-label="Enlarge app screenshot" data-zh-label="放大实机截图"><img id="hero-photo-image" src="../assets/en-US/reading.png" alt="OrigRead full-text reader screenshot" width="1282" height="2681" loading="lazy"></button>
+          <div>
+            <span class="photo-kicker" data-en="FROM THE ACTUAL APP" data-zh="来自真实的原读">FROM THE ACTUAL APP</span>
+            <h3 id="hero-photo-title" data-en="Put the reading first." data-zh="
+              把阅读，放回中心。
+            ">Put the reading first.</h3>
+            <p id="hero-photo-description" data-en="Full articles, considered spacing and a clear hierarchy put the text first." data-zh="
+              全文、翻译与 AI，自然地接在你的阅读之后。
+            ">Full articles, considered spacing and a clear hierarchy put the text first.</p>
+            <button class="text-button" id="hero-photo-zoom" data-en="Explore the screenshot" data-zh="点击放大查看">Explore the screenshot</button>
+          </div>
+        </div>
+      </section>
+      <section class="features section-width" id="features" aria-labelledby="features-title">
+        <div class="section-heading">
+          <div>
+            <p class="section-kicker" data-en="BUILT AROUND YOUR READING" data-zh="
+              围绕阅读，而非打断阅读
+            ">BUILT AROUND YOUR READING</p>
+            <h2 id="features-title" data-en="A quieter reader.<br>A wider world." data-zh="
+              阅读更安静，&lt;br&gt;世界更开阔。
+            ">A quieter reader.<br>A wider world.</h2>
+          </div>
+          <p data-en="Start with the essentials. Bring in the extra tools when they become useful." data-zh="
+            从好好读一篇文章开始。&lt;br&gt;需要更多时，工具就在手边。
+          ">Start with the essentials. Bring in the extra tools when they become useful.</p>
+        </div>
+        <div class="bento">
+          <article class="feature-card discovery-card">
+            <div class="feature-icon">
+              <svg class="icon"><use href="#i-rss"/></svg>
+            </div>
+            <h3 data-en="A URL is a good beginning." data-zh="
+              没有 RSS，也值得订阅。
+            ">A URL is a good beginning.</h3>
+            <p data-en="Discover feeds, public APIs and article lists. Bring your OPML, browse the source directory, or import and export parsing rules." data-zh="
+              探测 Feed、公开接口与网页文章列表。支持 OPML、内置源目录，以及解析规则导入导出。
+            ">Discover feeds, public APIs and article lists. Bring your OPML, browse the source directory, or import and export parsing rules.</p>
+            <div class="discovery-demo">
+              <div class="source-tabs" role="group" aria-label="Sample website type" data-en-label="Sample website type" data-zh-label="模拟网站类型">
+                <button data-source="blog" aria-pressed="true" data-en="Blog" data-zh="普通博客">Blog</button><button data-source="website" aria-pressed="false" data-en="No RSS" data-zh="无 RSS 网站">No RSS</button><button data-source="json" aria-pressed="false">WordPress / Next.js</button><button data-source="dynamic" aria-pressed="false" data-en="Dynamic page" data-zh="动态渲染页">Dynamic page</button>
+              </div>
+              <div class="demo-url">
+                <svg class="icon"><use href="#i-rss"/></svg><code id="source-url">journal.example/blog</code><span data-en="SIMULATION" data-zh="模拟网址">SIMULATION</span>
+              </div>
+              <ol class="probe-steps" aria-label="Source discovery" data-en-label="Source discovery" data-zh-label="来源探测">
+                <li data-step="rss">
+                  <span>RSS / Atom</span><span class="step-state"></span>
+                </li>
+                <li data-step="json">
+                  <span>JSON / API</span><span class="step-state"></span>
+                </li>
+                <li data-step="hub">
+                  <span>RSSHub</span><span class="step-state"></span>
+                </li>
+                <li data-step="html">
+                  <span data-en="Page rules" data-zh="网页解析规则">Page rules</span><span class="step-state"></span>
+                </li>
+                <li data-step="dynamic">
+                  <span data-en="Browser rendering" data-zh="浏览器渲染">Browser rendering</span><span class="step-state"></span>
+                </li>
+              </ol>
+              <div class="discovery-result" id="discovery-result" aria-live="polite">
+              </div>
+            </div>
+            <p class="card-note" data-en="Local-account flow; JSON-like URLs may probe JSON first. Candidates are checked and ranked; a reliable result stops further probing. Website support depends on access and structure." data-zh="
+              本地账户流程；JSON 类地址可优先探测 JSON。候选经检查排序，可靠结果会提前结束探测。实际支持取决于网站访问条件与结构。
+            ">Local-account flow; JSON-like URLs may probe JSON first. Candidates are checked and ranked; a reliable result stops further probing. Website support depends on access and structure.</p>
+          </article>
+          <article class="feature-card ai-card">
+            <div class="ai-card-top">
+              <div class="feature-icon">
+                <svg class="icon"><use href="#i-spark"/></svg>
+              </div>
+              <button id="ai-toggle" role="switch" aria-checked="false" class="ai-toggle"><span data-en="AI assistance" data-zh="AI 辅助">AI assistance</span><span class="switch-track"></span></button>
+            </div>
+            <h3 data-en="An assistant. When you ask." data-zh="
+              AI 有用，也可以不用。
+            ">An assistant. When you ask.</h3>
+            <p data-en="Summarize, ask about a selection, or compare several articles — with an OpenAI-compatible service of your choice." data-zh="
+              总结、划词提问、多篇对比。需要时，连接你选择的 OpenAI 兼容服务。
+            ">Summarize, ask about a selection, or compare several articles — with an OpenAI-compatible service of your choice.</p>
+            <div class="ai-visual" id="ai-visual">
+              <div class="reading-line long">
+              </div>
+              <div class="reading-line">
+              </div>
+              <div class="reading-line short">
+              </div>
+              <div class="ai-state-icon">
+                <svg class="icon"><use href="#i-book"/></svg>
+              </div>
+              <h4 id="ai-title" data-en="Just read." data-zh="
+                只管阅读。
+              ">Just read.</h4>
+              <p id="ai-description" data-en="Feeds, full-text reading and routine parsing work without any AI setup." data-zh="
+                订阅、全文阅读和常规解析，无需配置 AI。
+              ">Feeds, full-text reading and routine parsing work without any AI setup.</p>
+              <div class="ai-chips" id="ai-chips" hidden>
+                <span>Quick Messages</span><span>Skills</span><span>MCP</span>
+              </div>
+            </div>
+            <p class="card-note" data-en="Cloud, self-hosted or local model services. Enabling AI in the app requires your own provider configuration." data-zh="
+              支持云端、自托管或本地模型服务。应用内使用 AI 需自行配置服务。
+            ">Cloud, self-hosted or local model services. Enabling AI in the app requires your own provider configuration.</p>
+          </article>
+          <article class="feature-card translation-card">
+            <div class="feature-icon">
+              <svg class="icon"><use href="#i-language"/></svg>
+            </div>
+            <h3 data-en="Read beyond your first language." data-zh="
+              读懂，不止一种语言。
+            ">Read beyond your first language.</h3>
+            <p data-en="Fetch full articles, compare translations paragraph by paragraph, or listen with TTS. Choose on-device, cloud or AI translation." data-zh="
+              提取全文，逐段对照译文，或用 TTS 听文章。翻译可选设备端、云端或 AI 服务。
+            ">Fetch full articles, compare translations paragraph by paragraph, or listen with TTS. Choose on-device, cloud or AI translation.</p>
+            <div class="translation-sample">
+              <p>
+                There is more than one way<br>to see the world.
+              </p>
+              <div>
+              </div>
+              <p data-en="看世界，从来不止一种方式。" data-zh="
+                看世界，从来不止一种方式。
+              ">看世界，从来不止一种方式。</p>
+            </div>
+          </article>
+          <article class="feature-card adaptive-card">
+            <div class="feature-icon">
+              <svg class="icon"><use href="#i-tablet"/></svg>
+            </div>
+            <h3 data-en="More screen. More context." data-zh="
+              大屏展开，思路不断。
+            ">More screen. More context.</h3>
+            <p data-en="One column on your phone. Lists, articles and AI side by side when there is room. Try the view switch above." data-zh="
+              手机单栏专注阅读，平板并排保留列表、正文或 AI。试试上方沙盒的视图切换。
+            ">One column on your phone. Lists, articles and AI side by side when there is room. Try the view switch above.</p>
+            <div class="adaptive-visual" aria-hidden="true">
+              <div class="mini-tablet">
+                <div class="mini-sidebar">
+                </div>
+                <div class="mini-article">
+                  <i></i><i></i><i></i><i></i>
+                </div>
+                <div class="mini-ai">
+                  <svg class="icon"><use href="#i-spark"/></svg><i></i><i></i>
+                </div>
+              </div>
+              <div class="mini-phone">
+                <i></i><i></i><i></i>
+              </div>
+            </div>
+          </article>
+          <article class="feature-card privacy-card">
+            <div class="feature-icon">
+              <svg class="icon"><use href="#i-shield"/></svg>
+            </div>
+            <h3 data-en="Your reading. Your control." data-zh="
+              自己的订阅，自己掌握。
+            ">Your reading. Your control.</h3>
+            <p data-en="Routine parsing, full-text extraction and filters run on your device. Use a local account or FreshRSS, Google Reader-compatible or Fever-compatible sync." data-zh="
+              常规解析、全文提取与过滤在本机完成。使用本地账户，或连接 FreshRSS、Google Reader / Fever 兼容同步服务。
+            ">Routine parsing, full-text extraction and filters run on your device. Use a local account or FreshRSS, Google Reader-compatible or Fever-compatible sync.</p>
+            <div class="privacy-note">
+              <svg class="icon"><use href="#i-shield"/></svg><span data-en="Configuration backups can include password-encrypted keys. Keys are excluded by default." data-zh="配置备份可携带密码加密的密钥，默认不导出密钥。">Configuration backups can include password-encrypted keys. Keys are excluded by default.</span>
+            </div>
+            <p class="card-note" data-en="AI and cloud translation send relevant content to your selected service. Configuration backups exclude article bodies and read/starred states." data-zh="
+              AI 与云翻译会向所选服务发送相关内容。配置备份不含文章正文、已读及收藏状态。
+            ">AI and cloud translation send relevant content to your selected service. Configuration backups exclude article bodies and read/starred states.</p>
+          </article>
+          <article class="feature-card notes-card">
+            <div class="feature-icon">
+              <svg class="icon"><use href="#i-note"/></svg>
+            </div>
+            <h3 data-en="Keep more than a link." data-zh="
+              把理解，带进笔记。
+            ">Keep more than a link.</h3>
+            <p data-en="Share the article with the translation or summary currently open in the reader. The original URL stays attached." data-zh="
+              把文章连同当前打开的译文、摘要分享出去，始终保留原文链接。
+            ">Share the article with the translation or summary currently open in the reader. The original URL stays attached.</p>
+            <div class="note-paper">
+              <span data-en="A thought worth keeping" data-zh="值得留下的一个想法">A thought worth keeping</span>
+              <div class="note-quote" data-en="“Give an idea enough space to become your own.”" data-zh="
+                “给一个想法足够的空间，让它成为自己的理解。”
+              ">“Give an idea enough space to become your own.”</div>
+              <span class="note-source">↳ The quiet art of paying attention</span>
+            </div>
+          </article>
+        </div>
+      </section>
+      <section class="screenshots section-width" id="screenshots" aria-labelledby="screenshots-title">
+        <div class="section-heading">
+          <div>
+            <p class="section-kicker" data-en="ON YOUR SCREEN" data-zh="
+              你的屏幕，你的阅读节奏
+            ">ON YOUR SCREEN</p>
+            <h2 id="screenshots-title" data-en="Made to be read." data-zh="
+              好看，更为好读。
+            ">Made to be read.</h2>
+          </div>
+          <p data-en="Real app screenshots.<br>Tap any image for a closer look." data-zh="
+            来自真实应用的界面。&lt;br&gt;点击图片，看看细节。
+          ">Real app screenshots.<br>Tap any image for a closer look.</p>
+        </div>
+        <div class="gallery">
+          <div class="gallery-copy">
+            <div class="gallery-tabs" role="group" aria-label="App screenshots" data-en-label="App screenshots" data-zh-label="实机界面分类">
+              <button data-shot="0" aria-pressed="true"><span data-en="Discover sources" data-zh="发现来源">Discover sources</span><svg class="icon"><use href="#i-rss"/></svg></button><button data-shot="1" aria-pressed="false"><span data-en="Full-text reader" data-zh="沉浸阅读">Full-text reader</span><svg class="icon"><use href="#i-book"/></svg></button><button data-shot="2" aria-pressed="false"><span data-en="AI conversations" data-zh="AI 问答">AI conversations</span><svg class="icon"><use href="#i-spark"/></svg></button><button data-shot="3" aria-pressed="false"><span data-en="Room for a tablet" data-zh="平板大屏">Room for a tablet</span><svg class="icon"><use href="#i-tablet"/></svg></button>
+            </div>
+            <p id="gallery-description" data-en="Find the next voice worth following in the built-in source directory." data-zh="
+              在内置源目录里，寻找下一个值得关注的声音。
+            ">Find the next voice worth following in the built-in source directory.</p>
+            <span class="gallery-hint" data-en="Screenshots follow the selected language." data-zh="截图随页面语言切换。">Screenshots follow the selected language.</span>
+          </div>
+          <button class="gallery-stage photo-button" id="gallery-open" aria-label="Enlarge current screenshot" data-en-label="Enlarge current screenshot" data-zh-label="放大当前实机截图"><img id="gallery-image" src="../assets/en-US/source-discovery.png" alt="OrigRead source discovery screenshot" width="1282" height="2681" loading="lazy"><span class="zoom-caption" data-en="Click to explore" data-zh="点击查看细节">Click to explore</span></button>
+        </div>
+      </section>
+      <section class="download section-width" id="download" aria-labelledby="download-title">
+        <div class="download-heading">
+          <span class="download-mark"><img src="../assets/logo.png" width="64" height="64" alt="" loading="lazy"></span>
+          <div>
+            <p class="section-kicker" data-en="YOUR NEXT GOOD READ STARTS HERE" data-zh="
+              下一篇好文章，从这里开始
+            ">YOUR NEXT GOOD READ STARTS HERE</p>
+            <h2 id="download-title" data-en="Make yourself at home." data-zh="
+              给阅读，一个自己的地方。
+            ">Make yourself at home.</h2>
+          </div>
+        </div>
+        <div class="release-bar">
+          <span><span data-en="Latest release" data-zh="最新发布">Latest release</span> <strong id="release-version">GitHub Releases</strong></span><a id="release-notes" href="https://github.com/ZGMFX01A/OrigRead/releases/latest" data-en="Release notes" data-zh="查看更新日志">Release notes</a>
+        </div>
+        <p id="release-status" class="release-status" role="status" data-en="Checking the latest release. Download links are always available." data-zh="
+          正在获取最新版本；下载入口始终可用。
+        ">Checking the latest release. Download links are always available.</p>
+        <div class="download-cards">
+          <article class="package-card recommended">
+            <span class="package-label" data-en="START HERE" data-zh="新用户首选">START HERE</span>
+            <h3>
+              OrigRead
+            </h3>
+            <p data-en="New to OrigRead? Start here. Already using this package? Keep updating it." data-zh="
+              第一次使用，选这个。&lt;br&gt;已经在用原读，继续更新此包。
+            ">New to OrigRead? Start here. Already using this package? Keep updating it.</p>
+            <code data-filename="standard">OrigRead-vX.Y.Z.apk</code><a class="button primary" data-apk="standard" href="https://github.com/ZGMFX01A/OrigRead/releases/latest"><svg class="icon"><use href="#i-download"/></svg><span data-en="Download OrigRead" data-zh="下载 OrigRead">Download OrigRead</span></a><span class="package-id">me.ash.reader</span>
+          </article>
+          <article class="package-card">
+            <span class="package-label" data-en="FOR EXISTING X USERS" data-zh="原读 X 老用户">FOR EXISTING X USERS</span>
+            <h3>
+              OrigRead <span class="edition-x">X</span>
+            </h3>
+            <p data-en="Keep your existing X app and settings. Update in place, without a migration." data-zh="
+              沿用原来的应用与设置。&lt;br&gt;直接覆盖升级，无需迁移。
+            ">Keep your existing X app and settings. Update in place, without a migration.</p>
+            <code data-filename="x">OrigRead-X-vX.Y.Z.apk</code><a class="button secondary" data-apk="x" href="https://github.com/ZGMFX01A/OrigRead/releases/latest"><svg class="icon"><use href="#i-download"/></svg><span data-en="Download OrigRead X" data-zh="下载 OrigRead X">Download OrigRead X</span></a><span class="package-id">me.ash.reader.llm</span>
+          </article>
+          <article class="desktop-card">
+            <svg class="icon"><use href="#i-monitor"/></svg>
+            <div>
+              <h3>
+                OrigRead Desktop
+              </h3>
+              <p data-en="The reading continues<br>on your bigger screen." data-zh="
+                换一块屏幕，&lt;br&gt;接着读下去。
+              ">The reading continues<br>on your bigger screen.</p>
+            </div>
+            <span>Windows · macOS · Linux</span><a class="button secondary" href="https://github.com/ZGMFX01A/OrigRead-Desktop" data-en="Explore Desktop" data-zh="了解桌面版">Explore Desktop</a>
+          </article>
+        </div>
+        <p class="edition-note" data-en="Same features, slightly different defaults. Both Android apps can coexist and support edition sync on the same device. Android 8.0+ · ARM64 only." data-zh="
+          两个 Android 包功能一致，仅默认配置略有不同；可共存，支持同机版本间同步。Android 8.0+ · 仅 ARM64。
+        ">Same features, slightly different defaults. Both Android apps can coexist and support edition sync on the same device. Android 8.0+ · ARM64 only.</p>
+      </section>
+    </main>
+    <footer class="footer section-width">
+      <div class="footer-top">
+        <a class="brand" href="#"><img src="../assets/logo.png" width="30" height="30" alt=""><span>OrigRead<span class="brand-cn">原读</span></span></a>
+        <p data-en="Read what matters to you. Stay close to the source." data-zh="
+          读你想读，离原文更近。
+        ">Read what matters to you. Stay close to the source.</p>
+        <div>
+          <a data-guide href="https://github.com/ZGMFX01A/OrigRead/blob/main/USER_GUIDE.md" data-en="User guide" data-zh="用户指南">User guide</a><a href="https://github.com/ZGMFX01A/OrigRead/issues" data-en="Feedback" data-zh="问题反馈">Feedback</a><a href="https://github.com/ZGMFX01A/OrigRead">GitHub</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span><a href="https://github.com/ZGMFX01A/OrigRead/blob/main/LICENSE">AGPL-3.0-only</a> <span data-en="· Open source, open possibilities." data-zh="· 开源，让可能性保持敞开。">· Open source, open possibilities.</span></span><span><span data-en="Built on the work of" data-zh="感谢阅读器基石">Built on the work of</span> <a href="https://github.com/ReadYouApp/ReadYou">Read You</a> <span data-en="and its contributors." data-zh="及其贡献者。">and its contributors.</span></span>
+      </div>
+    </footer>
+    <dialog class="lightbox" id="lightbox" aria-labelledby="lightbox-caption">
+      <div class="lightbox-toolbar">
+        <p id="lightbox-caption">
+        </p>
+        <button class="icon-button" id="lightbox-close" aria-label="Close screenshot" data-en-label="Close screenshot" data-zh-label="关闭截图"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="lightbox-image-wrap">
+        <img id="lightbox-image" alt="">
+      </div>
+      <div class="lightbox-bottom">
+        <button class="button secondary" id="shot-prev" data-en="Previous" data-zh="上一张">Previous</button><span data-en="Use ← → to browse · Esc to close" data-zh="← → 切换 · Esc 关闭">Use ← → to browse · Esc to close</span><button class="button secondary" id="shot-next" data-en="Next" data-zh="下一张">Next</button>
+      </div>
+    </dialog>
+    <noscript>
+      <p class="noscript-note">
+        交互演示需要 JavaScript；下载与指南链接仍可直接使用。 / JavaScript enables the demos; downloads and guides remain available.
+      </p>
+    </noscript>
+  </body>
+</html>

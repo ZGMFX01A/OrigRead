@@ -1,5 +1,6 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.SyncLibrarySelection
 import android.util.Log
 import androidx.paging.PagingSource
 import androidx.work.ListenableWorker
@@ -17,22 +18,18 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import me.ash.reader.domain.model.account.Account
-import me.ash.reader.domain.model.article.ArchivedArticle
 import me.ash.reader.domain.model.article.Article
 import me.ash.reader.domain.model.article.ArticleWithFeed
 import me.ash.reader.domain.model.feed.Feed
-import me.ash.reader.domain.model.feed.SourceType
 import me.ash.reader.domain.model.group.Group
 import me.ash.reader.domain.model.group.GroupWithFeed
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
 import me.ash.reader.infrastructure.android.NotificationHelper
-import me.ash.reader.infrastructure.preference.KeepArchivedPreference
-import me.ash.reader.infrastructure.preference.SyncIntervalPreference
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.source.SourceUrlNormalizer
-import me.ash.reader.ui.ext.decodeHTML
 import me.ash.reader.ui.ext.spacerDollar
 
 abstract class AbstractRssRepository(
@@ -56,12 +53,22 @@ abstract class AbstractRssRepository(
      */
     private val subscriptionMutex = Mutex()
 
-    protected suspend fun <T> withSubscriptionLock(block: suspend (accountId: Int) -> T): T =
+    internal val articleStore: ArticleDao get() = articleDao
+    internal val groupStore: GroupDao get() = groupDao
+    internal val feedStore: FeedDao get() = feedDao
+    internal val feedParser: RssHelper get() = rssHelper
+    internal val syncWorkManager: WorkManager get() = workManager
+
+    internal suspend fun <T> withSubscriptionLock(block: suspend (accountId: Int) -> T): T =
         subscriptionMutex.withLock {
             block(accountService.getCurrentAccountId())
         }
 
-    protected suspend fun findExistingFeed(accountId: Int, url: String): Feed? {
+    /** 导入和普通本地订阅共享串行边界，已捕获的账户不得改取 UI 当前账户。 */
+    internal suspend fun <T> withSubscriptionLock(accountId: Int, block: suspend (Int) -> T): T =
+        subscriptionMutex.withLock { block(accountId) }
+
+    internal suspend fun findExistingFeed(accountId: Int, url: String): Feed? {
         feedDao.queryByLink(accountId, url).firstOrNull()?.let { return it }
         val key = SourceUrlNormalizer.comparisonKey(url)
         return feedDao.queryAll(accountId).firstOrNull { feed ->
@@ -81,47 +88,36 @@ abstract class AbstractRssRepository(
 
     /** 日常命令只捕获确定的订阅或级联实体，导入才使用整账户模式。 */
     protected open suspend fun <T> withLibraryMutation(accountId: Int,
-        scope: me.ash.reader.infrastructure.sync.core.SyncLibrarySelection = me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(subscriptionsOnly = true),
+        scope: SyncLibrarySelection = SyncLibrarySelection(subscriptionsOnly = true),
         block: suspend () -> T): T = block()
 
-    open suspend fun subscribe(
-        feedLink: String,
-        searchedFeed: SyndFeed,
-        groupId: String,
-        isNotification: Boolean,
-        isFullContent: Boolean,
-        isBrowser: Boolean,
-    ) {
-        withSubscriptionLock { accountId ->
-            if (findExistingFeed(accountId, feedLink) != null) return@withSubscriptionLock
+    /** 具体协议必须实现固定账户的提交入口，不能退回读取当前账户的旧入口。 */
+    open suspend fun subscribe(request: SubscriptionRequest): SubscriptionResult =
+        error("此账户不支持添加订阅")
 
-            val feed =
-                Feed(
-                    id = accountId.spacerDollar(UUID.randomUUID().toString()),
-                    name = searchedFeed.title.decodeHTML()!!,
-                    url = feedLink,
-                    groupId = groupId,
-                    accountId = accountId,
-                    icon = searchedFeed.icon?.link,
-                    isBrowser = isBrowser,
-                    isNotification = isNotification,
-                    isFullContent = isFullContent,
-                    sourceType = SourceType.RSS,
-                )
-            val articles =
-                searchedFeed.entries.map { rssHelper.buildArticleFromSyndEntry(feed, accountId, it) }
-            withLibraryMutation(accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(feedIds = setOf(feed.id), articleIds = articles.map { it.id }.toSet())) {
-                feedDao.insert(feed)
-                articleDao.insertList(articles.map { it.copy(feedId = feed.id) })
-            }
-        }
+    /** 旧入口在调用时捕获账户，具体协议覆盖行为保持不变。 */
+    open suspend fun subscribe(
+        feedLink: String, searchedFeed: SyndFeed, groupId: String,
+        isNotification: Boolean, isFullContent: Boolean, isBrowser: Boolean,
+    ) {
+        subscribeInitialRss(
+            SubscriptionRequest(
+                accountId = accountService.getCurrentAccountId(), groupId = groupId,
+                feedLink = feedLink, searchedFeed = searchedFeed, notification = isNotification,
+                fullContent = isFullContent, browser = isBrowser,
+            )
+        )
     }
 
-    open suspend fun addGroup(destFeed: Feed?, newGroupName: String): String {
-        accountService.getCurrentAccountId().let { accountId ->
-            return accountId.spacerDollar(UUID.randomUUID().toString()).also {
-                withLibraryMutation(accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(it))) { groupDao.insert(Group(id = it, name = newGroupName, accountId = accountId)) }
+    /** 创建分组使用入口账户；订阅探测期间即使切换界面账户也不改变写入归属。 */
+    open suspend fun addGroup(
+        destFeed: Feed?, newGroupName: String, accountId: Int = accountService.getCurrentAccountId(),
+    ): String {
+        return accountId.spacerDollar(UUID.randomUUID().toString()).also {
+            withLibraryMutation(accountId, SyncLibrarySelection(groupIds = setOf(it))) {
+                groupDao.insert(Group(id = it, name = newGroupName, accountId = accountId))
             }
+            ConfigurationChangeNotifier.notifyChanged("group_added")
         }
     }
 
@@ -131,42 +127,12 @@ abstract class AbstractRssRepository(
         groupId: String?,
     ): ListenableWorker.Result
 
+    /** 阅读状态修改按已有范围分派，保留来源、分组和单篇的优先顺序。 */
     open suspend fun markAsRead(
-        groupId: String?,
-        feedId: String?,
-        articleId: String?,
-        before: Date?,
-        isUnread: Boolean,
-    ) {
-        val accountId = accountService.getCurrentAccountId()
-        when {
-            groupId != null -> {
-                articleDao.markAllAsReadByGroupId(
-                    accountId = accountId,
-                    groupId = groupId,
-                    isUnread = isUnread,
-                    before = before ?: Date(Long.MAX_VALUE),
-                )
-            }
-
-            feedId != null -> {
-                articleDao.markAllAsReadByFeedId(
-                    accountId = accountId,
-                    feedId = feedId,
-                    isUnread = isUnread,
-                    before = before ?: Date(Long.MAX_VALUE),
-                )
-            }
-
-            articleId != null -> {
-                articleDao.markAsReadByArticleId(accountId, articleId, isUnread)
-            }
-
-            else -> {
-                articleDao.markAllAsRead(accountId, isUnread, before ?: Date(Long.MAX_VALUE))
-            }
-        }
-    }
+        groupId: String?, feedId: String?, articleId: String?, before: Date?, isUnread: Boolean,
+    ) = articleDao.markReadSelection(
+        ReadSelection(accountService.getCurrentAccountId(), groupId, feedId, articleId, before, isUnread)
+    )
 
     open suspend fun batchMarkAsRead(
         articleIds: Set<String>,
@@ -190,32 +156,18 @@ abstract class AbstractRssRepository(
         return emptySet()
     }
 
-    open suspend fun markAsStarred(articleId: String, isStarred: Boolean) {
-        val accountId = accountService.getCurrentAccountId()
+    /** 收藏使用入口捕获的目标账户，排队期间切换账户不会改变 DAO 写入范围。 */
+    open suspend fun markAsStarred(account: Account, articleId: String, isStarred: Boolean) {
+        val accountId = requireNotNull(account.id) { "收藏账户缺少持久化 ID" }
         articleDao.markAsStarredByArticleId(accountId, articleId, isStarred)
     }
 
-    suspend fun clearKeepArchivedArticles(): List<Article> {
-        val accountId = accountService.getCurrentAccountId()
-        val currentAccount = accountService.getCurrentAccount()
-        val keepArchived = currentAccount.keepArchived
-        if (keepArchived != KeepArchivedPreference.Always) {
-            // R10 LOCAL_EVICT / index retention: expired local Article rows are cache/index cleanup,
-            // not an explicit cross-device entity deletion, so this path must not emit Tombstones.
-            val archivedArticles =
-                articleDao.queryArchivedArticleBefore(
-                    accountId,
-                    Date(System.currentTimeMillis() - keepArchived.value),
-                )
-            articleDao.delete(*archivedArticles.toTypedArray())
-            return archivedArticles.also {
-                feedDao.insertArchivedArticles(
-                    it.map { ArchivedArticle(feedId = it.feedId, link = it.link) }
-                )
-            }
-        }
-        return emptyList()
-    }
+    /** 后台清理使用任务账户，避免切换界面账户后删除其它账户文章。 */
+    suspend fun clearKeepArchivedArticles(
+        accountId: Int = accountService.getCurrentAccountId(),
+    ): List<Article> = clearAccountArchives(
+        requireNotNull(accountService.getAccountById(accountId)) { "清理账户不存在：$accountId" }
+    )
 
     fun cancelSync() {
         SyncWorker.cancelPeriodicWork(workManager)
@@ -233,27 +185,7 @@ abstract class AbstractRssRepository(
         )
     }
 
-    fun initSync() {
-        SyncWorker.migrateLegacyPeriodicWork(workManager)
-        accountService.getCurrentAccount().let {
-            val syncOnStart = it.syncOnStart.value
-            if (syncOnStart) {
-                doSyncOneTime(it.id!!)
-            }
-            if (it.syncInterval.value != SyncIntervalPreference.Manually.value) {
-                SyncWorker.enqueuePeriodicWork(account = it, workManager = workManager)
-                WidgetUpdateWorker.enqueuePeriodicWork(
-                    workManager = workManager,
-                    syncInterval = it.syncInterval,
-                    syncOnlyWhenCharging = it.syncOnlyWhenCharging,
-                    syncOnlyOnWiFi = it.syncOnlyOnWiFi,
-                )
-            } else {
-                SyncWorker.cancelPeriodicWork(workManager)
-                WidgetUpdateWorker.cancelPeriodicWork(workManager)
-            }
-        }
-    }
+    fun initSync() = initializeSync(accountService.getCurrentAccount())
 
     /** 同类型账户共用服务实例，分组查询必须随账户 ID 切换，不能固定首次订阅的账户。 */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -269,73 +201,14 @@ abstract class AbstractRssRepository(
             .flatMapLatest { groupDao.queryAllGroupWithFeedAsFlow(it) }
             .flowOn(dispatcherIO)
 
+    /** 查询门面保留既有列表契约，SQL 分派由独立的范围查询流程负责。 */
     fun pullArticles(
-        groupId: String?,
-        feedId: String?,
-        isStarred: Boolean,
-        isUnread: Boolean,
+        groupId: String?, feedId: String?, isStarred: Boolean, isUnread: Boolean,
         sortAscending: Boolean = false,
-    ): PagingSource<Int, ArticleWithFeed> {
-        val accountId = accountService.getCurrentAccountId()
-        Log.i(
-            "RLog",
-            "pullArticles: accountId: ${accountId}, groupId: ${groupId}, feedId: ${feedId}, isStarred: ${isStarred}, isUnread: ${isUnread}",
-        )
-        return when {
-            groupId != null ->
-                when {
-                    isStarred ->
-                        articleDao.queryArticleWithFeedByGroupIdWhenIsStarred(
-                            accountId,
-                            groupId,
-                            true,
-                        )
+    ): PagingSource<Int, ArticleWithFeed> = articleDao.selectArticlePage(
+        ArticlePageQuery(accountService.getCurrentAccountId(), groupId, feedId, isStarred, isUnread, sortAscending)
+    )
 
-                    isUnread ->
-                        articleDao.queryArticleWithFeedByGroupIdWhenIsUnread(
-                            accountId,
-                            groupId,
-                            true,
-                            sortAscending = sortAscending,
-                        )
-
-                    else -> articleDao.queryArticleWithFeedByGroupIdWhenIsAll(accountId, groupId)
-                }
-
-            feedId != null ->
-                when {
-                    isStarred ->
-                        articleDao.queryArticleWithFeedByFeedIdWhenIsStarred(
-                            accountId,
-                            feedId,
-                            true,
-                        )
-
-                    isUnread ->
-                        articleDao.queryArticleWithFeedByFeedIdWhenIsUnread(
-                            accountId,
-                            feedId,
-                            true,
-                            sortAscending = sortAscending,
-                        )
-
-                    else -> articleDao.queryArticleWithFeedByFeedIdWhenIsAll(accountId, feedId)
-                }
-
-            else ->
-                when {
-                    isStarred -> articleDao.queryArticleWithFeedWhenIsStarred(accountId, true)
-                    isUnread ->
-                        articleDao.queryArticleWithFeedWhenIsUnread(
-                            accountId,
-                            true,
-                            sortAscending = sortAscending,
-                        )
-
-                    else -> articleDao.queryArticleWithFeedWhenIsAll(accountId)
-                }
-        }
-    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun pullImportant(isStarred: Boolean, isUnread: Boolean): Flow<Map<String, Int>> {
@@ -364,7 +237,8 @@ abstract class AbstractRssRepository(
         groupDao.queryAllGroupWithFeed(accountService.getCurrentAccountId())
 
     open suspend fun renameGroup(group: Group) {
-        withLibraryMutation(group.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(group.id))) { groupDao.update(group) }
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) { groupDao.update(group) }
+        ConfigurationChangeNotifier.notifyChanged("group_updated")
     }
 
     open suspend fun renameFeed(feed: Feed) {
@@ -380,182 +254,84 @@ abstract class AbstractRssRepository(
     }
 
     internal suspend fun updateFeed(feed: Feed) {
-        withLibraryMutation(feed.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(feedIds = setOf(feed.id))) { feedDao.update(feed) }
+        withLibraryMutation(feed.accountId, SyncLibrarySelection(feedIds = setOf(feed.id))) { feedDao.update(feed) }
+        ConfigurationChangeNotifier.notifyChanged("feed_updated")
     }
 
     open suspend fun deleteGroup(group: Group, onlyDeleteNoStarred: Boolean? = false) {
-        val accountId = accountService.getCurrentAccountId()
-        if (
-            onlyDeleteNoStarred == true &&
-                articleDao.countByGroupIdWhenIsStarred(accountId, group.id, true) > 0
-        ) {
-            return
-        }
-        withLibraryMutation(accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(group.id), cascade = true)) {
-            deleteArticles(group = group, includeStarred = true)
-            feedDao.deleteByGroupId(accountId, group.id)
-            groupDao.delete(group)
+        val scope = SyncLibrarySelection(groupIds = setOf(group.id), cascade = true)
+        val deleted = withLibraryMutation(group.accountId, scope) { deleteStoredGroup(group, onlyDeleteNoStarred) }
+        if (deleted) {
+            ConfigurationChangeNotifier.notifyChanged("group_deleted")
         }
     }
 
     open suspend fun deleteFeed(feed: Feed, onlyDeleteNoStarred: Boolean? = false) {
-        if (
-            onlyDeleteNoStarred == true &&
-                articleDao.countByFeedIdWhenIsStarred(
-                    accountService.getCurrentAccountId(),
-                    feed.id,
-                    true,
-                ) > 0
-        ) {
-            return
-        }
-        withLibraryMutation(feed.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(feedIds = setOf(feed.id), cascade = true)) {
-            deleteArticles(feed = feed, includeStarred = true)
-            feedDao.delete(feed)
+        val scope = SyncLibrarySelection(feedIds = setOf(feed.id), cascade = true)
+        val deleted = withLibraryMutation(feed.accountId, scope) { deleteStoredFeed(feed, onlyDeleteNoStarred) }
+        if (deleted) {
+            ConfigurationChangeNotifier.notifyChanged("feed_deleted")
         }
     }
 
-    suspend fun deleteArticles(
-        group: Group? = null,
-        feed: Feed? = null,
-        includeStarred: Boolean = false,
-    ) {
-        // R10: clearing retained article rows is LOCAL_EVICT / index-retention only.
-        // Do not wrap this method itself in LibrarySyncMutationCapture: a physical cache/index
-        // cleanup must not become ARTICLE GLOBAL_DELETE/Tombstone. Feed/Group deletion callers
-        // already wrap their wider domain command in withLibraryMutation when the entity lifetime
-        // really is being deleted.
-        when {
-            group != null ->
-                articleDao.deleteByGroupId(
-                    accountService.getCurrentAccountId(),
-                    group.id,
-                    includeStarred,
-                )
-
-            feed != null ->
-                articleDao.deleteByFeedId(
-                    accountService.getCurrentAccountId(),
-                    feed.id,
-                    includeStarred,
-                )
-        }
-    }
+    suspend fun deleteArticles(group: Group? = null, feed: Feed? = null, includeStarred: Boolean = false) =
+        deleteStoredArticles(group, feed, includeStarred)
 
     suspend fun deleteAccountArticles(accountId: Int) {
         articleDao.deleteByAccountId(accountId)
     }
 
     suspend fun groupParseFullContent(group: Group, isFullContent: Boolean) {
-        withLibraryMutation(group.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(group.id))) {
-        feedDao.updateIsFullContentByGroupId(
-            accountService.getCurrentAccountId(),
-            group.id,
-            isFullContent,
-        )
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) {
+            feedDao.updateIsFullContentByGroupId(
+                group.accountId,
+                group.id,
+                isFullContent,
+            )
         }
+        ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupOpenInBrowser(group: Group, isBrowser: Boolean) {
-        withLibraryMutation(group.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(group.id))) {
-        feedDao.updateIsBrowserByGroupId(accountService.getCurrentAccountId(), group.id, isBrowser)
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) {
+            feedDao.updateIsBrowserByGroupId(group.accountId, group.id, isBrowser)
         }
+        ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupAllowNotification(group: Group, isNotification: Boolean) {
-        withLibraryMutation(group.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(group.id))) {
-        feedDao.updateIsNotificationByGroupId(
-            accountService.getCurrentAccountId(),
-            group.id,
-            isNotification,
-        )
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) {
+            feedDao.updateIsNotificationByGroupId(
+                group.accountId,
+                group.id,
+                isNotification,
+            )
         }
+        ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupMoveToTargetGroup(group: Group, targetGroup: Group) {
-        withLibraryMutation(group.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(groupIds = setOf(group.id), feedIds = emptySet())) {
-        feedDao.updateTargetGroupIdByGroupId(
-            accountService.getCurrentAccountId(),
-            group.id,
-            targetGroup.id,
-        )
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id), feedIds = emptySet())) {
+            feedDao.updateTargetGroupIdByGroupId(
+                group.accountId,
+                group.id,
+                targetGroup.id,
+            )
         }
+        ConfigurationChangeNotifier.notifyChanged("group_feeds_moved")
     }
 
+    /** 全文检索与列表使用相同账户和范围，搜索条件始终通过 Room 参数绑定。 */
     fun searchArticles(
-        content: String,
-        groupId: String?,
-        feedId: String?,
-        isStarred: Boolean,
-        isUnread: Boolean,
-        sortAscending: Boolean = false,
-    ): PagingSource<Int, ArticleWithFeed> {
-        val accountId = accountService.getCurrentAccountId()
-        Log.i(
-            "RLog",
-            "searchArticles: content: ${content}, accountId: ${accountId}, groupId: ${groupId}, feedId: ${feedId}, isStarred: ${isStarred}, isUnread: ${isUnread}",
+        content: String, groupId: String?, feedId: String?, isStarred: Boolean,
+        isUnread: Boolean, sortAscending: Boolean = false,
+    ): PagingSource<Int, ArticleWithFeed> = articleDao.selectSearchPage(
+        ArticlePageQuery(
+            accountService.getCurrentAccountId(), groupId, feedId, isStarred, isUnread, sortAscending,
+            content = content,
         )
-        return when {
-            groupId != null ->
-                when {
-                    isStarred ->
-                        articleDao.searchArticleByGroupIdWhenIsStarred(
-                            accountId,
-                            content,
-                            groupId,
-                            true,
-                        )
+    )
 
-                    isUnread ->
-                        articleDao.searchArticleByGroupIdWhenIsUnread(
-                            accountId,
-                            content,
-                            groupId,
-                            true,
-                            sortAscending,
-                        )
-
-                    else -> articleDao.searchArticleByGroupIdWhenAll(accountId, content, groupId)
-                }
-
-            feedId != null ->
-                when {
-                    isStarred ->
-                        articleDao.searchArticleByFeedIdWhenIsStarred(
-                            accountId,
-                            content,
-                            feedId,
-                            true,
-                        )
-
-                    isUnread ->
-                        articleDao.searchArticleByFeedIdWhenIsUnread(
-                            accountId,
-                            content,
-                            feedId,
-                            true,
-                            sortAscending,
-                        )
-
-                    else -> articleDao.searchArticleByFeedIdWhenAll(accountId, content, feedId)
-                }
-
-            else ->
-                when {
-                    isStarred -> articleDao.searchArticleWhenIsStarred(accountId, content, true)
-                    isUnread ->
-                        articleDao.searchArticleWhenIsUnread(
-                            accountId,
-                            content,
-                            true,
-                            sortAscending,
-                        )
-
-                    else -> articleDao.searchArticleWhenAll(accountId, content)
-                }
-        }
-    }
-
-    suspend fun queryUnreadFullContentArticles() =
-        articleDao.queryUnreadFullContentArticles(accountService.getCurrentAccountId())
+    suspend fun queryUnreadFullContentArticles(accountId: Int = accountService.getCurrentAccountId()) =
+        articleDao.queryUnreadFullContentArticles(accountId)
 }

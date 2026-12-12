@@ -1,6 +1,8 @@
 package me.ash.reader.domain.service
 
 import android.content.Context
+import android.text.Html
+import android.text.Spanned
 import androidx.work.WorkManager
 import com.rometools.rome.feed.synd.SyndEntryImpl
 import com.rometools.rome.feed.synd.SyndFeedImpl
@@ -56,7 +58,14 @@ class LocalRssServiceWebsiteSubscriptionTest {
         val localSubscriptionDao = mock<LocalSubscriptionDao>()
         val syncMutations = mock<LibrarySyncMutationCapture>()
 
-        whenever(accountService.getCurrentAccountId()).thenReturn(accountId)
+        val groupDao = mock<GroupDao>()
+        val groupId = "1\$group"
+        whenever(groupDao.queryById(groupId)).thenReturn(
+            me.ash.reader.domain.model.group.Group(id = groupId, name = "Group", accountId = accountId)
+        )
+        whenever(accountService.getAccountById(accountId)).thenReturn(
+            me.ash.reader.domain.model.account.Account(accountId, "Local", me.ash.reader.domain.model.account.AccountType.Local)
+        )
         whenever(feedDao.queryByLink(eq(accountId), any())).thenReturn(emptyList())
         whenever(feedDao.queryAll(accountId)).thenReturn(emptyList())
         whenever(articleFilterEngine.filterBeforeInsert(any(), eq("Example News"))).thenAnswer { invocation ->
@@ -101,7 +110,7 @@ class LocalRssServiceWebsiteSubscriptionTest {
                 articleFilterEngine = articleFilterEngine,
                 articleFilterRepository = mock<ArticleFilterRepository>(),
                 notificationHelper = mock<NotificationHelper>(),
-                groupDao = mock<GroupDao>(),
+                groupDao = groupDao,
                 ioDispatcher = Dispatchers.Unconfined,
                 defaultDispatcher = Dispatchers.Unconfined,
                 workManager = mock<WorkManager>(),
@@ -114,15 +123,18 @@ class LocalRssServiceWebsiteSubscriptionTest {
                 syncMutations = syncMutations,
             )
 
-        val feedId =
-            service.subscribeWebsite(
-                feedLink = feedUrl,
-                searchedFeed = searchedFeed,
-                groupId = "1\$group",
-                isNotification = false,
-                isFullContent = false,
-                isBrowser = false,
-            )
+        // JVM 中只隔离 Android 标题解码，保留实际订阅、过滤和持久化调用。
+        val title = mock<Spanned>()
+        whenever(title.toString()).thenReturn("Example News")
+        val feedId = org.mockito.Mockito.mockStatic(Html::class.java).use { html ->
+            html.`when`<Spanned> { Html.fromHtml("Example News", Html.FROM_HTML_MODE_LEGACY) }.thenReturn(title)
+            service.subscribe(
+                SubscriptionRequest(
+                    accountId = accountId, groupId = groupId, feedLink = feedUrl, searchedFeed = searchedFeed,
+                    sourceType = me.ash.reader.domain.model.feed.SourceType.WEBSITE,
+                )
+            ).feedId
+        }
 
         val articles = argumentCaptor<List<Article>>()
         verify(articleFilterEngine).filterBeforeInsert(any(), eq("Example News"))

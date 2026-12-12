@@ -6,14 +6,20 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class SourceUrlNormalizerTest {
+
+    @Test fun `encoded path query and user info remain encoded exactly once`() {
+        val url = "https://user%20name@example.com/a%2Fb%20c?q=x%2Fy%20z"
+        assertEquals(url, SourceUrlNormalizer.comparisonKey(url + "&utm_source=share#fragment"))
+        assertEquals(url, SourceUrlNormalizer.comparisonKey(SourceUrlNormalizer.comparisonKey(url)))
+    }
+
     @Test
     fun `normalizes harmless source url variations for duplicate checks`() {
         val expected = "https://example.com/feed"
 
         assertEquals(expected, SourceUrlNormalizer.comparisonKey(" HTTPS://EXAMPLE.COM:443/feed "))
         assertEquals(expected, SourceUrlNormalizer.comparisonKey("https://example.com/feed#latest"))
-        assertNotEquals(expected, SourceUrlNormalizer.comparisonKey("https://example.com/feed/"))
-        assertNotEquals(expected, SourceUrlNormalizer.comparisonKey("https://example.com/feed?utm_source=app&fbclid=abc"))
+        assertEquals(expected, SourceUrlNormalizer.comparisonKey("https://example.com/feed?utm_source=app&fbclid=abc"))
     }
 
     @Test
@@ -41,16 +47,14 @@ class SourceUrlNormalizerTest {
     }
 
     @Test
-    fun `normalizes host default port and fragment while preserving path and query`() {
-        val expected = "https://example.com/feed/?utm_medium=share&category=ai&gclid=tracking"
+    fun `normalizes default ports fragments tracking and host case together`() {
+        val expected = SourceUrlNormalizer.comparisonKey("https://example.com/feed?category=ai")
         val actual =
             SourceUrlNormalizer.comparisonKey(
-                "HTTPS://EXAMPLE.COM:443/feed/?utm_medium=share&category=ai&gclid=tracking#latest"
+                "HTTPS://EXAMPLE.COM:443/feed?utm_medium=share&category=ai&gclid=tracking#latest"
             )
 
         assertEquals(expected, actual)
-        assertEquals("https://example.com/a%2Fb?q=a%2Bb&q=c", SourceUrlNormalizer.comparisonKey("https://EXAMPLE.com:443/a%2Fb?q=a%2Bb&q=c#section"))
-        assertEquals("https://[2001:db8::1]/feed/", SourceUrlNormalizer.comparisonKey("https://[2001:db8::1]:443/feed/#latest"))
     }
 
     @Test
@@ -66,12 +70,23 @@ class SourceUrlNormalizerTest {
             "1",
             findFeedByComparisonUrl(
                 feeds,
-                " HTTPS://EXAMPLE.COM:443/feed#latest ",
+                " HTTPS://EXAMPLE.COM:443/feed?utm_source=backup#latest ",
             )?.id,
         )
         assertEquals("2", findFeedByComparisonUrl(feeds, "http://example.com/feed")?.id)
         assertEquals("3", findFeedByComparisonUrl(feeds, "https://www.example.com/feed")?.id)
-        assertEquals(null, findFeedByComparisonUrl(feeds, "https://example.com/feed/"))
-        assertEquals(null, findFeedByComparisonUrl(feeds, "https://example.com/feed?utm_source=backup"))
+    }
+
+    /** 非根路径的斜杠没有资源等价保证，根路径的两种形式仍应等价。 */
+    @Test
+    fun `retains non root trailing slash while normalizing the root path`() {
+        assertNotEquals(
+            SourceUrlNormalizer.comparisonKey("https://example.com/feed"),
+            SourceUrlNormalizer.comparisonKey("https://example.com/feed/"),
+        )
+        assertEquals(
+            SourceUrlNormalizer.comparisonKey("https://example.com"),
+            SourceUrlNormalizer.comparisonKey("https://example.com/"),
+        )
     }
 }

@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.sync.core
 
+import me.ash.reader.infrastructure.db.createSyncIdentityTables
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -7,6 +8,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 val MIGRATION_13_14 =
     object : Migration(13, 14) {
         override fun migrate(db: SupportSQLiteDatabase) {
+            // 主线 v13 只有归档身份，同步版 v13 已建立身份表；在运行时迁移前合流。
+            createSyncIdentityTables(db)
             db.execSQL(
                 "CREATE TABLE IF NOT EXISTS sync_local_space_binding (" +
                     "localAccountId INTEGER NOT NULL, syncSpaceId TEXT NOT NULL, lifecycleState TEXT NOT NULL, " +

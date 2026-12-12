@@ -21,6 +21,8 @@ import me.ash.reader.domain.service.AppService
 import me.ash.reader.domain.service.LocalRssService
 import me.ash.reader.domain.service.OpmlService
 import me.ash.reader.domain.service.RssService
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
+import me.ash.reader.infrastructure.backup.webdav.WebDavAutoBackupScheduler
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.di.IODispatcher
@@ -32,6 +34,7 @@ import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointRegistry
 import me.ash.reader.infrastructure.sync.core.AndroidSyncManager
 import me.ash.reader.infrastructure.sync.core.SyncBackgroundScheduler
+import me.ash.reader.ui.ext.awaitPreferenceCache
 import me.ash.reader.ui.ext.del
 import me.ash.reader.ui.ext.getLatestApk
 import me.ash.reader.ui.ext.isGitHub
@@ -57,6 +60,8 @@ class AndroidApp : Application(), Configuration.Provider {
     @Inject lateinit var workerFactory: HiltWorkerFactory
 
     @Inject lateinit var workManager: WorkManager
+
+    @Inject lateinit var webDavAutoBackupScheduler: WebDavAutoBackupScheduler
 
     @Inject lateinit var networkDataSource: NetworkDataSource
 
@@ -91,6 +96,7 @@ class AndroidApp : Application(), Configuration.Provider {
     @Inject lateinit var settingsProvider: SettingsProvider
 
     @Inject lateinit var diffMapHolder: DiffMapHolder
+    @Inject lateinit var translationCacheMaintenance: me.ash.reader.infrastructure.translation.TranslationCacheMaintenance
 
     @Inject lateinit var syncEndpointRegistry: AndroidSyncEndpointRegistry
 
@@ -107,12 +113,14 @@ class AndroidApp : Application(), Configuration.Provider {
      */
     override fun onCreate() {
         super.onCreate()
+        ConfigurationChangeNotifier.setListener(webDavAutoBackupScheduler::onConfigurationChanged)
         CrashHandler(this)
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())
         }
         applicationScope.launch {
             SyncBackgroundScheduler.runner = { syncEndpointRegistry.syncAll().completed }
+            awaitPreferenceCache()
             accountInit()
             workerInit()
             SyncBackgroundScheduler.scheduleCompensation(applicationContext)
@@ -120,6 +128,7 @@ class AndroidApp : Application(), Configuration.Provider {
             checkUpdate()
         }
         Coil.setImageLoader(imageLoader)
+        translationCacheMaintenance.start()
     }
 
     /** Override the [Configuration.Builder] to provide the [HiltWorkerFactory]. */
@@ -134,10 +143,8 @@ class AndroidApp : Application(), Configuration.Provider {
     private suspend fun accountInit() {
         withContext(ioDispatcher) {
             if (accountService.isNoAccount()) {
-                launch { accountService.initWithDefaultAccount() }
-                    .invokeOnCompletion {
-                        rssService.get().doSyncOneTime(accountService.getCurrentAccountId())
-                    }
+                accountService.initWithDefaultAccount()
+                rssService.get().doSyncOneTime(accountService.getCurrentAccountId())
             } else {
                 accountService.migrateOrigReadIdentifiers()
             }

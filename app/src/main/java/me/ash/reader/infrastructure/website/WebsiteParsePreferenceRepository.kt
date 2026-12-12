@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.website
 
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -92,6 +93,7 @@ class WebsiteParsePreferenceRepository private constructor(
         )
 
     /** 校验完整配置备份中的来源解析偏好格式。 */
+    @Synchronized
     fun validateBackup(content: String) {
         json.decodeFromString<WebsiteParsePreferenceBundle>(content)
     }
@@ -196,6 +198,7 @@ class WebsiteParsePreferenceRepository private constructor(
                 preferredRuleName = ruleName,
             )
         )
+        ConfigurationChangeNotifier.notifyChanged("website_parse_preferences")
     }
 
     /** 设置来源级动态渲染开关；旧配置默认关闭，不影响现有静态来源。 */
@@ -203,6 +206,7 @@ class WebsiteParsePreferenceRepository private constructor(
     fun setDynamicRenderingEnabled(feedId: String, enabled: Boolean) {
         val current = get(feedId) ?: WebsiteParsePreference(feedId = feedId)
         save(current.copy(dynamicRenderingEnabled = enabled))
+        ConfigurationChangeNotifier.notifyChanged("website_parse_preferences")
     }
 
     /** 保存来源级自动 DOM 规则，不加入用户手动规则列表。 */
@@ -338,9 +342,9 @@ class WebsiteParsePreferenceRepository private constructor(
     }
 
     private fun load(): List<WebsiteParsePreference> =
-        documents.read(preferenceFile)
-            ?.let { json.decodeFromString<WebsiteParsePreferenceBundle>(it).items }
-            ?: emptyList()
+        documents.read(preferenceFile, "网站解析偏好") {
+            json.decodeFromString<WebsiteParsePreferenceBundle>(it).items
+        } ?: emptyList()
 
     private fun writeAll(items: List<WebsiteParsePreference>) {
         documents.write(
@@ -351,5 +355,6 @@ class WebsiteParsePreferenceRepository private constructor(
         )
     }
 
+    @Synchronized
     private fun Int.incrementHistoryCounter(): Int = (this + 1).coerceAtMost(MAX_HISTORY_COUNTER)
 }

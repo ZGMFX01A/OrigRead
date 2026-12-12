@@ -1,19 +1,21 @@
 package me.ash.reader.domain.service
 
 import android.content.Context
-import android.os.Looper
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
+import java.util.Date
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.runBlocking
 import me.ash.reader.R
@@ -27,6 +29,7 @@ import me.ash.reader.domain.repository.AccountDao
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.preference.SettingsProvider
 import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
@@ -34,8 +37,7 @@ import me.ash.reader.infrastructure.sync.core.SyncRuntimeCoordinator
 import me.ash.reader.ui.ext.DataStoreKey
 import me.ash.reader.ui.ext.dataStore
 import me.ash.reader.ui.ext.getDefaultGroupId
-import me.ash.reader.ui.ext.put
-import me.ash.reader.ui.ext.showToast
+import me.ash.reader.ui.ext.showToastSuspend
 import me.ash.reader.ui.ext.spacerDollar
 
 class AccountService
@@ -56,9 +58,15 @@ constructor(
     private val rssReadingModeMigrationKey = booleanPreferencesKey("migration_rss_reading_mode_v1")
     private val origReadBrandMigrationKey = booleanPreferencesKey("migration_origread_brand_v1")
 
+    private val accountTypeKey = intPreferencesKey(DataStoreKey.currentAccountType)
+    private val accountSwitchMutex = Mutex()
+    private val committedAccountId = MutableStateFlow<Int?>(null)
+    @Volatile private var committedAccountIdValue: Int? = null
+
     val currentAccountIdFlow =
-        settingsProvider.preferencesFlow
-            .map { it[accountIdKey] }
+        combine(settingsProvider.preferencesFlow, committedAccountId) { prefs, override ->
+            override ?: prefs[accountIdKey]
+        }
             .stateIn(scope = coroutineScope, started = SharingStarted.Eagerly, initialValue = null)
 
     val currentAccountFlow =
@@ -74,15 +82,30 @@ constructor(
 
     suspend fun getAccountById(accountId: Int): Account? = accountDao.queryById(accountId)
 
-    fun getCurrentAccount(): Account =
-        currentAccountFlow.value ?: runBlocking {
-            currentAccountFlow.first { it != null } as Account
-        }
+    fun getCurrentAccount(): Account {
+        val id = getCurrentAccountId()
+        return currentAccountFlow.value?.takeIf { it.id == id }
+            ?: runBlocking { requireNotNull(accountDao.queryById(id)) { "当前账户不存在" } }
+    }
 
     fun getCurrentAccountId(): Int =
-        currentAccountIdFlow.value ?: runBlocking {
+        committedAccountIdValue ?: currentAccountIdFlow.value ?: runBlocking {
             currentAccountIdFlow.first { it != null } as Int
         }
+
+    private suspend fun persistCurrentAccount(accountId: Int, accountTypeId: Int) {
+        accountSwitchMutex.withLock {
+            context.dataStore.edit { preferences ->
+                preferences[accountIdKey] = accountId
+                preferences[accountTypeKey] = accountTypeId
+            }
+            committedAccountIdValue = accountId
+            committedAccountId.value = accountId
+            context.dataStore.data.first {
+                it[accountIdKey] == accountId && it[accountTypeKey] == accountTypeId
+            }
+        }
+    }
 
     suspend fun isNoAccount(): Boolean = accountDao.queryAll().isEmpty()
 
@@ -101,8 +124,7 @@ constructor(
                     )
                 }
             }
-            context.dataStore.put(DataStoreKey.currentAccountId, it.id!!)
-            context.dataStore.put(DataStoreKey.currentAccountType, it.type.id)
+            persistCurrentAccount(it.id!!, it.type.id)
         }
     }
 
@@ -196,8 +218,8 @@ constructor(
         }
     }
 
-    fun getDefaultGroup(): Group =
-        getCurrentAccountId().let {
+    fun getDefaultGroup(accountId: Int = getCurrentAccountId()): Group =
+        accountId.let {
             Group(
                 id = it.getDefaultGroupId(),
                 name = context.getString(R.string.defaults),
@@ -206,34 +228,43 @@ constructor(
         }
 
     suspend fun update(accountId: Int, block: Account.() -> Account) {
-        accountDao.queryById(accountId)?.let { accountDao.update(it.run(block)) }
+        accountDao.queryById(accountId)?.let { update(it.run(block)) }
     }
 
-    suspend fun update(account: Account) = accountDao.update(account)
+    suspend fun update(account: Account) {
+        accountDao.update(account)
+        ConfigurationChangeNotifier.notifyChanged("account_settings")
+    }
 
-    suspend fun delete(accountId: Int) {
+    /** 同步完成只推进时间与游标列，不把抓取开始时的账户配置整行写回。 */
+    suspend fun updateSyncMetadata(accountId: Int, updatedAt: Date, lastArticleId: String?) =
+        accountDao.updateSyncMetadata(accountId, updatedAt, lastArticleId)
+
+    /** 同步完成使用列更新，不把抓取开始时的账户配置整行写回。 */
+    suspend fun updateSyncTime(accountId: Int, updatedAt: Date) =
+        accountDao.updateSyncTime(accountId, updatedAt)
+
+    /** 删除目标账户并切换到剩余账户；最后账户或不存在的目标返回 false，不能作为删除成功。 */
+    suspend fun delete(accountId: Int): Boolean {
         if (accountDao.queryAll().size == 1) {
-            Looper.myLooper() ?: Looper.prepare()
-            context.showToast(context.getString(R.string.must_have_an_account))
-            Looper.loop()
-            return
+            context.showToastSuspend(context.getString(R.string.must_have_an_account))
+            return false
         }
-        accountDao.queryById(accountId)?.let {
-            syncRuntimeCoordinator.detachLocalAccount(accountId) {
-                articleDao.deleteByAccountId(accountId)
-                feedDao.deleteByAccountId(accountId)
-                groupDao.deleteByAccountId(accountId)
-                accountDao.delete(it)
-            }
-            accountDao.queryAll().getOrNull(0)?.let {
-                context.dataStore.put(DataStoreKey.currentAccountId, it.id!!)
-                context.dataStore.put(DataStoreKey.currentAccountType, it.type.id)
+        val account = accountDao.queryById(accountId) ?: return false
+        syncRuntimeCoordinator.detachLocalAccount(accountId) {
+            accountDao.deleteWithRelatedData(account, articleDao, feedDao, groupDao)
+        }
+        val currentId = committedAccountIdValue ?: currentAccountIdFlow.value
+            ?: context.dataStore.data.first()[accountIdKey]
+        if (currentId == null || currentId == accountId) {
+            accountDao.queryAll().firstOrNull()?.let {
+                persistCurrentAccount(it.id!!, it.type.id)
             }
         }
+        return true
     }
 
     suspend fun switch(account: Account) {
-        context.dataStore.put(DataStoreKey.currentAccountId, account.id!!)
-        context.dataStore.put(DataStoreKey.currentAccountType, account.type.id)
+        persistCurrentAccount(account.id!!, account.type.id)
     }
 }

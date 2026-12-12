@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.rss.provider.greader
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import android.content.Context
 import androidx.annotation.CheckResult
 import java.util.concurrent.ConcurrentHashMap
@@ -216,7 +217,7 @@ private constructor(
                 .newCall(
                     Request.Builder()
                         .url(
-                            "$serverUrl$query?output=json${params?.joinToString(separator = "") { "&${it.first}=${it.second}" } ?: ""}"
+                            buildGoogleReaderRequestUrl(serverUrl, query, params)
                         )
                         .addHeader("Authorization", "GoogleLogin auth=${authData.clientLoginToken}")
                         .addHeader("User-Agent", USER_AGENT_STRING)
@@ -254,7 +255,7 @@ private constructor(
                 .newCall(
                     Request.Builder()
                         .url(
-                            "$serverUrl$query?output=json${params?.joinToString(separator = "") { "&${it.first}=${it.second}" } ?: ""}"
+                            buildGoogleReaderRequestUrl(serverUrl, query, params)
                         )
                         .addHeader("Authorization", "GoogleLogin auth=${authData.clientLoginToken}")
                         .addHeader("Content-Type", "application/x-www-form-urlencoded")
@@ -286,19 +287,18 @@ private constructor(
     suspend fun getUserInfo(): GoogleReaderDTO.User =
         retryableGetRequest<GoogleReaderDTO.User>("reader/api/0/user-info")
 
-    suspend fun getSubscriptionList(): GoogleReaderDTO.SubscriptionList? =
-        retryableGetRequestWithResult<GoogleReaderDTO.SubscriptionList>(
+    suspend fun getSubscriptionList(): GoogleReaderDTO.SubscriptionList =
+        retryableGetRequest<GoogleReaderDTO.SubscriptionList>(
                 "reader/api/0/subscription/list"
             )
-            .getOrNull()
 
     suspend fun getReadItemIds(
         since: Long,
         useIt: Boolean = false,
         limit: String? = MAXIMUM_ITEMS_LIMIT,
         continuationId: String? = null,
-    ): GoogleReaderDTO.ItemIds? =
-        retryableGetRequestWithResult<GoogleReaderDTO.ItemIds>(
+    ): GoogleReaderDTO.ItemIds =
+        retryableGetRequest<GoogleReaderDTO.ItemIds>(
                 query = "reader/api/0/stream/items/ids",
                 params =
                     mutableListOf<Pair<String, String>>().apply {
@@ -309,7 +309,6 @@ private constructor(
                         continuationId?.let { add(Pair("c", continuationId)) }
                     },
             )
-            .getOrNull()
 
     suspend fun getItemIdsForFeed(
         feedId: String,
@@ -317,8 +316,8 @@ private constructor(
         since: Long? = null,
         limit: String? = MAXIMUM_ITEMS_LIMIT,
         continuationId: String? = null,
-    ): GoogleReaderDTO.ItemIds? =
-        retryableGetRequestWithResult<GoogleReaderDTO.ItemIds>(
+    ): GoogleReaderDTO.ItemIds =
+        retryableGetRequest<GoogleReaderDTO.ItemIds>(
                 query = "reader/api/0/stream/items/ids",
                 params =
                     mutableListOf<Pair<String, String>>().apply {
@@ -329,7 +328,6 @@ private constructor(
                         continuationId?.let { add(Pair("c", continuationId)) }
                     },
             )
-            .getOrNull()
 
     suspend fun getItemIdsForCategory(
         categoryId: String,
@@ -337,8 +335,8 @@ private constructor(
         since: Long? = null,
         limit: String? = MAXIMUM_ITEMS_LIMIT,
         continuationId: String? = null,
-    ): GoogleReaderDTO.ItemIds? =
-        retryableGetRequestWithResult<GoogleReaderDTO.ItemIds>(
+    ): GoogleReaderDTO.ItemIds =
+        retryableGetRequest<GoogleReaderDTO.ItemIds>(
                 query = "reader/api/0/stream/items/ids",
                 params =
                     mutableListOf<Pair<String, String>>().apply {
@@ -349,14 +347,13 @@ private constructor(
                         continuationId?.let { add(Pair("c", continuationId)) }
                     },
             )
-            .getOrNull()
 
     suspend fun getUnreadItemIds(
         since: Long? = null,
         limit: String? = MAXIMUM_ITEMS_LIMIT,
         continuationId: String? = null,
-    ): GoogleReaderDTO.ItemIds? =
-        retryableGetRequestWithResult<GoogleReaderDTO.ItemIds>(
+    ): GoogleReaderDTO.ItemIds =
+        retryableGetRequest<GoogleReaderDTO.ItemIds>(
                 query = "reader/api/0/stream/items/ids",
                 params =
                     mutableListOf<Pair<String, String>>().apply {
@@ -367,14 +364,13 @@ private constructor(
                         continuationId?.let { add(Pair("c", continuationId)) }
                     },
             )
-            .getOrNull()
 
     suspend fun getStarredItemIds(
         since: Long? = null,
         limit: String? = MAXIMUM_ITEMS_LIMIT,
         continuationId: String? = null,
-    ): GoogleReaderDTO.ItemIds? =
-        retryableGetRequestWithResult<GoogleReaderDTO.ItemIds>(
+    ): GoogleReaderDTO.ItemIds =
+        retryableGetRequest<GoogleReaderDTO.ItemIds>(
                 query = "reader/api/0/stream/items/ids",
                 params =
                     mutableListOf<Pair<String, String>>().apply {
@@ -384,7 +380,6 @@ private constructor(
                         continuationId?.let { add(Pair("c", continuationId)) }
                     },
             )
-            .getOrNull()
 
     suspend fun getItemsContents(ids: List<String>?) =
         retryablePostRequest<GoogleReaderDTO.ItemsContents>(
@@ -405,7 +400,8 @@ private constructor(
         mark: String? = null,
         unmark: String? = null,
     ): RetryableTaskResult<String> =
-        retryablePostRequestWithResult<String>(
+        withRetries(retryConfig) {
+            val result = postRequest<String>(
             query = "reader/api/0/edit-tag",
             form =
                 mutableListOf<Pair<String, String>>().apply {
@@ -414,6 +410,9 @@ private constructor(
                     unmark?.let { add(Pair("r", unmark)) }
                 },
         )
+            requireGoogleReaderEditTagOk(result)
+            result
+        }
 
     suspend fun disableTag(categoryId: String): String =
         retryablePostRequest<String>(
@@ -562,3 +561,14 @@ private constructor(
 }
 
 typealias ItemId = String
+
+/** 查询参数逐项编码，值中的 &、+、/、空格不能成为新的参数。 */
+internal fun buildGoogleReaderRequestUrl(serverUrl: String, query: String, params: List<Pair<String, String>>?): okhttp3.HttpUrl =
+    ("$serverUrl$query").toHttpUrl().newBuilder()
+        .addQueryParameter("output", "json")
+        .apply { params?.forEach { (key, value) -> addQueryParameter(key, value) } }
+        .build()
+
+internal fun requireGoogleReaderEditTagOk(response: String) {
+    if (response.trim() != "OK") throw GoogleReaderAPIException("editTag 未返回 OK：$response")
+}

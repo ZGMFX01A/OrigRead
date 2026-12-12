@@ -151,7 +151,7 @@ fun Content(
         nativeAnchorTopInsetPx,
         renderer,
     ) {
-        if (
+        val boundGeneration = if (
             nativeReaderAnchorState != null &&
                 nativeReaderContent != null &&
                 renderer == ReadingRendererPreference.NativeComponent
@@ -164,10 +164,20 @@ fun Content(
                 listState = listState,
                 topInsetPx = nativeAnchorTopInsetPx,
             )
+            nativeReaderAnchorState.currentRenderGeneration()
         } else {
-            nativeReaderAnchorState?.unbind()
+            if (nativeReaderAnchorState?.currentArticleId() == articleId) {
+                nativeReaderAnchorState?.unbind()
+            }
+            null
         }
-        onDispose { nativeReaderAnchorState?.unbind() }
+        onDispose {
+            // An outgoing article must not detach the incoming article's newer binding.
+            if (boundGeneration != null &&
+                nativeReaderAnchorState?.currentRenderGeneration() == boundGeneration) {
+                nativeReaderAnchorState.unbind()
+            }
+        }
     }
 
     val textContentWidth = LocalTextContentWidth.current
@@ -432,6 +442,7 @@ private fun FullContentFailure(
 }
 
 private fun FullContentFailureReason.messageResource(): Int = when (this) {
+    FullContentFailureReason.ARTICLE_UNAVAILABLE -> R.string.reader_article_unavailable
     FullContentFailureReason.NO_CONTENT -> R.string.full_content_failure_no_content
     FullContentFailureReason.DYNAMIC_CONTENT -> R.string.full_content_failure_dynamic
     FullContentFailureReason.ACCESS_RESTRICTED -> R.string.full_content_failure_access_restricted
@@ -439,5 +450,6 @@ private fun FullContentFailureReason.messageResource(): Int = when (this) {
     FullContentFailureReason.INVALID_URL -> R.string.full_content_failure_invalid_url
     FullContentFailureReason.NETWORK -> R.string.full_content_failure_network
     FullContentFailureReason.SYNC_PENDING -> R.string.full_content_failure_sync_pending
+    FullContentFailureReason.STORAGE -> R.string.full_content_failure_storage
     FullContentFailureReason.UNKNOWN -> R.string.full_content_failure_unknown
 }

@@ -137,3 +137,5 @@ test-results/
 *.db
 *.db-shm
 *.db-wal
+
+.codestable

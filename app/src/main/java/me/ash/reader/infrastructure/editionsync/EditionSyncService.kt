@@ -5,12 +5,15 @@ import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import me.ash.reader.BuildConfig
 import me.ash.reader.infrastructure.backup.ConfigurationBackupService
+import me.ash.reader.infrastructure.backup.configurationTransferMutex
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 
 data class EditionSyncRestoreResult(
     val reading: EditionSyncReadingRestoreResult,
@@ -87,38 +90,44 @@ class EditionSyncService @Inject constructor(
      */
     suspend fun restoreBundle(content: String): EditionSyncRestoreResult {
         val bundle = inspectBundle(content)
-        val previousAccountRollback = createRollbackSnapshot()
-        val resolution = accountResolver.resolveOrCreate(bundle.reading.sourceAccount)
-        val targetAccountRollback =
-            if (resolution.created) {
-                null
-            } else {
-                createRollbackSnapshot()
-            }
+        val prepared = configurationBackupService.validateRestoreInput(
+            bundle.configurationBackupJson, bundle.configurationBackupPassword,
+        )
+        return configurationTransferMutex.withLock {
+            ConfigurationChangeNotifier.suppressWhile {
+                val previousAccountRollback = createRollbackSnapshot()
+                val resolution = accountResolver.resolveOrCreate(bundle.reading.sourceAccount)
+                val targetAccountRollback =
+                    if (resolution.created) {
+                        null
+                    } else {
+                        createRollbackSnapshot()
+                    }
 
-        return try {
-            configurationBackupService.restoreBackup(
-                content = bundle.configurationBackupJson,
-                password = bundle.configurationBackupPassword,
-            )
-            val readingResult = readingSnapshotService.restoreCurrentAccount(bundle.reading)
-            EditionSyncRestoreResult(
-                reading = readingResult,
-                restoredConfiguration = true,
-            )
-        } catch (restoreError: Throwable) {
-            // 取消也是恢复失败的一种；先在不可取消上下文完成跨账户补偿，再原样抛出 CancellationException。
-            withContext(NonCancellable) {
-                runCatching {
-                    rollbackFailedRestore(
-                        resolution = resolution,
-                        previousAccountRollback = previousAccountRollback,
-                        targetAccountRollback = targetAccountRollback,
+                val targetAccountId = requireNotNull(resolution.account.id)
+                try {
+                    val readingResult = readingSnapshotService.restoreCurrentAccount(bundle.reading, targetAccountId = targetAccountId)
+                    configurationBackupService.restorePreparedBackup(prepared, targetAccountId)
+                    EditionSyncRestoreResult(
+                        reading = readingResult,
+                        restoredConfiguration = true,
                     )
-                }.exceptionOrNull()?.let(restoreError::addSuppressed)
+                } catch (restoreError: Throwable) {
+                    // 取消也是恢复失败的一种；先在不可取消上下文完成跨账户补偿，再原样抛出 CancellationException。
+                    withContext(NonCancellable) {
+                        runCatching {
+                            rollbackFailedRestore(
+                                resolution = resolution,
+                                previousAccountRollback = previousAccountRollback,
+                                targetAccountRollback = targetAccountRollback,
+                            )
+                        }.exceptionOrNull()?.let(restoreError::addSuppressed)
+                    }
+                    throw restoreError
+                }
             }
-            throw restoreError
         }
+
     }
 
     /** 创建包含当前账户、全局配置及 Secret 的内存回滚点；不会生成用户可见文件。 */
@@ -147,24 +156,25 @@ class EditionSyncService @Inject constructor(
     ) {
         if (resolution.created) {
             accountResolver.switchTo(resolution.previousAccountId)
-            restoreRollbackSnapshot(previousAccountRollback)
+            restoreRollbackSnapshot(previousAccountRollback, resolution.previousAccountId)
             accountResolver.deleteCreatedAccount(resolution)
             accountResolver.switchTo(resolution.previousAccountId)
             return
         }
 
-        restoreRollbackSnapshot(requireNotNull(targetAccountRollback) { "Edition sync 缺少目标账户回滚快照" })
+        restoreRollbackSnapshot(requireNotNull(targetAccountRollback) { "Edition sync 缺少目标账户回滚快照" }, requireNotNull(resolution.account.id))
         accountResolver.restoreOriginalAccount(resolution)
         accountResolver.switchTo(resolution.previousAccountId)
     }
 
-    /** 配置先恢复，再用精确阅读快照清掉失败 merge 可能新增的 Group/Feed/Article。 */
-    private suspend fun restoreRollbackSnapshot(snapshot: EditionSyncRollbackSnapshot) {
+    /** 先精确还原阅读主键，再恢复配置，避免配置导入生成替代订阅。 */
+    private suspend fun restoreRollbackSnapshot(snapshot: EditionSyncRollbackSnapshot, targetAccountId: Int) {
+        readingSnapshotService.replaceCurrentAccount(snapshot.reading, targetAccountId = targetAccountId)
         configurationBackupService.restoreBackup(
             content = snapshot.configurationBackupJson,
             password = snapshot.configurationBackupPassword,
+            targetAccountId = targetAccountId,
         )
-        readingSnapshotService.replaceCurrentAccount(snapshot.reading)
     }
 
     private fun randomTransferPassword(): String {

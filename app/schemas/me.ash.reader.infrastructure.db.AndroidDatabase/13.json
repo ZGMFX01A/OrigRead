@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 13,
-    "identityHash": "8c274d346bc4dfdd022a94070a8ea581",
+    "identityHash": "cd2bf261946c79dec833e609ddceb7ba",
     "entities": [
       {
         "tableName": "account",
@@ -403,7 +403,7 @@
       },
       {
         "tableName": "archived_article",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `feedId` TEXT NOT NULL, `link` TEXT NOT NULL, FOREIGN KEY(`feedId`) REFERENCES `feed`(`id`) ON UPDATE CASCADE ON DELETE CASCADE )",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `feedId` TEXT NOT NULL, `link` TEXT NOT NULL, `articleId` TEXT, FOREIGN KEY(`feedId`) REFERENCES `feed`(`id`) ON UPDATE CASCADE ON DELETE CASCADE )",
         "fields": [
           {
             "fieldPath": "id",
@@ -422,6 +422,11 @@
             "columnName": "link",
             "affinity": "TEXT",
             "notNull": true
+          },
+          {
+            "fieldPath": "articleId",
+            "columnName": "articleId",
+            "affinity": "TEXT"
           }
         ],
         "primaryKey": {
@@ -527,126 +532,11 @@
             ]
           }
         ]
-      },
-      {
-        "tableName": "sync_spaces",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`syncSpaceId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`syncSpaceId`))",
-        "fields": [
-          {
-            "fieldPath": "syncSpaceId",
-            "columnName": "syncSpaceId",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "createdAt",
-            "columnName": "createdAt",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "updatedAt",
-            "columnName": "updatedAt",
-            "affinity": "INTEGER",
-            "notNull": true
-          }
-        ],
-        "primaryKey": {
-          "autoGenerate": false,
-          "columnNames": [
-            "syncSpaceId"
-          ]
-        }
-      },
-      {
-        "tableName": "sync_identity_mapping",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`syncSpaceId` TEXT NOT NULL, `entityType` TEXT NOT NULL, `localId` TEXT NOT NULL, `syncId` TEXT NOT NULL, `canonicalKey` TEXT, `generation` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`syncSpaceId`, `entityType`, `localId`))",
-        "fields": [
-          {
-            "fieldPath": "syncSpaceId",
-            "columnName": "syncSpaceId",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "entityType",
-            "columnName": "entityType",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "localId",
-            "columnName": "localId",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "syncId",
-            "columnName": "syncId",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "canonicalKey",
-            "columnName": "canonicalKey",
-            "affinity": "TEXT"
-          },
-          {
-            "fieldPath": "generation",
-            "columnName": "generation",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "createdAt",
-            "columnName": "createdAt",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "updatedAt",
-            "columnName": "updatedAt",
-            "affinity": "INTEGER",
-            "notNull": true
-          }
-        ],
-        "primaryKey": {
-          "autoGenerate": false,
-          "columnNames": [
-            "syncSpaceId",
-            "entityType",
-            "localId"
-          ]
-        },
-        "indices": [
-          {
-            "name": "index_sync_identity_mapping_space_type_sync",
-            "unique": true,
-            "columnNames": [
-              "syncSpaceId",
-              "entityType",
-              "syncId"
-            ],
-            "orders": [],
-            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_sync_identity_mapping_space_type_sync` ON `${TABLE_NAME}` (`syncSpaceId`, `entityType`, `syncId`)"
-          },
-          {
-            "name": "index_sync_identity_mapping_space_type_canonical",
-            "unique": false,
-            "columnNames": [
-              "syncSpaceId",
-              "entityType",
-              "canonicalKey"
-            ],
-            "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_sync_identity_mapping_space_type_canonical` ON `${TABLE_NAME}` (`syncSpaceId`, `entityType`, `canonicalKey`)"
-          }
-        ]
       }
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '8c274d346bc4dfdd022a94070a8ea581')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'cd2bf261946c79dec833e609ddceb7ba')"
     ]
   }
 }

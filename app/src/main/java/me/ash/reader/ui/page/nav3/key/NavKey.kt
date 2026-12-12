@@ -77,6 +77,8 @@ sealed interface Route : NavKey {
 
     @Serializable data object ConfigurationBackup : Route
 
+    @Serializable data object WebDavBackup : Route
+
     @Serializable data object SoftwareUpdate : Route
 
     // Tips & Support

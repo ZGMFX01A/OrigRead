@@ -2,34 +2,18 @@ package me.ash.reader.domain.service
 
 import android.content.Context
 import android.util.Log
-import androidx.compose.ui.util.fastFilter
-import androidx.compose.ui.util.fastFilteredMap
 import androidx.work.ListenableWorker
 import androidx.work.WorkManager
 import com.rometools.rome.feed.synd.SyndFeed
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.util.Calendar
 import java.util.Date
 import javax.inject.Inject
 import kotlin.collections.chunked
-import kotlin.collections.toSet
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.whileSelect
-import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import me.ash.reader.R
 import me.ash.reader.domain.data.SyncLogger
 import me.ash.reader.domain.model.account.Account
-import me.ash.reader.domain.model.account.AccountType
-import me.ash.reader.domain.model.account.AccountType.Companion.FreshRSS
 import me.ash.reader.domain.model.account.security.GoogleReaderSecurityKey
 import me.ash.reader.domain.model.article.Article
 import me.ash.reader.domain.model.feed.Feed
@@ -38,27 +22,18 @@ import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
 import me.ash.reader.infrastructure.android.NotificationHelper
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.di.DefaultDispatcher
 import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.di.MainDispatcher
-import me.ash.reader.infrastructure.html.Readability
 import me.ash.reader.infrastructure.net.onFailure
 import me.ash.reader.infrastructure.net.onSuccess
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI
-import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.dbId
-import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.isValidItemId
 import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.ofCategoryIdToStreamId
 import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.ofCategoryStreamIdToId
-import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.ofFeedStreamIdToId
-import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.remoteId
-import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderAPI.Companion.shortId
-import me.ash.reader.infrastructure.rss.provider.greader.GoogleReaderDTO
-import me.ash.reader.ui.ext.decodeHTML
 import me.ash.reader.ui.ext.dollarLast
-import me.ash.reader.ui.ext.isFuture
 import me.ash.reader.ui.ext.spacerDollar
-import timber.log.Timber
 
 private const val TAG = "GoogleReaderRssService"
 
@@ -74,18 +49,18 @@ internal fun resolveGoogleReaderRemoteCategoryId(
 class GoogleReaderRssService
 @Inject
 constructor(
-    @ApplicationContext private val context: Context,
-    private val articleDao: ArticleDao,
-    private val feedDao: FeedDao,
-    private val rssHelper: RssHelper,
-    private val notificationHelper: NotificationHelper,
-    private val groupDao: GroupDao,
-    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
+    @ApplicationContext internal val context: Context,
+    internal val articleDao: ArticleDao,
+    internal val feedDao: FeedDao,
+    internal val rssHelper: RssHelper,
+    internal val notificationHelper: NotificationHelper,
+    internal val groupDao: GroupDao,
+    @IODispatcher internal val ioDispatcher: CoroutineDispatcher,
     @MainDispatcher private val mainDispatcher: CoroutineDispatcher,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
     private val workManager: WorkManager,
-    private val accountService: AccountService,
-    private val syncLogger: SyncLogger,
+    internal val accountService: AccountService,
+    internal val syncLogger: SyncLogger,
 ) :
     AbstractRssRepository(
         articleDao,
@@ -105,7 +80,7 @@ constructor(
     override val deleteSubscription: Boolean = true
     override val updateSubscription: Boolean = true
 
-    private suspend fun getGoogleReaderAPI(account: Account? = null) =
+    internal suspend fun getGoogleReaderAPI(account: Account? = null) =
         GoogleReaderSecurityKey((account ?: accountService.getCurrentAccount()).securityKey).run {
             GoogleReaderAPI.getInstance(
                 context = context,
@@ -120,10 +95,10 @@ constructor(
         }
 
     override suspend fun validCredentials(account: Account): Boolean {
-        return getGoogleReaderAPI().validCredentials().also { success ->
+        return getGoogleReaderAPI(account).validCredentials().also { success ->
             if (success)
                 try {
-                    getGoogleReaderAPI().getUserInfo().userName?.let {
+                    getGoogleReaderAPI(account).getUserInfo().userName?.let {
                         accountService.update(account.copy(name = it))
                     }
                 } catch (ignore: Exception) {
@@ -136,62 +111,35 @@ constructor(
         GoogleReaderAPI.clearInstance()
     }
 
-    override suspend fun subscribe(
-        feedLink: String,
-        searchedFeed: SyndFeed,
-        groupId: String,
-        isNotification: Boolean,
-        isFullContent: Boolean,
-        isBrowser: Boolean,
-    ) {
-        val accountId = accountService.getCurrentAccountId()
-        val quickAdd = getGoogleReaderAPI().subscriptionQuickAdd(feedLink)
-        val feedId = quickAdd.streamId?.ofFeedStreamIdToId()
-        requireNotNull(feedId) { "feedId is null" }
-        val feedTitle = searchedFeed.title
-        requireNotNull(feedTitle) { "feedTitle is null" }
+    /** 来源提交固定账户，部分远端成功的重试由幂等入口处理。 */
+    override suspend fun subscribe(request: SubscriptionRequest): SubscriptionResult =
+        saveGoogleReaderSubscription(request)
 
-        getGoogleReaderAPI()
-            .subscriptionEdit(
-                destFeedId = feedId,
-                destCategoryId =
-                    resolveGoogleReaderRemoteCategoryId(
-                        groupId = groupId,
-                        defaultGroupId = accountService.getDefaultGroup().id,
-                    ),
-                destFeedName = feedTitle,
-            )
-        withLibraryMutation(accountId) {
-            feedDao.insert(
-                Feed(
-                    id = accountId.spacerDollar(feedId),
-                    name = feedTitle,
-                    url = feedLink,
-                    groupId = groupId,
-                    accountId = accountId,
-                    isNotification = isNotification,
-                    isFullContent = isFullContent,
-                    isBrowser = isBrowser,
-                )
-            )
-        }
-        // TODO: When users need to subscribe to multiple feeds continuously, this makes them
-        // uncomfortable.
-        //  It is necessary to make syncWork support synchronizing individual specified feeds.
-        // super.doSyncOneTime()
+    /** 现有调用入口在进入时固定账户，实际保存仍校验分组归属。 */
+    override suspend fun subscribe(
+        feedLink: String, searchedFeed: SyndFeed, groupId: String,
+        isNotification: Boolean, isFullContent: Boolean, isBrowser: Boolean,
+    ) {
+        subscribe(SubscriptionRequest(
+            accountId = accountService.getCurrentAccountId(), groupId = groupId,
+            feedLink = feedLink, searchedFeed = searchedFeed,
+            notification = isNotification, fullContent = isFullContent, browser = isBrowser,
+        ))
     }
 
-    override suspend fun addGroup(destFeed: Feed?, newGroupName: String): String {
-        val accountId = accountService.getCurrentAccountId()
-        getGoogleReaderAPI()
+
+    /** 远端分类编辑和本地分组使用同一账户及其凭据。 */
+    override suspend fun addGroup(destFeed: Feed?, newGroupName: String, accountId: Int): String {
+        val account = requireNotNull(accountService.getAccountById(accountId)) { "分组账户不存在" }
+        require(destFeed == null || destFeed.accountId == accountId) { "来源不属于分组账户" }
+        getGoogleReaderAPI(account)
             .subscriptionEdit(
                 destFeedId = destFeed?.id?.dollarLast(),
                 destCategoryId = newGroupName,
             )
         val id = accountId.spacerDollar(newGroupName.ofCategoryIdToStreamId())
-        withLibraryMutation(accountId) {
-            groupDao.insert(Group(id = id, name = newGroupName, accountId = accountId))
-        }
+        groupDao.insert(Group(id = id, name = newGroupName, accountId = accountId))
+        ConfigurationChangeNotifier.notifyChanged("group_added")
         return id
     }
 
@@ -246,652 +194,24 @@ constructor(
         super.deleteFeed(feed, false)
     }
 
-    override suspend fun sync(
-        accountId: Int,
-        feedId: String?,
-        groupId: String?,
-    ): ListenableWorker.Result {
-        return if (feedId != null) {
-            syncFeed(accountId, feedId)
-        } else {
-            sync(accountId)
-        }
-    }
+    /** 按任务账户分派刷新，远端 API、文章状态和清理共享同一身份。 */
+    override suspend fun sync(accountId: Int, feedId: String?, groupId: String?): ListenableWorker.Result =
+        if (feedId != null) syncGoogleReaderFeed(accountId, feedId) else syncGoogleReaderAccount(accountId)
 
-    /**
-     * This is improved from Reeder's synchronization strategy, which syncs well across multiple
-     * devices.
-     * 1. Fetch tags (not supported yet)
-     * 2. Fetch folder and subscription list
-     * 3. Fetch all unread item id list
-     * 4. Fetch all starred item id list
-     * 5. Fetch unread contents of items with differences (up to 10k items per sync process)
-     * 6. Fetch starred contents of items with differences
-     * 7. Fetch read contents of items with differences (up to one month old)
-     * 8. Remove orphaned groups and feeds, after synchronizing the starred/un-starred
-     *
-     * The following link contains other great synchronization logic, but it was not adopted due to
-     * the solidified domain model of this application.
-     *
-     * @link https://github.com/FreshRSS/FreshRSS/issues/2566#issuecomment-541317776
-     * @link https://github.com/bazqux/bazqux-api?tab=readme-ov-file
-     * @link https://github.com/theoldreader/api
-     */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun sync(accountId: Int): ListenableWorker.Result = coroutineScope {
-        val preTime = System.currentTimeMillis()
-        val preDate = Date(preTime)
-
-        try {
-            val account = accountService.getAccountById(accountId)
-            requireNotNull(account) { "cannot find account" }
-            check(
-                account.type.id == AccountType.GoogleReader.id ||
-                    account.type.id == AccountType.FreshRSS.id
-            ) {
-                "account type is invalid"
-            }
-            val googleReaderAPI = getGoogleReaderAPI()
-            googleReaderAPI.refreshCredentialsIfNeeded()
-            val lastMonthAt =
-                Calendar.getInstance()
-                    .apply {
-                        time = preDate
-                        add(Calendar.MONTH, -1)
-                    }
-                    .time
-                    .time / 1000
-
-            val remoteUnreadIds = async {
-                fetchItemIdsAndContinue { googleReaderAPI.getUnreadItemIds(continuationId = it) }
-                    .map { it.shortId }
-                    .toSet()
-            }
-
-            val remoteStarredIds = async {
-                fetchItemIdsAndContinue { googleReaderAPI.getStarredItemIds(continuationId = it) }
-                    .map { it.shortId }
-                    .toSet()
-            }
-
-            val isFreshRss = account.type.id == FreshRSS.id
-            val remoteReadIds = async {
-                fetchItemIdsAndContinue {
-                        googleReaderAPI.getReadItemIds(
-                            since = lastMonthAt,
-                            continuationId = it,
-                            useIt = isFreshRss,
-                        )
-                    }
-                    .map { it.shortId }
-                    .toSet()
-            }
-
-            val localAllItems = articleDao.queryMetadataAll(accountId)
-            val localUnreadIds =
-                localAllItems.filter { it.isUnread }.map { it.id.dollarLast() }.toSet()
-            val localStarredIds =
-                localAllItems.filter { it.isStarred }.map { it.id.dollarLast() }.toSet()
-
-            val localReadIds =
-                localAllItems.filter { !it.isUnread }.map { it.id.dollarLast() }.toSet()
-
-            val localItemIds = localAllItems.map { it.id.dollarLast() }.toSet()
-
-            //            launch {
-            //                val toBeStarredRemote = localStarredIds - remoteStarredIds.await()
-            //                if (toBeStarredRemote.isNotEmpty()) {
-            //                    googleReaderAPI.editTag(
-            //                        itemIds = toBeStarredRemote.toList(),
-            //                        mark = GoogleReaderAPI.Stream.Starred.tag,
-            //                    )
-            //                }
-            //            }
-
-            launch {
-                val toBeStarredLocal =
-                    (localItemIds - localStarredIds)
-                        .intersect(remoteStarredIds.await())
-                        .map { accountId spacerDollar it }
-                        .toSet()
-                if (toBeStarredLocal.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        articleDao.markAsStarredByIdSet(
-                            accountId = accountId,
-                            ids = toBeStarredLocal,
-                            isStarred = true,
-                        )
-                    }
-                }
-            }
-
-            launch {
-                val toBeUnstarredLocal =
-                    (localStarredIds - remoteStarredIds.await())
-                        .map { accountId spacerDollar it }
-                        .toSet()
-                if (toBeUnstarredLocal.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        articleDao.markAsStarredByIdSet(
-                            accountId = accountId,
-                            ids = toBeUnstarredLocal,
-                            isStarred = false,
-                        )
-                    }
-                }
-            }
-
-            launch {
-                val toBeReadLocal =
-                    remoteReadIds.await().intersect(localUnreadIds).map {
-                        accountId spacerDollar it
-                    }
-                if (toBeReadLocal.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        toBeReadLocal.chunked(1000).forEach {
-                            articleDao.markAsReadByIdSet(
-                                accountId = accountId,
-                                ids = it.toSet(),
-                                isUnread = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            launch {
-                val toBeUnreadLocal =
-                    localReadIds.intersect(remoteUnreadIds.await()).map {
-                        accountId spacerDollar it
-                    }
-                if (toBeUnreadLocal.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        toBeUnreadLocal.chunked(1000).forEach {
-                            articleDao.markAsReadByIdSet(
-                                accountId = accountId,
-                                ids = it.toSet(),
-                                isUnread = true,
-                            )
-                        }
-                    }
-                }
-            }
-
-            //
-            //            launch {
-            //                val toBeReadRemote = localReadIds.intersect(remoteUnreadIds.await())
-            //                if (toBeReadRemote.isNotEmpty()) {
-            //                    googleReaderAPI.editTag(
-            //                        itemIds = toBeReadRemote.toList(),
-            //                        mark = GoogleReaderAPI.Stream.Read.tag,
-            //                    )
-            //                }
-            //            }
-
-            // 2. Fetch folder and subscription list
-            val groupWithFeedsMap = async {
-                val subscriptionList = googleReaderAPI.getSubscriptionList()
-                requireNotNull(subscriptionList) { "subscriptionList is null" }
-                subscriptionList.subscriptions
-                    .groupBy { it.categories?.firstOrNull() }
-                    .mapKeys { (category, _) ->
-                        val defaultGroup = accountService.getDefaultGroup()
-                        val categoryId = category?.id
-                        if (categoryId != null) {
-                            val groupId = accountId spacerDollar categoryId.ofCategoryStreamIdToId()
-                            Group(
-                                id = groupId,
-                                name = category.label.toString(),
-                                accountId = accountId,
-                            )
-                        } else defaultGroup
-                    }
-                    .mapValues { (group, feeds) ->
-                        feeds.map {
-                            requireNotNull(it.id) { "feed id is null" }
-                            val feedUrl = it.url ?: it.htmlUrl
-                            requireNotNull(feedUrl) { "feed url is null" }
-                            val feedId = accountId spacerDollar it.id.ofFeedStreamIdToId()
-                            Feed(
-                                id = feedId,
-                                name = it.title.decodeHTML() ?: context.getString(R.string.empty),
-                                url = feedUrl,
-                                groupId = group.id,
-                                accountId = accountId,
-                                icon = it.iconUrl,
-                            )
-                        }
-                    }
-                    .toSortedMap { c1, c2 -> c1?.name.toString().compareTo(c2?.name.toString()) }
-            }
-
-            val toBeSync = async {
-                (listOf(remoteUnreadIds, remoteStarredIds, remoteReadIds).awaitAll().flatten() -
-                        localItemIds)
-                    .toSet()
-            }
-
-            val deferredList =
-                fetchItemsContentsDeferred(
-                        itemIds = toBeSync.await(),
-                        googleReaderAPI = googleReaderAPI,
-                        accountId = accountId,
-                        unreadIds = remoteUnreadIds.await(),
-                        starredIds = remoteStarredIds.await(),
-                        scope = this,
-                    )
-                    .toMutableList()
-
-            val remoteGroups = async { groupWithFeedsMap.await().keys.toList() }
-            val remoteFeeds = async { groupWithFeedsMap.await().values.flatten() }
-
-            val resolvedRemoteGroups = remoteGroups.await()
-            val resolvedRemoteFeeds = remoteFeeds.await()
-            val existingFeedIds = feedDao.queryAll(accountId).mapTo(hashSetOf(), Feed::id)
-            val newFeeds = resolvedRemoteFeeds.filter { it.id !in existingFeedIds }
-
-            withLibraryMutation(accountId) {
-                groupDao.insertOrUpdate(resolvedRemoteGroups)
-                feedDao.insertOrUpdate(resolvedRemoteFeeds)
-            }
-
-            // Handle empty icon for newly materialized feeds. Network lookup stays outside the
-            // Room mutation transaction; only the resulting local write is captured.
-            launch {
-                val feedsWithIconFetched =
-                    newFeeds
-                        .filter { it.icon == null }
-                        .map { feed ->
-                            async { feed.copy(icon = rssHelper.queryRssIconLink(feed.url)) }
-                        }
-                val resolvedIcons =
-                    feedsWithIconFetched
-                        .awaitAll()
-                        .filterNot { it.icon.isNullOrEmpty() }
-                if (resolvedIcons.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        feedDao.update(*resolvedIcons.toTypedArray())
-                    }
-                }
-            }
-
-            val notificationFeeds =
-                feedDao.queryNotificationEnabled(accountId).associateBy { it.id }
-            val notificationFeedIds = notificationFeeds.keys
-            val articlesToNotify = mutableListOf<Article>()
-
-            if (deferredList.isNotEmpty()) {
-                launch {
-                        whileSelect {
-                            for (deferred in deferredList) {
-                                deferred.onAwait {
-                                    withLibraryMutation(accountId) {
-                                        articleDao.insertList(it)
-                                    }
-                                    articlesToNotify.addAll(
-                                        it.fastFilter {
-                                            it.isUnread && notificationFeedIds.contains(it.feedId)
-                                        }
-                                    )
-                                    deferredList.remove(deferred)
-                                    deferredList.isNotEmpty()
-                                }
-                            }
-                        }
-                    }
-                    .invokeOnCompletion {
-                        launch {
-                            articlesToNotify
-                                .groupBy { it.feedId }
-                                .mapKeys { (feedId, _) -> notificationFeeds[feedId]!! }
-                                .forEach { (feed, articles) ->
-                                    notificationHelper.notify(feed, articles)
-                                }
-                        }
-                    }
-            }
-
-            // 8. Remove orphaned groups and feeds, after synchronizing the
-            // starred/un-starred
-            groupDao
-                .queryAll(accountId)
-                .filter { it.id !in resolvedRemoteGroups.map { group -> group.id } }
-                .forEach { super.deleteGroup(it, true) }
-            feedDao
-                .queryAll(accountId)
-                .filter { it.id !in resolvedRemoteFeeds.map { feed -> feed.id } }
-                .forEach { super.deleteFeed(it, true) }
-
-            accountService.update(account.copy(updateAt = Date()))
-            ListenableWorker.Result.success()
-        } catch (e: Exception) {
-            Timber.tag("RLog").e(e, "On sync exception: ${e.message}")
-            syncLogger.log(e)
-            //                withContext(mainDispatcher) {
-            //                    context.showToast(e.message) todo: find a good way to
-            // notice user
-            // the error
-            //                }
-            ListenableWorker.Result.retry()
-        }
-    }
-
-    private suspend fun syncFeed(accountId: Int, feedId: String): ListenableWorker.Result =
-        supervisorScope {
-            val preTime = System.currentTimeMillis()
-            val account = accountService.getAccountById(accountId)
-            requireNotNull(account) { "cannot find account" }
-            check(
-                account.type.id == AccountType.GoogleReader.id ||
-                    account.type.id == AccountType.FreshRSS.id
-            ) {
-                "account type is invalid"
-            }
-            val googleReaderAPI = getGoogleReaderAPI()
-
-            val feed = feedDao.queryById(feedId)!!
-
-            val localStarredIds =
-                articleDao
-                    .queryMetadataByFeedId(accountId, feedId, isUnread = true)
-                    .map { it.id.remoteId }
-                    .toSet()
-
-            val localUnreadIds =
-                articleDao
-                    .queryMetadataByFeedId(accountId, feedId, isUnread = true)
-                    .map { it.id.remoteId }
-                    .toSet()
-
-            val localReadIds =
-                articleDao
-                    .queryMetadataByFeedId(accountId, feedId, isUnread = false)
-                    .map { it.id.remoteId }
-                    .toSet()
-
-            val localIds = (localReadIds + localUnreadIds).toSet()
-
-            val remoteUnreadIds = async {
-                fetchItemIdsAndContinue {
-                        googleReaderAPI.getItemIdsForFeed(
-                            feedId = feedId.dollarLast(),
-                            filterRead = true,
-                            continuationId = it,
-                        )
-                    }
-                    .map { it.shortId }
-                    .toSet()
-            }
-
-            val remoteAllIds = async {
-                fetchItemIdsAndContinue {
-                        googleReaderAPI.getItemIdsForFeed(
-                            feedId = feedId.dollarLast(),
-                            filterRead = false,
-                            continuationId = it,
-                        )
-                    }
-                    .map { it.shortId }
-                    .toSet()
-            }
-
-            val remoteStarredIds = async {
-                fetchItemIdsAndContinue { googleReaderAPI.getStarredItemIds(continuationId = it) }
-                    .map { it.shortId }
-                    .toSet()
-            }
-
-            val toFetch = remoteAllIds.await() - localIds
-
-            val items =
-                fetchItemsContents(
-                    itemIds = toFetch,
-                    googleReaderAPI = googleReaderAPI,
-                    accountId = accountId,
-                    unreadIds = remoteUnreadIds.await(),
-                    starredIds = remoteStarredIds.await(),
-                )
-
-            if (feed.isNotification) {
-                val articlesToNotify = items.fastFilter { it.isUnread }
-                notificationHelper.notify(feed, articlesToNotify)
-            }
-
-            launch {
-                val remoteReadIds = remoteAllIds.await() - remoteUnreadIds.await()
-                val toBeReadIds = remoteReadIds.intersect(localUnreadIds)
-
-                val localIds = toBeReadIds.map { it.dbId(accountId) }
-                if (localIds.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        localIds.chunked(1000).forEach {
-                            articleDao.markAsReadByIdSet(
-                                accountId = accountId,
-                                ids = it.toSet(),
-                                isUnread = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            launch {
-                val toBeUnreadIds = localReadIds.intersect(remoteUnreadIds.await())
-                val localIds = toBeUnreadIds.map { it.dbId(accountId) }
-                if (localIds.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        localIds.chunked(1000).forEach {
-                            articleDao.markAsReadByIdSet(
-                                accountId = accountId,
-                                ids = it.toSet(),
-                                isUnread = true,
-                            )
-                        }
-                    }
-                }
-            }
-
-            launch {
-                val toBeStarred = remoteStarredIds.await().intersect(localIds) - localStarredIds
-                val localArticleIds = toBeStarred.map { it.dbId(accountId) }
-                if (localArticleIds.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        localArticleIds.chunked(1000).forEach {
-                            articleDao.markAsStarredByIdSet(
-                                accountId = accountId,
-                                ids = it.toSet(),
-                                isStarred = true,
-                            )
-                        }
-                    }
-                }
-            }
-
-            launch {
-                val toBeUnstarred = localStarredIds - remoteStarredIds.await()
-                val localArticleIds = toBeUnstarred.map { it.dbId(accountId) }
-                if (localArticleIds.isNotEmpty()) {
-                    withLibraryMutation(accountId) {
-                        localArticleIds.chunked(1000).forEach {
-                            articleDao.markAsStarredByIdSet(
-                                accountId = accountId,
-                                ids = it.toSet(),
-                                isStarred = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (items.isNotEmpty()) {
-                withLibraryMutation(accountId) {
-                    articleDao.insert(*items.toTypedArray())
-                }
-            }
-            Timber.i("onCompletion: ${System.currentTimeMillis() - preTime}")
-
-            ListenableWorker.Result.success()
-        }
-
-    private suspend fun fetchItemIdsAndContinue(
-        getItemIdsFunc: suspend (continuationId: String?) -> GoogleReaderDTO.ItemIds?
-    ): MutableList<String> {
-        var result = getItemIdsFunc(null)
-        val ids = result?.itemRefs?.mapNotNull { it.id }?.toMutableList() ?: return mutableListOf()
-        while (result != null && result.continuation != null) {
-            result = getItemIdsFunc(result.continuation)
-            result?.itemRefs?.mapNotNull { it.id }?.let { ids.addAll(it) }
-        }
-        return ids
-    }
-
+    /** 保留内容批量获取的公开契约，内部使用不可变上下文传递固定账户。 */
     fun fetchItemsContentsDeferred(
-        itemIds: Set<String>,
-        googleReaderAPI: GoogleReaderAPI,
-        accountId: Int,
-        unreadIds: Set<String>,
-        starredIds: Set<String>,
-        scope: CoroutineScope,
-    ): List<Deferred<List<Article>>> {
-        if (itemIds.isEmpty()) return emptyList()
-        val currentDate = Date()
-        val semaphore = Semaphore(8)
-        return itemIds.chunked(100).mapIndexed { index, chunkedIds ->
-            scope.async(ioDispatcher) {
-                semaphore.withPermit {
-                    val result = googleReaderAPI.getItemsContents(chunkedIds)
-                    val updated = result.updated
-                    val fetchedItems = result.items
-                    if (fetchedItems == null) return@async emptyList()
-                    fetchedItems.fastFilteredMap(
-                        predicate = { it.id?.isValidItemId() == true },
-                        transform = {
-                            val articleId = it.id!!.shortId
-                            Article(
-                                id = accountId.spacerDollar(articleId),
-                                date =
-                                    it.published
-                                        ?.run { Date(this * 1000) }
-                                        ?.takeIf { !it.isFuture(currentDate) } ?: currentDate,
-                                title = it.title.decodeHTML() ?: context.getString(R.string.empty),
-                                author = it.author,
-                                rawDescription = it.summary?.content ?: "",
-                                shortDescription =
-                                    Readability.parseToText(it.summary?.content, findArticleURL(it))
-                                        .take(280),
-                                //                        fullContent = it.summary?.content
-                                // ?:
-                                // "",
-                                img = rssHelper.findThumbnail(it.summary?.content),
-                                link = findArticleURL(it),
-                                feedId =
-                                    accountId.spacerDollar(
-                                        it.origin?.streamId?.ofFeedStreamIdToId()!!
-                                    ),
-                                accountId = accountId,
-                                isUnread = unreadIds.contains(articleId),
-                                isStarred = starredIds.contains(articleId),
-                                updateAt =
-                                    updated?.let { Date(updated * 1000L) }
-                                        ?: it.crawlTimeMsec?.let { Date(it.toLong()) }
-                                        ?: currentDate,
-                            )
-                        },
-                    )
-                }
-            }
-        }
-    }
+        itemIds: Set<String>, googleReaderAPI: GoogleReaderAPI, accountId: Int,
+        unreadIds: Set<String>, starredIds: Set<String>, scope: CoroutineScope,
+    ): List<Deferred<List<Article>>> = fetchGoogleReaderContents(
+        GoogleReaderContentRequest(itemIds, googleReaderAPI, accountId, unreadIds, starredIds), scope,
+    )
 
-    private suspend fun fetchItemsContents(
-        itemIds: Set<String>,
-        googleReaderAPI: GoogleReaderAPI,
-        accountId: Int,
-        unreadIds: Set<String>,
-        starredIds: Set<String>,
-    ): List<Article> = supervisorScope {
-        fetchItemsContentsDeferred(
-                itemIds = itemIds,
-                googleReaderAPI = googleReaderAPI,
-                accountId = accountId,
-                unreadIds = unreadIds,
-                starredIds = starredIds,
-                scope = this,
-            )
-            .awaitAll()
-            .flatten()
-    }
-
-    private fun findArticleURL(it: GoogleReaderDTO.Item) =
-        it.canonical?.firstOrNull()?.href
-            ?: it.alternate?.firstOrNull()?.href
-            ?: it.origin?.htmlUrl
-            ?: ""
-
+    /** 阅读操作在发起时捕获账户，网络返回后不重新读取界面当前账户。 */
     override suspend fun markAsRead(
-        groupId: String?,
-        feedId: String?,
-        articleId: String?,
-        before: Date?,
-        isUnread: Boolean,
-    ) {
-        val accountId = accountService.getCurrentAccountId()
-        val googleReaderAPI = getGoogleReaderAPI()
-        val markList: List<String> =
-            when {
-                groupId != null -> {
-                    if (before == null) {
-                            articleDao.queryMetadataByGroupIdWhenIsUnread(
-                                accountId,
-                                groupId,
-                                !isUnread,
-                            )
-                        } else {
-                            articleDao.queryMetadataByGroupIdWhenIsUnread(
-                                accountId,
-                                groupId,
-                                !isUnread,
-                                before,
-                            )
-                        }
-                        .map { it.id.dollarLast() }
-                }
-
-                feedId != null -> {
-                    if (before == null) {
-                            articleDao.queryMetadataByFeedId(accountId, feedId, !isUnread)
-                        } else {
-                            articleDao.queryMetadataByFeedId(accountId, feedId, !isUnread, before)
-                        }
-                        .map { it.id.dollarLast() }
-                }
-
-                articleId != null -> {
-                    listOf(articleId.dollarLast())
-                }
-
-                else -> {
-                    if (before == null) {
-                            articleDao.queryMetadataAll(accountId, isUnread = !isUnread)
-                        } else {
-                            articleDao.queryMetadataAll(accountId, !isUnread, before)
-                        }
-                        .map { it.id.dollarLast() }
-                }
-            }
-        super.markAsRead(groupId, feedId, articleId, before, isUnread)
-        markList
-            .takeIf { it.isNotEmpty() }
-            ?.chunked(500)
-            ?.forEachIndexed { index, it ->
-                Log.d("RLog", "sync markAsRead:  ${(index * 500) + it.size}/${markList.size} num")
-                googleReaderAPI.editTag(
-                    itemIds = it,
-                    mark = if (!isUnread) GoogleReaderAPI.Stream.Read.tag else null,
-                    unmark = if (isUnread) GoogleReaderAPI.Stream.Read.tag else null,
-                )
-            }
-    }
+        groupId: String?, feedId: String?, articleId: String?, before: Date?, isUnread: Boolean,
+    ) = markGoogleReaderSelection(
+        ReadSelection(accountService.getCurrentAccountId(), groupId, feedId, articleId, before, isUnread)
+    )
 
     override suspend fun syncReadStatus(
         articleIds: Set<String>,
@@ -923,13 +243,14 @@ constructor(
         return syncedEntries
     }
 
-    override suspend fun markAsStarred(articleId: String, isStarred: Boolean) {
-        super.markAsStarred(articleId, isStarred)
-        getGoogleReaderAPI()
+    /** 本地收藏与远端标签使用同一账户，远端请求不得重新读取当前界面凭据。 */
+    override suspend fun markAsStarred(account: Account, articleId: String, isStarred: Boolean) {
+        super.markAsStarred(account, articleId, isStarred)
+        getGoogleReaderAPI(account)
             .editTag(
                 itemIds = listOf(articleId.dollarLast()),
                 mark = if (isStarred) GoogleReaderAPI.Stream.Starred.tag else null,
                 unmark = if (!isStarred) GoogleReaderAPI.Stream.Starred.tag else null,
-            )
+            ).getOrThrow()
     }
 }

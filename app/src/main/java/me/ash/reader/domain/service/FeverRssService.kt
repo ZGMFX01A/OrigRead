@@ -3,22 +3,15 @@ package me.ash.reader.domain.service
 import android.content.Context
 import android.util.Log
 import androidx.annotation.CheckResult
-import androidx.compose.ui.util.fastFilter
 import androidx.work.ListenableWorker
 import androidx.work.WorkManager
 import com.rometools.rome.feed.synd.SyndFeed
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Date
 import javax.inject.Inject
-import kotlin.collections.set
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.coroutineScope
-import me.ash.reader.R
 import me.ash.reader.domain.model.account.Account
-import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.domain.model.account.security.FeverSecurityKey
-import me.ash.reader.domain.model.article.Article
-import me.ash.reader.domain.model.article.ArticleMeta
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.group.Group
 import me.ash.reader.domain.repository.ArticleDao
@@ -29,29 +22,26 @@ import me.ash.reader.infrastructure.di.DefaultDispatcher
 import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.di.MainDispatcher
 import me.ash.reader.infrastructure.exception.FeverAPIException
-import me.ash.reader.infrastructure.html.Readability
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.rss.provider.fever.FeverAPI
 import me.ash.reader.infrastructure.rss.provider.fever.FeverDTO
-import me.ash.reader.ui.ext.decodeHTML
 import me.ash.reader.ui.ext.dollarLast
-import me.ash.reader.ui.ext.isFuture
 import me.ash.reader.ui.ext.spacerDollar
 
 class FeverRssService
 @Inject
 constructor(
-    @ApplicationContext private val context: Context,
-    private val articleDao: ArticleDao,
-    private val feedDao: FeedDao,
-    private val rssHelper: RssHelper,
-    private val notificationHelper: NotificationHelper,
-    private val groupDao: GroupDao,
+    @ApplicationContext internal val context: Context,
+    internal val articleDao: ArticleDao,
+    internal val feedDao: FeedDao,
+    internal val rssHelper: RssHelper,
+    internal val notificationHelper: NotificationHelper,
+    internal val groupDao: GroupDao,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
     @MainDispatcher private val mainDispatcher: CoroutineDispatcher,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
     workManager: WorkManager,
-    private val accountService: AccountService,
+    internal val accountService: AccountService,
 ) :
     AbstractRssRepository(
         articleDao,
@@ -81,7 +71,7 @@ constructor(
     override val deleteSubscription: Boolean = false
     override val updateSubscription: Boolean = false
 
-    private suspend fun getFeverAPI(account: Account? = null) =
+    internal suspend fun getFeverAPI(account: Account? = null) =
         FeverSecurityKey((account ?: accountService.getCurrentAccount()).securityKey).run {
             FeverAPI.getInstance(
                 context = context,
@@ -95,7 +85,7 @@ constructor(
         }
 
     override suspend fun validCredentials(account: Account): Boolean =
-        getFeverAPI().validCredentials() > 0
+        getFeverAPI(account).validCredentials() > 0
 
     override suspend fun clearAuthorization() {
         FeverAPI.clearInstance()
@@ -112,7 +102,7 @@ constructor(
         throw FeverAPIException("Unsupported")
     }
 
-    override suspend fun addGroup(destFeed: Feed?, newGroupName: String): String {
+    override suspend fun addGroup(destFeed: Feed?, newGroupName: String, accountId: Int): String {
         throw FeverAPIException("Unsupported")
     }
 
@@ -140,229 +130,9 @@ constructor(
         throw FeverAPIException("Unsupported")
     }
 
-    /**
-     * Fever API synchronous processing with object's ID to ensure idempotence and handle foreign
-     * key relationships such as read status, starred status, etc.
-     *
-     * When synchronizing articles, 50 articles will be pulled in each round. The ID of the 50th
-     * article in this round will be recorded and used as the starting mark for the next pull until
-     * the number of articles obtained is 0 or their quantity exceeds 250, at which point the
-     * pulling process stops.
-     * 1. Fetch the Fever groups (may need to remove orphaned groups)
-     * 2. Fetch the Fever feeds (including favicons, may need to remove orphaned feeds)
-     * 3. Fetch the Fever articles
-     * 4. Synchronize read/unread and starred/un-starred items
-     */
-    override suspend fun sync(
-        accountId: Int,
-        feedId: String?,
-        groupId: String?,
-    ): ListenableWorker.Result = coroutineScope {
-        try {
-            val preTime = System.currentTimeMillis()
-            val preDate = Date(preTime)
-            val account = accountService.getAccountById(accountId)!!
-            check(account.type.id == AccountType.Fever.id) { "account type is invalid" }
-
-            val feverAPI = getFeverAPI()
-
-            // 1. Fetch the Fever groups
-            val groupsBody = feverAPI.getGroups()
-
-            val groups =
-                groupsBody.groups?.map {
-                    Group(
-                        id = accountId.spacerDollar(it.id!!),
-                        name = it.title ?: context.getString(R.string.empty),
-                        accountId = accountId,
-                    )
-                } ?: emptyList()
-
-            // 2. Fetch the Fever feeds
-            val feedsBody = feverAPI.getFeeds()
-
-            val feedsGroupsMap =
-                buildMap<String, String> {
-                    groupsBody.feeds_groups?.forEach { feedsGroups ->
-                        feedsGroups.group_id?.toString()?.let { groupId ->
-                            feedsGroups.feed_ids?.split(",")?.forEach { feedId ->
-                                this[feedId] = groupId
-                            }
-                        }
-                    }
-
-                    feedsBody.feeds_groups?.forEach { feedsGroups ->
-                        feedsGroups.group_id?.toString()?.let { groupId ->
-                            feedsGroups.feed_ids?.split(",")?.forEach { feedId ->
-                                this[feedId] = groupId
-                            }
-                        }
-                    }
-                }
-
-            // Fetch the Fever favicons
-            val faviconsById = feverAPI.getFavicons().favicons?.associateBy { it.id } ?: emptyMap()
-            val defaultGroup = accountService.getDefaultGroup()
-            var hasOrphanFeed = false
-            val feeds =
-                feedsBody.feeds?.map {
-                    val remoteFeedId = it.id!!.toString()
-                    if (!feedsGroupsMap.containsKey(remoteFeedId)) {
-                        hasOrphanFeed = true
-                    }
-                    Feed(
-                        id = accountId.spacerDollar(it.id!!),
-                        name = it.title.decodeHTML() ?: context.getString(R.string.empty),
-                        url = it.url!!,
-                        groupId =
-                            resolveFeedGroupId(
-                                accountId = accountId,
-                                remoteFeedId = remoteFeedId,
-                                feedsGroupsMap = feedsGroupsMap,
-                                defaultGroupId = defaultGroup.id,
-                            ),
-                        accountId = accountId,
-                        icon = faviconsById[it.favicon_id]?.data,
-                    )
-                } ?: emptyList()
-            val groupsToPersist =
-                if (hasOrphanFeed) {
-                    (groups + defaultGroup).distinctBy { it.id }
-                } else {
-                    groups
-                }
-            withLibraryMutation(accountId) {
-                groupDao.insertOrUpdate(groupsToPersist)
-                feedDao.insertOrUpdate(feeds)
-            }
-
-            // Handle empty icon for feeds
-            val noIconFeeds = feedDao.queryNoIcon(accountId)
-            val feedsWithResolvedIcon =
-                noIconFeeds
-                    .map { it.copy(icon = rssHelper.queryRssIconLink(it.url)) }
-                    .toTypedArray()
-            if (feedsWithResolvedIcon.isNotEmpty()) {
-                withLibraryMutation(accountId) {
-                    feedDao.update(*feedsWithResolvedIcon)
-                }
-            }
-
-            // 3. Fetch the Fever articles (up to unlimited counts)
-            val allArticles = mutableListOf<Article>()
-
-            var lastSeenId = account.lastArticleId?.dollarLast() ?: ""
-
-            while (true) {
-                val itemsBody = feverAPI.getItemsSince(lastSeenId)
-                val fetchedItems = itemsBody.items
-
-                if (fetchedItems.isNullOrEmpty()) {
-                    break
-                }
-
-                val articlesFromBatch =
-                    fetchedItems.map { item ->
-                        Article(
-                            id = accountId.spacerDollar(item.id!!),
-                            date =
-                                item.created_on_time
-                                    ?.run { Date(this * 1000) }
-                                    ?.takeIf { !it.isFuture(preDate) } ?: preDate,
-                            title = item.title.decodeHTML() ?: context.getString(R.string.empty),
-                            author = item.author,
-                            rawDescription = item.html ?: "",
-                            shortDescription =
-                                Readability.parseToText(item.html, item.url).take(280),
-                            img = rssHelper.findThumbnail(item.html),
-                            link = item.url ?: "",
-                            feedId = accountId.spacerDollar(item.feed_id!!),
-                            accountId = accountId,
-                            isUnread = (item.is_read ?: 0) <= 0,
-                            isStarred = (item.is_saved ?: 0) > 0,
-                            updateAt = preDate,
-                        )
-                    }
-
-                allArticles.addAll(articlesFromBatch)
-
-                lastSeenId = fetchedItems.lastOrNull()?.id ?: break
-
-                if (fetchedItems.size < 50) {
-                    break
-                }
-            }
-
-            if (allArticles.isNotEmpty()) {
-                withLibraryMutation(accountId) {
-                    articleDao.insert(*allArticles.toTypedArray())
-                }
-                val notificationFeeds =
-                    feedDao.queryNotificationEnabled(accountId).associateBy { it.id }
-                val notificationFeedIds = notificationFeeds.keys
-                allArticles
-                    .fastFilter { it.isUnread && it.feedId in notificationFeedIds }
-                    .groupBy { it.feedId }
-                    .mapKeys { (feedId, _) -> notificationFeeds[feedId]!! }
-                    .forEach { (feed, articles) -> notificationHelper.notify(feed, articles) }
-            }
-
-            // 4. Synchronize read/unread and starred/un-starred
-            val unreadArticleIds = feverAPI.getUnreadItems().unread_item_ids?.split(",")
-            val starredArticleIds = feverAPI.getSavedItems().saved_item_ids?.split(",")
-            val articleMeta = articleDao.queryMetadataAll(accountId)
-            withLibraryMutation(accountId) {
-                for (meta: ArticleMeta in articleMeta) {
-                    val articleId = meta.id.dollarLast()
-                    val shouldBeUnread = unreadArticleIds?.contains(articleId)
-                    val shouldBeStarred = starredArticleIds?.contains(articleId)
-                    if (meta.isUnread != shouldBeUnread) {
-                        articleDao.markAsReadByArticleId(accountId, meta.id, shouldBeUnread ?: true)
-                    }
-                    if (meta.isStarred != shouldBeStarred) {
-                        articleDao.markAsStarredByArticleId(
-                            accountId,
-                            meta.id,
-                            shouldBeStarred ?: false,
-                        )
-                    }
-                }
-            }
-
-            // Remove orphaned groups and feeds, after synchronizing the starred/un-starred
-            val groupIds = groupsToPersist.map { it.id }.toSet()
-            groupDao.queryAll(accountId).forEach {
-                if (!groupIds.contains(it.id)) {
-                    super.deleteGroup(it, true)
-                }
-            }
-
-            val feedIds = feeds.map { it.id }.toSet()
-            feedDao.queryAll(accountId).forEach {
-                if (!feedIds.contains(it.id)) {
-                    super.deleteFeed(it, true)
-                }
-            }
-
-            Log.i("RLog", "onCompletion: ${System.currentTimeMillis() - preTime}")
-            accountService.update(
-                account.copy(
-                    updateAt = Date(),
-                    lastArticleId =
-                        if (lastSeenId.isNotEmpty()) {
-                            accountId.spacerDollar(lastSeenId)
-                        } else account.lastArticleId,
-                )
-            )
-            ListenableWorker.Result.success()
-        } catch (e: Exception) {
-            Log.e("RLog", "On sync exception: ${e.message}", e)
-            //                withContext(mainDispatcher) {
-            //                    context.showToast(e.message)
-            //                }
-            ListenableWorker.Result.failure()
-        }
-    }
+    /** 后台刷新固定账户，远端分组、状态和孤儿清理不读取界面当前账户。 */
+    override suspend fun sync(accountId: Int, feedId: String?, groupId: String?): ListenableWorker.Result =
+        syncFeverAccount(accountId)
 
     override suspend fun markAsRead(
         groupId: String?,
@@ -375,10 +145,10 @@ constructor(
         val feverAPI = getFeverAPI()
         val beforeUnixTimestamp = (before?.time ?: Date(Long.MAX_VALUE).time) / 1000
         when {
-            groupId != null -> {
+            groupId != null && groupId.dollarLast().toLongOrNull() != null -> {
                 feverAPI.markGroup(
                     status = if (isUnread) FeverDTO.StatusEnum.Unread else FeverDTO.StatusEnum.Read,
-                    id = groupId.dollarLast().toLong(),
+                    id = requireNotNull(groupId.dollarLast().toLongOrNull()),
                     before = beforeUnixTimestamp,
                 )
             }
@@ -399,7 +169,8 @@ constructor(
             }
 
             else -> {
-                feedDao.queryAll(accountService.getCurrentAccountId()).forEach {
+                (if (groupId != null) feedDao.queryByGroupId(accountService.getCurrentAccountId(), groupId)
+                else feedDao.queryAll(accountService.getCurrentAccountId())).forEach {
                     feverAPI.markFeed(
                         status =
                             if (isUnread) FeverDTO.StatusEnum.Unread else FeverDTO.StatusEnum.Read,
@@ -432,9 +203,10 @@ constructor(
         return syncedEntries
     }
 
-    override suspend fun markAsStarred(articleId: String, isStarred: Boolean) {
-        super.markAsStarred(articleId, isStarred)
-        val feverAPI = getFeverAPI()
+    /** Fever 收藏同样固定文章账户，使本地状态与远端凭据保持一致。 */
+    override suspend fun markAsStarred(account: Account, articleId: String, isStarred: Boolean) {
+        super.markAsStarred(account, articleId, isStarred)
+        val feverAPI = getFeverAPI(account)
         feverAPI.markItem(
             status = if (isStarred) FeverDTO.StatusEnum.Saved else FeverDTO.StatusEnum.Unsaved,
             id = articleId.dollarLast(),

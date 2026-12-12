@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import me.ash.reader.R
+import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -371,6 +372,7 @@ class LlmQuickMessageRepository @Inject constructor(
         val normalized = normalizeOrder(messages)
         persist(normalized)
         _messages.value = normalized
+        ConfigurationChangeNotifier.notifyChanged("llm_quick_messages")
     }
 
     private fun persist(messages: List<LlmQuickMessage>) {

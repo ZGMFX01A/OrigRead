@@ -8,6 +8,9 @@ import javax.inject.Singleton
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import me.ash.reader.infrastructure.network.checkResponseByteLimit
+import me.ash.reader.infrastructure.network.readBoundedUtf8
+import me.ash.reader.infrastructure.network.readBoundedUtf8Line
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -20,6 +23,8 @@ import org.json.JSONObject
 
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 private const val DEFAULT_COMPLETION_TEMPERATURE = 0.2
+private const val MAX_AI_RESPONSE_BYTES = 8L * 1024L * 1024L
+private const val MAX_SSE_LINE_BYTES = 1024L * 1024L
 
 /** OpenAI Compatible 一次文本生成的结构化结果。reasoning 只保存供应商明确返回给客户端的内容。 */
 data class AiCompletionResult(
@@ -126,7 +131,7 @@ private class ThinkStreamSplitter {
 
 /** 将 Base URL 或完整接口地址统一转换为 Chat Completions 地址。 */
 internal fun resolveChatCompletionsEndpoint(endpoint: String): String {
-    val url = endpoint.trim().trimEnd('/').toHttpUrlOrNull()
+    val url = endpoint.trim().toHttpUrlOrNull()
         ?: throw AiException(AiErrorCode.INVALID_REQUEST, "AI 服务地址无效")
     val path = url.encodedPath.trimEnd('/')
     val resolvedPath =
@@ -148,7 +153,7 @@ internal fun resolveChatCompletionsEndpoint(endpoint: String): String {
  * - https://api.deepseek.com/chat/completions -> https://api.deepseek.com/models
  */
 internal fun resolveModelsEndpoint(endpoint: String): String {
-    val url = endpoint.trim().trimEnd('/').toHttpUrlOrNull()
+    val url = endpoint.trim().toHttpUrlOrNull()
         ?: throw AiException(AiErrorCode.INVALID_REQUEST, "AI 服务地址无效")
     val path = url.encodedPath.trimEnd('/')
     val resolvedPath =
@@ -361,7 +366,13 @@ class OpenAiCompatibleProvider @Inject constructor(
      * 获取 OpenAI Compatible 服务公开的模型列表。
      * 标准格式优先读取 {"data":[{"id":"..."}]}，同时兼容常见的 models 数组和根数组格式。
      */
-    fun listModels(config: AiRuntimeConfig): List<String> {
+    fun listModels(config: AiRuntimeConfig): List<String> =
+        availableModels(execute(modelsRequest(config)))
+
+    suspend fun listModelsCancellable(config: AiRuntimeConfig): List<String> =
+        availableModels(executeCancellable(modelsRequest(config)))
+
+    private fun modelsRequest(config: AiRuntimeConfig): Request {
         val requestBuilder =
             Request.Builder()
                 .url(resolveModelsEndpoint(config.endpoint))
@@ -371,7 +382,10 @@ class OpenAiCompatibleProvider @Inject constructor(
             requestBuilder.header("Authorization", "Bearer ${config.apiKey}")
         }
 
-        val responseText = execute(requestBuilder.build())
+        return requestBuilder.build()
+    }
+
+    private fun availableModels(responseText: String): List<String> {
         val models = parseModelList(responseText)
             .map(::normalizeAiModelName)
             .filter(String::isNotBlank)
@@ -504,7 +518,7 @@ class OpenAiCompatibleProvider @Inject constructor(
             var sawContent = false
 
             while (!call.isCanceled()) {
-                val line = source.readUtf8Line() ?: break
+                val line = source.readBoundedUtf8Line(MAX_SSE_LINE_BYTES) ?: break
                 if (line.startsWith("data:")) {
                     if (!sawSseData) {
                         sawSseData = true
@@ -550,6 +564,8 @@ class OpenAiCompatibleProvider @Inject constructor(
                         )
                     }
                 } else if (!sawSseData && line.isNotBlank()) {
+                    val separator = if (fallbackBody.isNotEmpty()) 1L else 0L
+                    checkResponseByteLimit(fallbackBody.length.toLong() + separator + line.length, MAX_AI_RESPONSE_BYTES)
                     if (fallbackBody.isNotEmpty()) fallbackBody.append('\n')
                     fallbackBody.append(line)
                 }
@@ -632,7 +648,7 @@ class OpenAiCompatibleProvider @Inject constructor(
             content = parseContent(delta.opt("content")),
             reasoning =
                 parseContent(delta.opt("reasoning_content"))
-                    .ifBlank { parseContent(delta.opt("reasoning")) },
+                    .ifEmpty { parseContent(delta.opt("reasoning")) },
             finishReason = finishReason,
         ).takeIf {
             it.content.isNotEmpty() || it.reasoning.isNotEmpty() || it.finishReason != null
@@ -642,7 +658,7 @@ class OpenAiCompatibleProvider @Inject constructor(
     /** Streaming 请求非 2xx 时沿用现有错误分类，并保留服务端错误正文中的 message。 */
     private fun ensureStreamingResponseSuccessful(response: Response) {
         if (response.isSuccessful) return
-        val body = response.body?.string().orEmpty()
+        val body = response.readBoundedUtf8(MAX_AI_RESPONSE_BYTES)
         val detail = extractErrorDetail(body)
         val message =
             "HTTP ${response.code}" +
@@ -662,7 +678,7 @@ class OpenAiCompatibleProvider @Inject constructor(
         response.use {
             val perfTrace = it.request.tag(AiPerfRequestTag::class.java)?.trace
             perfTrace?.let { trace -> AiPerfTracer.mark(trace, "response_read_start") }
-            val body = it.body?.string().orEmpty()
+            val body = it.readBoundedUtf8(MAX_AI_RESPONSE_BYTES)
             perfTrace?.let { trace ->
                 AiPerfTracer.mark(
                     trace,

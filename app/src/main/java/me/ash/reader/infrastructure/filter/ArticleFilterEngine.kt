@@ -4,6 +4,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.StateFlow
 import me.ash.reader.domain.model.article.Article
+import me.ash.reader.infrastructure.security.SafeRegexGuard
 
 data class ArticleFilterMatch(
     val rule: ArticleFilterRule,
@@ -22,10 +23,13 @@ class ArticleFilterEngine @Inject constructor(
     val rulesFlow: StateFlow<List<ArticleFilterRule>> = repository.rulesFlow
 
     /** 返回首条命中规则。 */
-    fun match(article: Article): ArticleFilterMatch? =
+    fun match(article: Article): ArticleFilterMatch? = match(title = article.title, feedId = article.feedId)
+
+    /** 元数据查询与完整文章共用编译规则和来源优先顺序，无需为匹配构造完整文章。 */
+    fun match(title: String, feedId: String): ArticleFilterMatch? =
         ArticleFilterMatcher.matchCompiled(
-            title = article.title,
-            feedId = article.feedId,
+            title = title,
+            feedId = feedId,
             rules = repository.getCompiledRules(),
         )
 
@@ -65,7 +69,7 @@ internal object ArticleFilterMatcher {
                 rule = rule,
                 regex =
                     if (rule.type == ArticleFilterRuleType.REGEX) {
-                        runCatching { Regex(rule.keyword, RegexOption.IGNORE_CASE) }.getOrNull()
+                        SafeRegexGuard.compile(rule.keyword, setOf(RegexOption.IGNORE_CASE))
                     } else {
                         null
                     },

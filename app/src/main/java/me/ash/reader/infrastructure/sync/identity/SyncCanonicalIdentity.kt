@@ -49,13 +49,13 @@ object SyncCanonicalIdentity {
 
     /** 新 Feed 映射使用 v2 候选，现有 Mapping 从不重算。 */
     fun feedCandidateKey(sourceType: SourceType, sourceUrl: String): String =
-        "feed:v$CANDIDATE_KEY_VERSION:${sha256Framed(sourceType.name.lowercase(Locale.ROOT), SourceUrlNormalizer.comparisonKey(sourceUrl))}"
+        "feed:v$CANDIDATE_KEY_VERSION:${sha256Framed(sourceType.name.lowercase(Locale.ROOT), SourceUrlNormalizer.syncCandidateKey(sourceUrl))}"
 
     /** 新 Article 仅生成候选，不以 link-only 建立自动 Alias。 */
     fun articleCandidateKey(feedCanonicalKey: String?, articleLink: String?): String? {
         val parent = feedCanonicalKey?.takeIf(String::isNotBlank) ?: return null
         val link = articleLink?.trim()?.takeIf(String::isNotEmpty) ?: return null
-        return "article:v$CANDIDATE_KEY_VERSION:${sha256Framed(parent, "link", SourceUrlNormalizer.comparisonKey(link))}"
+        return "article:v$CANDIDATE_KEY_VERSION:${sha256Framed(parent, "link", SourceUrlNormalizer.syncCandidateKey(link))}"
     }
 
     /** 随机、不可从 Local PK 推导的普通 Sync ID。 */
