@@ -7,6 +7,9 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+/** 固定视图中每条 lane 已经物化的最高连续序号，不包含仅接收尚未应用的操作。 */
+data class SyncReaderCutPrefix(val lane: String, val actor: String, val sequence: Long)
+
 @Dao
 interface SyncRuntimeDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -81,6 +84,23 @@ interface SyncRuntimeDao {
         """
     )
     suspend fun listActors(syncSpaceId: String): List<SyncActorIncarnationEntity>
+
+    /** 一次读取本地写者（含退役者）与所有已应用前缀，避免按 actor × lane 逐个查询。 */
+    @Query(
+        """
+        SELECT lane, actor, MAX(prefix) AS sequence FROM (
+            SELECT replicationLaneId AS lane, actorIncarnationId AS actor, appliedPrefix AS prefix
+            FROM sync_coverage WHERE syncSpaceId = :space AND appliedPrefix > 0
+            UNION ALL
+            SELECT w.replicationLaneId, w.actorIncarnationId, w.lastSequence
+            FROM sync_lane_writer_state w
+            JOIN sync_actor_incarnation a ON w.actorIncarnationId = a.actorIncarnationId AND w.syncSpaceId = a.syncSpaceId
+            WHERE w.syncSpaceId = :space AND w.lastSequence > 0
+        )
+        GROUP BY lane, actor
+        """
+    )
+    suspend fun readerCutPrefixes(space: String): List<SyncReaderCutPrefix>
 
     @Query("SELECT * FROM sync_actor_incarnation WHERE actorIncarnationId = :actorIncarnationId LIMIT 1")
     suspend fun findActor(actorIncarnationId: String): SyncActorIncarnationEntity?

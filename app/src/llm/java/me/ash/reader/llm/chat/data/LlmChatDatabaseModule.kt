@@ -9,10 +9,12 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import dagger.multibindings.IntoSet
 import javax.inject.Singleton
 import me.ash.reader.infrastructure.sync.core.MIGRATION_CHAT_17_18
 import me.ash.reader.infrastructure.sync.core.MIGRATION_CHAT_18_19
 import me.ash.reader.infrastructure.sync.core.MIGRATION_CHAT_19_20
+import me.ash.reader.infrastructure.sync.core.SyncOutboxDao
 
 @Module
 @InstallIn(SingletonComponent::class)
@@ -418,6 +420,11 @@ object LlmChatDatabaseModule {
             MIGRATION_CHAT_21_22,
             MIGRATION_CHAT_22_23,
         ).build()
+
+    /** AI_HISTORY 由 Chat 单独分配 Dot，检查回退时必须读取同一个写者。 */
+    @Provides
+    @IntoSet
+    fun provideChatWriters(database: LlmChatDatabase): SyncOutboxDao = database.syncOutboxDao()
 
     /** 向业务层提供 Chat DAO 单例。 */
     @Provides
