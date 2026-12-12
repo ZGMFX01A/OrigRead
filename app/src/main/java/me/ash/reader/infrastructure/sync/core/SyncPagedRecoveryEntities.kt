@@ -55,8 +55,7 @@ class SyncPagedRecoveryEntities @Inject constructor(private val store: SyncPaged
         for (identity in identities) {
             val key = kotlinx.serialization.json.buildJsonObject { put("type", identity.type); put("id", identity.id) }.toString()
             val record = store.prepareRecord(index.workId, identity.lane, mergeEntity(index, identity))
-            val size = record.columns.last().toString().toByteArray(Charsets.UTF_8).size.toLong() +
-                (record.source.encoded?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L)
+            val size = record.storageBytes()
             if (pending.isNotEmpty() && (pending.size == IDENTITY_BATCH_ROWS || bytes + size > ENTITY_BATCH_BYTES)) flush()
             pending.add(Output(record, key, size)); bytes += size
             if (bytes >= ENTITY_BATCH_BYTES) flush()

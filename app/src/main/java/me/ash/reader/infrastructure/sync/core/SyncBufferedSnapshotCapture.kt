@@ -5,10 +5,10 @@ internal class SyncBufferedSnapshotCapture(private val store: SyncPagedSnapshotS
     private val pending = mutableListOf<SyncSnapshotRecordPersistence.Prepared>()
     private val pendingRecords = mutableMapOf<String, SyncSnapshotRecordPersistence.Prepared>()
     private var bytes = 0L
+    private var frozen = false
 
     /** CAPTURING 的编码发生在公共 cut 屏障外；FROZEN 只使用实际提交索引。 */
     override fun captureRecord(snapshotBundleId: String, lane: String, record: SyncSnapshotRecord): Boolean {
-        check(store.find(snapshotBundleId)?.state == "CAPTURING") { "SNAPSHOT_CONFLICT: capture requires private staging" }
         return enqueue(SyncSnapshotRecordPersistence.Capture(snapshotBundleId, lane, record, frozen = true))
     }
 
@@ -18,21 +18,31 @@ internal class SyncBufferedSnapshotCapture(private val store: SyncPagedSnapshotS
 
     /** 私有空摘要核对实际内容，正式输出比较完整承诺，再进入有界准备队列。 */
     private fun enqueue(input: SyncSnapshotRecordPersistence.Capture): Boolean {
+        beginBatch(input)
         val prepared = store.prepareCapture(input)
         val identity = recordIdentity(input.lane, input.record)
-        val old = pendingRecords[identity]
-        if (old != null) {
-            val equal = if (input.frozen) sameCapturedRecord(old.columns.last().toString(), prepared.columns.last().toString())
-                else old.hash == prepared.hash
-            check(equal && old.source.key == prepared.source.key) { "SNAPSHOT_CORRUPTED: conflicting buffered record" }
-            return false
-        }
-        if (store.duplicateCapture(prepared)) return false
-        val size = prepared.columns.last().toString().toByteArray(Charsets.UTF_8).size.toLong() +
-            (prepared.source.encoded?.toByteArray(Charsets.UTF_8)?.size ?: 0)
+        if (alreadyQueued(identity, prepared)) return false
+        // 正式页面在落盘前依赖插入结果计数。私有捕获只冻结事实，在提交时核对数据库与批内重复即可。
+        if (!input.frozen && store.duplicateCapture(prepared)) return false
+        val size = prepared.storageBytes()
         if (pending.isNotEmpty() && (pending.size == BATCH_ROWS || bytes + size > BATCH_BYTES)) flush()
         pending.add(prepared); pendingRecords[identity] = prepared; bytes += size
         if (bytes >= BATCH_BYTES) flush()
+        return true
+    }
+
+    /** 保持单一 bundle 与阶段，批内业务键才能用作唯一性依据。 */
+    private fun beginBatch(input: SyncSnapshotRecordPersistence.Capture) {
+        if (pending.isNotEmpty() && (pending.first().bundle != input.bundle || frozen != input.frozen)) flush()
+        frozen = input.frozen
+    }
+
+    /** 同一个批内键必须同时匹配正文承诺和签名来源，私有记录尚无摘要时比较规范内容。 */
+    private fun alreadyQueued(identity: String, prepared: SyncSnapshotRecordPersistence.Prepared): Boolean {
+        val old = pendingRecords[identity] ?: return false
+        val equal = if (frozen) sameCapturedRecord(old.columns.last().toString(), prepared.columns.last().toString())
+            else old.hash == prepared.hash
+        check(equal && old.source.key == prepared.source.key) { "SNAPSHOT_CORRUPTED: conflicting buffered record" }
         return true
     }
 
@@ -40,7 +50,11 @@ internal class SyncBufferedSnapshotCapture(private val store: SyncPagedSnapshotS
     fun flush() {
         if (pending.isEmpty()) return
         val last = pending.last()
-        SyncSnapshotBatchProgress(store.database).commit(SyncSnapshotBatchProgress.Batch(last.bundle, "capture-records", last.key)) {
+        val batch = SyncSnapshotBatchProgress.Batch(last.bundle, "capture-records", last.key, pending.size.toLong(), bytes)
+        SyncSnapshotBatchProgress(store.database).commit(batch) {
+            if (frozen) check(store.find(last.bundle)?.state == "CAPTURING") {
+                "SNAPSHOT_CONFLICT: capture requires private staging"
+            }
             for (row in pending) { SyncSnapshotCancellation.checkpoint(); store.writePrepared(row) }
         }
         pending.clear(); pendingRecords.clear(); bytes = 0L

@@ -14,7 +14,12 @@ class SyncSnapshotSqlRows @Inject constructor() {
     data class Row(val database: SupportSQLiteDatabase, val table: String, val rowId: Long)
     data class Selection(val database: SupportSQLiteDatabase, val sql: String, val arguments: Array<out Any?> = emptyArray())
     private data class Column(val row: Row, val name: String)
-    private data class Schema(val version: Long, val tables: MutableMap<String, List<String>>)
+    private data class Shape(val table: String, val columns: List<String>?)
+    private data class Projection(val sql: String, val columns: List<String>)
+    private class Schema(val version: Long) {
+        val tables = mutableMapOf<String, List<String>>()
+        val projections = mutableMapOf<Shape, Projection>()
+    }
     private val schemas = WeakHashMap<SupportSQLiteDatabase, Schema>()
 
     /**
@@ -40,19 +45,34 @@ class SyncSnapshotSqlRows @Inject constructor() {
 
     /** 列名来自本地 schema；外部输入不参与 SQL 标识符拼接。 */
     fun readRow(row: Row, selectedColumns: List<String>? = null): JsonObject {
+        val shape = Shape(row.table, selectedColumns)
+        val projection = synchronized(schemas) { schemas[row.database]?.projections?.get(shape) }
+            ?: compile(row, shape)
+        return row.database.query(projection.sql, arrayOf(row.rowId)).use { cursor ->
+            check(cursor.moveToFirst()) { "Snapshot source row disappeared: ${row.table}/${row.rowId}" }
+            JsonObject(buildMap {
+                projection.columns.forEachIndexed { index, name ->
+                    put(name, scalar(cursor, index * COLUMN_PARTS, Column(row, name)))
+                }
+            })
+        }
+    }
+
+    /** 按数据库 schema 和列顺序复用 SQL 形状，绝不跨连接缓存行值或 Cursor。 */
+    private fun compile(row: Row, shape: Shape): Projection {
         val table = quotedIdentifier(row.table)
         val available = columns(row)
-        val names = selectedColumns ?: available
+        val names = shape.columns?.toList() ?: available
         check(names.isNotEmpty()) { "Snapshot source table is missing: ${row.table}" }
         check(names.all { it in available }) { "Snapshot source projection has unknown columns: ${row.table}" }
-        val projection = names.joinToString(",") { name ->
+        val select = names.joinToString(",") { name ->
             val identifier = quotedIdentifier(name)
             "typeof($identifier),CASE WHEN typeof($identifier)='text' THEN substr(CAST($identifier AS BLOB),1,$SCALAR_TEXT_BYTES) ELSE $identifier END,length(CAST($identifier AS BLOB))"
         }
-        return row.database.query("SELECT $projection FROM $table WHERE rowid=?", arrayOf(row.rowId)).use { cursor ->
-            check(cursor.moveToFirst()) { "Snapshot source row disappeared: ${row.table}/${row.rowId}" }
-            JsonObject(names.mapIndexed { index, name -> name to scalar(cursor, index * COLUMN_PARTS, Column(row, name)) }.toMap())
-        }
+        val projection = Projection("SELECT $select FROM $table WHERE rowid=?", names)
+        val immutable = if (shape.columns == null) shape else Shape(shape.table, names)
+        synchronized(schemas) { schemas[row.database]?.projections?.put(immutable, projection) }
+        return projection
     }
 
     /** schema_version 改变时清空列缓存；固定 schema 的整批行只查询一次表结构。 */
@@ -61,7 +81,7 @@ class SyncSnapshotSqlRows @Inject constructor() {
         val names = row.database.query("PRAGMA table_info(${quotedIdentifier(row.table)})").use { cursor ->
             buildList { while (cursor.moveToNext()) add(cursor.getString(cursor.getColumnIndexOrThrow("name"))) }
         }
-        synchronized(schemas) { schemas.getOrPut(row.database) { Schema(0L, mutableMapOf()) }.tables[row.table] = names }
+        synchronized(schemas) { schemas.getOrPut(row.database) { Schema(0L) }.tables[row.table] = names }
         return names
     }
 
@@ -69,7 +89,7 @@ class SyncSnapshotSqlRows @Inject constructor() {
     fun refreshSchema(database: SupportSQLiteDatabase) {
         val version = database.query("PRAGMA schema_version").use { it.moveToFirst(); it.getLong(0) }
         synchronized(schemas) {
-            if (schemas[database]?.version != version) schemas[database] = Schema(version, mutableMapOf())
+            if (schemas[database]?.version != version) schemas[database] = Schema(version)
         }
     }
 
@@ -104,11 +124,13 @@ class SyncSnapshotSqlRows @Inject constructor() {
 
     /** 仅允许本地表/列名的普通标识符，值始终通过参数绑定。 */
     private fun quotedIdentifier(value: String): String {
-        require(value.matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))) { "Invalid local Snapshot SQL identifier" }
+        require(value.matches(IDENTIFIER)) { "Invalid local Snapshot SQL identifier" }
         return "\"$value\""
     }
 
     companion object {
+        /** 限定主库 schema 中可引用的简单表名和字段名。 */
+        private val IDENTIFIER = Regex("[A-Za-z_][A-Za-z0-9_]*")
         /** 在行号读取和消费阶段按批检查取消。 */
         private const val ROW_ID_BATCH = 256
         /** 每列只预读 2 KiB，超长正文继续走原有无总量截断的 UTF-8 分块读取器。 */

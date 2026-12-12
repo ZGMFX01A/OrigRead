@@ -23,7 +23,7 @@ class SyncPagedSnapshotCapture @Inject constructor(
     @Inject lateinit var aliases: AndroidSyncAliasResolver
     @Inject lateinit var feedConfigs: SyncPagedFeedConfig
     @Inject lateinit var operationEvidence: SyncPagedOperationEvidence
-    @Inject lateinit var rollbackCandidate: SyncSnapshotRollbackCandidate
+    @Inject lateinit var history: SyncFrozenFieldHistory
     data class Context(val cut: SyncGenesisCut, val writer: SyncSnapshotPageWriter)
     data class Entity(val context: Context, val lane: String, val entity: SyncGenesisProjectionEntity)
 
@@ -48,57 +48,50 @@ class SyncPagedSnapshotCapture @Inject constructor(
             put("entityType", entity.entityType); put("entitySyncId", entity.entitySyncId)
             put("generation", entity.generation); put("fields", fields)
         })
+        val scope = SyncFrozenFieldHistory.Scope(database.openHelper.writableDatabase, input.context.cut.syncSpaceId, entity)
+        val keys = fields.keys.mapTo(mutableSetOf()) { register(entity.entityType, it) }
+        val snapshot = history.snapshot(scope, keys)
         for ((sourceField, value) in fields) {
             if (entity.entityType == "article" && sourceField == "fullContentHash" && value == JsonNull) continue
-            // 正文 hash 的 ENTITY 名称与实际字段寄存器名称遵循既有跨端协议。
-            val field = if (entity.entityType == "article" && sourceField == "fullContentHash") SYNC_ARTICLE_FULL_CONTENT_FIELD else sourceField
-            val persisted = currentVersion(input, field)
-            val canonical = SyncOperationCanonicalizer.canonicalJson(value.toString())
-            val existing = persisted?.takeIf { it.getValue("entityGeneration").jsonPrimitive.long == entity.generation &&
-                SyncOperationCanonicalizer.canonicalJson(it.getValue("valueJson").jsonPrimitive.content) == canonical }
-                ?.takeIf { SyncVersionToken.source(it.getValue("versionToken").jsonPrimitive.content) == SyncVersionSource.GENESIS ||
-                    (it["causalContextJson"] != JsonNull && it["logicalClock"] != JsonNull) }
-            val version = existing ?: buildJsonObject {
-                put("entityType", entity.entityType); put("entitySyncId", entity.entitySyncId)
-                put("entityGeneration", entity.generation); put("fieldId", field); put("valueJson", canonical)
-                put("versionToken", SyncVersionToken.genesis(input.context.cut.genesisBaselineId, input.lane, entity.entitySyncId, field))
-                put("causalContextJson", JsonNull); put("logicalClock", JsonNull)
-            }
-            appendVersion(input.context, input.lane, version)
+            val field = register(entity.entityType, sourceField)
+            val version = winner(input, Field(field, SyncOperationCanonicalizer.canonicalJson(value.toString())), snapshot.current(field))
+            appendVersion(input, snapshot, version)
         }
-        appendCandidates(input)
+        history.candidates(scope) { appendVersion(input, snapshot, it) }
     }
 
-    /** 原生列分段读取，单条巨大 valueJson 也不要求 Room CursorWindow 容纳整个字段。 */
-    private suspend fun currentVersion(input: Entity, field: String): JsonObject? {
-        val sql = database.openHelper.writableDatabase
-        var result: JsonObject? = null
-        rows.forEachRowId(SyncSnapshotSqlRows.Selection(sql,
-            "SELECT rowid FROM sync_field_version WHERE syncSpaceId=? AND entityType=? AND entitySyncId=? AND fieldId=?",
-            arrayOf(input.context.cut.syncSpaceId, input.entity.entityType, input.entity.entitySyncId, field))) { id ->
-            result = rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_version", id))
-        }
-        return result
-    }
+    private data class Field(val id: String, val canonical: String)
 
-    /** 只查询当前实体代次的已生效候选，避免全库候选列表与每实体反复过滤。 */
-    private suspend fun appendCandidates(input: Entity) {
-        val sql = database.openHelper.writableDatabase
-        val query = """SELECT c.rowid FROM sync_field_candidate c
-            WHERE c.syncSpaceId=? AND c.entityType=? AND c.entitySyncId=? AND c.entityGeneration=?
-            AND (c.sourceOperationId IS NULL OR NOT EXISTS (
-              SELECT 1 FROM sync_inbox_operation i WHERE i.operationId=c.sourceOperationId AND i.state<>'APPLIED'))
-            ORDER BY c.fieldId,c.versionToken"""
-        rows.forEachRowId(SyncSnapshotSqlRows.Selection(sql, query, arrayOf(input.context.cut.syncSpaceId,
-            input.entity.entityType, input.entity.entitySyncId, input.entity.generation))) { id ->
-            appendVersion(input.context, input.lane, rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_candidate", id)))
+    /** 正文 hash 的 ENTITY 名称与实际字段寄存器名称遵循既有跨端协议。 */
+    private fun register(type: String, name: String): String =
+        if (type == "article" && name == "fullContentHash") SYNC_ARTICLE_FULL_CONTENT_FIELD else name
+
+    /** 只有同代次、同规范值且因果证据齐备的寄存器才能复用原版本，否则由此次 Genesis 声明。 */
+    private fun winner(input: Entity, field: Field, persisted: JsonObject?): JsonObject {
+        val entity = input.entity
+        val existing = persisted?.takeIf {
+            SyncOperationCanonicalizer.canonicalJson(it.getValue("valueJson").jsonPrimitive.content) == field.canonical
+        }?.takeIf {
+            SyncVersionToken.source(it.getValue("versionToken").jsonPrimitive.content) == SyncVersionSource.GENESIS ||
+                (it["causalContextJson"] != JsonNull && it["logicalClock"] != JsonNull)
+        }
+        return existing ?: buildJsonObject {
+            put("entityType", entity.entityType); put("entitySyncId", entity.entitySyncId)
+            put("entityGeneration", entity.generation); put("fieldId", field.id); put("valueJson", field.canonical)
+            put("versionToken", SyncVersionToken.genesis(input.context.cut.genesisBaselineId, input.lane, entity.entitySyncId, field.id))
+            put("causalContextJson", JsonNull); put("logicalClock", JsonNull)
         }
     }
 
     /** 剔除本地存储字段后生成共享 FV；历史 Genesis 基线也必须进入因果观察索引。 */
-    private suspend fun appendVersion(context: Context, lane: String, value: JsonObject) {
-        val predecessor = rollbackCandidate.capture(SyncSnapshotRollbackCandidate.Input(context.cut.syncSpaceId, lane, value))
-        if (predecessor != null) {
+    private suspend fun appendVersion(input: Entity, snapshot: SyncFrozenFieldHistory.Snapshot, value: JsonObject) {
+        val (context, lane) = input
+        val prior = snapshot.takePrior(value.getValue("fieldId").jsonPrimitive.content)
+        if (prior != null) {
+            val predecessor = SyncSnapshotRollbackCandidate.capture(
+                SyncSnapshotRollbackCandidate.Input(context.cut.syncSpaceId, lane, value),
+                prior.getValue("valueJson").jsonPrimitive.content,
+            )
             context.writer.append(lane, "FIELD_VERSION", predecessor)
             context.writer.append(lane, "GENESIS", buildJsonObject { put("genesisBaselineId", predecessor.getValue("versionToken").jsonPrimitive.content.split('|')[1]) })
         }
@@ -117,7 +110,7 @@ class SyncPagedSnapshotCapture @Inject constructor(
         }
         val evidence = if (context.writer.deferred) emptyMap() else operationEvidence.capture(context.cut.syncSpaceId, value)
         context.writer.append(lane, "FIELD_VERSION", JsonObject(commitment + evidence))
-        if (SyncVersionToken.source(token) == SyncVersionSource.GENESIS) {
+        if (genesis) {
             context.writer.append(lane, "GENESIS", buildJsonObject { put("genesisBaselineId", token.split('|')[1]) })
         }
     }

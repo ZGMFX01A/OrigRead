@@ -14,7 +14,11 @@ internal class SyncSnapshotRecordPersistence(private val input: Dependencies) {
     private val sources get() = input.sources
     data class Prepared(val bundle: String, val lane: String, val kind: String, val key: String,
         val hash: String, val columns: List<Any?>, val source: SyncSnapshotSourcePool.Prepared,
-        val facts: SyncSnapshotDerivedFacts.Prepared)
+        val facts: SyncSnapshotDerivedFacts.Prepared) {
+        /** 写批次同时承载紧凑记录与可选的原始签名，预算以两者实际 UTF-8 字节为准。 */
+        fun storageBytes(): Long = columns.last().toString().toByteArray(Charsets.UTF_8).size.toLong() +
+            (source.encoded?.toByteArray(Charsets.UTF_8)?.size ?: 0)
+    }
     data class Capture(val bundle: String, val lane: String, val record: SyncSnapshotRecord, val frozen: Boolean = false)
     /** Recovery 未发布索引可补齐原签名；网络不可变页仍走严格 writeRecord。 */
     fun mergeFieldRecord(snapshotBundleId: String, lane: String, record: SyncSnapshotRecord) {
