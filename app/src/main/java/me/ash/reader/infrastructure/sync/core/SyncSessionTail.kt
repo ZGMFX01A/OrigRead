@@ -7,6 +7,8 @@ internal class SyncSessionTail(
     private val inbox: SyncSessionInbox,
 ) {
     private var installed: String? = null
+    // 已有待激活回执时，未见的 Genesis 留给下一轮按当时的签名视图判断。
+    private var observationPending = false
 
     /** 其他业务处理前先恢复上轮投影断点。 */
     suspend fun resume(capture: SyncLocalCapture) {
@@ -14,10 +16,15 @@ internal class SyncSessionTail(
     }
 
     /** 初始合并与历史恢复共用本机安装槽，后一次成功安装取代之前的目标。 */
-    suspend fun observe(paged: SyncPagedExchange, push: SyncLogPush) {
-        val merged = paged.observe() ?: return
-        installed = merged
-        push.refresh()
+    suspend fun observe(paged: SyncPagedExchange, logs: SyncSessionLogs) {
+        val result = paged.observe {
+            // 安装排队期间对端可能已推进，只有当前范围的日志全部收到且无待应用项才能先激活。
+            logs.push.refresh()
+            inbox.tailProblem(peer, logs.view) == null
+        } ?: return
+        installed = result.staged ?: return
+        observationPending = result.mergeRequired
+        if (!observationPending) logs.push.refresh()
     }
 
     /** 基线缺失先安装，普通历史回退先反向补日志；两条路径都不能遗漏本机 preview。 */
@@ -35,10 +42,12 @@ internal class SyncSessionTail(
     }
 
     /** 只有全部尾部已接收、已应用且未用尽预算，才能将 STAGING 绑定切回 ACTIVE。 */
-    suspend fun activate(view: SyncRemoteWindow, moreWork: Boolean) {
+    suspend fun activate(view: SyncRemoteWindow, progress: SyncSessionProgressLog) {
         val id = installed ?: return
-        if (moreWork) return
-        inbox.requireTail(peer, view)
+        if (progress.moreWork) return
+        inbox.tailProblem(peer, view)?.let { error(it) }
         snapshots.activate(peer, view, id)
+        // 本机尾部已落地，不代表未见域完成。使用现有续跑信号，不延时猜测下一次安装。
+        if (observationPending) progress.deferRemainder()
     }
 }

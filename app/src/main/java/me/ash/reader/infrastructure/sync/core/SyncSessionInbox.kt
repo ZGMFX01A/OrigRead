@@ -46,15 +46,16 @@ class SyncSessionInbox @Inject constructor(
         return if (paused.isEmpty()) dao.listPending(space, limit) else dao.listPendingAllowed(space, paused, limit)
     }
 
-    /** 不能只看收到的前缀；仍有依赖未应用时绑定须保持 STAGING。 */
-    internal suspend fun requireTail(peer: SyncSessionPeer, view: SyncRemoteWindow) {
-        check(pending(peer.space, view.paused, TAIL_PROBE).isEmpty()) {
-            "REBASE_UNSAFE: Snapshot Tail still contains deferred operations"
+    /** 观察决策和激活前共用同一判据。查询失败直接传播，缺依赖和未收齐分别给出原因。 */
+    internal suspend fun tailProblem(peer: SyncSessionPeer, view: SyncRemoteWindow): String? {
+        if (pending(peer.space, view.paused, TAIL_PROBE).isNotEmpty()) {
+            return "REBASE_UNSAFE: Snapshot Tail still contains deferred operations"
         }
         val received = remote.coverage(peer.space).received
-        check(coverageDominates(received, view.scoped(view.coverage.retained))) {
-            "REBASE_UNSAFE: Snapshot Tail replay is incomplete"
+        if (!coverageDominates(received, view.scoped(view.coverage.retained))) {
+            return "REBASE_UNSAFE: Snapshot Tail replay is incomplete"
         }
+        return null
     }
 
     companion object {

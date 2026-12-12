@@ -109,7 +109,9 @@ class SyncPagedSessionRecoveryTest {
         whenever(f.paged.owners.afterPending<SyncPagedSessionSnapshots.Observation>(eq("space"), any()))
             .doSuspendableAnswer { it.getArgument<suspend () -> SyncPagedSessionSnapshots.Observation>(1).invoke() }
         val target = f.preview.copy(coverage = mapOf(f.lane to emptyMap()))
-        assertTrue(f.paged.observe(f.context, 1, target).mergeRequired)
+        val pending = f.paged.observe(f.context, 1, target)
+        assertTrue(pending.mergeRequired)
+        assertEquals("installed-full", pending.staged)
         published = published + (f.lane to listOf("shared"))
         val observed = f.paged.observe(f.context, 1, target)
         assertFalse(observed.mergeRequired)

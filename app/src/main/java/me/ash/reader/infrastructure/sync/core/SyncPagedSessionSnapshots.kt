@@ -129,11 +129,11 @@ class SyncPagedSessionSnapshots @Inject constructor(
             check(binding.lifecycleState != SyncSpaceLifecycleState.REBASE_PREPARE.name) {
                 "SNAPSHOT_JOB_CONFLICT: incomplete installation must resume before observing Genesis"
             }
-            if (hasUnobservedGenesis(target)) return@afterPending Observation(mergeRequired = true)
             val staged = if (binding.lifecycleState == SyncSpaceLifecycleState.STAGING.name) {
                 SyncSnapshotInstallJournal.read(database, target.syncSpaceId)?.targetSnapshotBundleId
             } else null
-            Observation(mergeRequired = false, staged = staged)
+            // CORE 已到而 FULL 尚未入队时，忠实保留未见域，不能用 CORE 回执推断已观察全部域。
+            Observation(mergeRequired = hasUnobservedGenesis(target), staged = staged)
         }
 
     /** Genesis 可以具有零前缀，是否已经观察必须读取轻量基线身份。 */

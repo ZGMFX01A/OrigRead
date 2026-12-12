@@ -103,11 +103,13 @@ internal class SyncPagedExchange(
     class Input(val peer: SyncSessionPeer, val links: SyncSessionSnapshots.Links, val lanes: Set<String>)
 
     /** 零前缀不能证明已观察过 Genesis，首次发现时要合并并回送完整视图。 */
-    suspend fun observe(): String? {
+    suspend fun observe(canFinishTail: suspend () -> Boolean): SyncPagedSessionSnapshots.Observation? {
         val initial = paged.latest(context, input.lanes) ?: return null
         val result = paged.observe(context, input.peer.account, initial)
-        // 返回并发安装的本机 journal，让调用方刷新向量并完成 tail；强制基线和历史回退不走此路径。
-        return if (result.mergeRequired) merge(initial) else result.staged
+        if (!result.mergeRequired) return result
+        // 未见基线可能正是待应用聊天日志所缺的父实体。有缺口时立刻合并，不依赖后续 FULL 投递。
+        if (result.staged != null && canFinishTail()) return result
+        return SyncPagedSessionSnapshots.Observation(mergeRequired = false, staged = merge(initial))
     }
 
     /** 远端不存在对应目标时恢复本机历史，仍需本机尾部激活。 */

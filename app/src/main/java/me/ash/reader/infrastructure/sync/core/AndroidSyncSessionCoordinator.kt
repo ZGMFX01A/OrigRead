@@ -76,10 +76,10 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         val paged = exchange as? SyncPagedExchange
         return withSyncRelease({ paged?.release() }) {
             logs.push.push()
-            if (paged != null) tail.observe(paged, logs.push)
+            if (paged != null) tail.observe(paged, logs)
             logs.pull.pull { baseline -> tail.recover(baseline, exchange, logs) }
             logs.pull.apply()
-            tail.activate(view, progress.moreWork)
+            tail.activate(view, progress)
 
             val publication = SyncStableMaintenance.Publication(auth = auth, exchange = exchange, push = logs.push, progress = progress) {
                 operations.flushUploads(auth)

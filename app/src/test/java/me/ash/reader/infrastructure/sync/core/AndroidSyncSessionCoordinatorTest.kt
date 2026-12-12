@@ -266,6 +266,76 @@ class AndroidSyncSessionCoordinatorTest {
         }
     }
 
+    /** 模拟 CORE 已安装而 FULL 从未送达；只能靠本次合并补齐远端会话基线。 */
+    private suspend fun Fixture.offerUnseenChat(onInstall: () -> Unit) {
+        lan()
+        val target: SyncPagedSnapshotManifest = mock()
+        val merged: SyncPagedSnapshotManifest = mock()
+        whenever(merged.snapshotBundleId).thenReturn("merged")
+        whenever(paged.latest(any(), any())).thenReturn(target)
+        whenever(paged.observe(any(), eq(1), eq(target))).thenReturn(
+            SyncPagedSessionSnapshots.Observation(mergeRequired = true, staged = "core"),
+        )
+        whenever(paged.mergeLocal(any(), any())).thenReturn(merged)
+        whenever(paged.install(any(), any(), eq(merged))).thenAnswer { onInstall(); "merged" }
+        whenever(paged.push(any(), any())).thenReturn("merged")
+    }
+
+    /** 零前缀不代表能激活：已有 FIELD_SET 缺少会话，等待下一轮会反复卡在同一个待办。 */
+    @Test fun missingConversationRequiresMergeBeforeActivation(): Unit = runBlocking {
+        val f = Fixture()
+        var installed = false
+        f.offerUnseenChat { installed = true }
+        val op = f.envelope().copy(replicationLaneId = "AI_HISTORY", entityType = "conversation",
+            entitySyncId = "missing", operationType = "FIELD_SET")
+        val pending = SyncInboxOperationEntity(operationId = op.operationId, syncSpaceId = op.syncSpaceId,
+            actorIncarnationId = op.actorIncarnationId, replicationLaneId = op.replicationLaneId,
+            sequence = op.sequence, state = "PENDING", operationJson = SyncOperationWireCodec.encode(op), receivedAt = 1L)
+        whenever(f.inbox.listPending(eq("space"), any())).thenAnswer { if (installed) emptyList() else listOf(pending) }
+        whenever(f.remote.applyPendingWithBusinessApplier(eq("space"), any(), any(), any())).thenAnswer {
+            SyncApplyResult(emptyList(), if (installed) emptyList() else listOf(op.operationId), emptyList())
+        }
+        assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
+        verify(f.paged).mergeLocal(any(), any())
+        verify(f.installer).activateAfterTail(eq(1), eq("merged"), any(), eq(emptyList()))
+        verify(f.installer, never()).activateAfterTail(eq(1), eq("core"), any(), any())
+    }
+
+    /** 队列为空但刷新后出现了未接收前缀，同样必须合并；安装后才允许读到该覆盖。 */
+    @Test fun refreshedTailGapRequiresMergeWithoutExternalFull(): Unit = runBlocking {
+        val f = Fixture()
+        var installed = false
+        f.offerUnseenChat { installed = true }
+        val history = mapOf("AI_HISTORY" to mapOf("actor" to 1L))
+        val advanced = SyncStateVectorResponse(SyncCoverageVector(retained = history))
+        whenever(f.session.getRemoteStateVector()).thenReturn(SyncStateVectorResponse(), advanced)
+        whenever(f.remote.coverage("space")).thenAnswer {
+            if (installed) SyncCoverageVector(received = history) else SyncCoverageVector()
+        }
+        assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
+        verify(f.paged).mergeLocal(any(), any())
+        verify(f.installer).activateAfterTail(eq(1), eq("merged"), any(), eq(emptyList()))
+    }
+
+    /** 首轮只有 CORE 时先完成它的尾部，未见的 AI 域必须显式续跑；FULL 已到后不再重复捕获。 */
+    @Test fun stagedCoreYieldsToFullWithoutClaimingComplete(): Unit = runBlocking {
+        val f = Fixture()
+        f.lan()
+        val target: SyncPagedSnapshotManifest = mock()
+        whenever(f.paged.latest(any(), any())).thenReturn(target)
+        whenever(f.paged.observe(any(), eq(1), eq(target))).thenReturn(
+            SyncPagedSessionSnapshots.Observation(mergeRequired = true, staged = "core"),
+            SyncPagedSessionSnapshots.Observation(mergeRequired = false, staged = "full"),
+        )
+        val first = f.coordinator.run("space", f.session)
+        assertEquals("MORE_WORK", first.status)
+        verify(f.installer).activateAfterTail(eq(1), eq("core"), any(), eq(emptyList()))
+        val second = f.coordinator.run("space", f.session)
+        assertEquals("COMPLETE", second.status)
+        verify(f.installer).activateAfterTail(eq(1), eq("full"), any(), eq(emptyList()))
+        verify(f.paged, never()).mergeLocal(any(), any())
+    }
+
     /** 没有原 STAGING 记录、远端缺少目标时，本轮恢复产生的 preview 必须激活。 */
     @Test fun missingPagedTargetActivatesLocalPreview(): Unit = runBlocking {
         val f = Fixture()
