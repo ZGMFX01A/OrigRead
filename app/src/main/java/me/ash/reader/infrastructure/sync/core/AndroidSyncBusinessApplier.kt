@@ -1843,18 +1843,7 @@ class AndroidSyncBusinessApplier @Inject constructor(
                 sourceType = resolvedSourceType,
             )
             database.feedDao().updateAll(listOf(updatedFeed))
-            if (mapping != null) {
-                val canonicalKey =
-                    SyncCanonicalIdentity.feedCandidateKey(updatedFeed.sourceType, updatedFeed.url)
-                if (mapping.canonicalKey != canonicalKey) {
-                    database.syncIdentityMappingDao().update(
-                        mapping.copy(
-                            canonicalKey = canonicalKey,
-                            updatedAt = now,
-                        )
-                    )
-                }
-            }
+            // 远端编辑只改业务列，不能用最新 URL 改写已分配的候选身份。
         }
     }
 
@@ -2037,29 +2026,6 @@ class AndroidSyncBusinessApplier @Inject constructor(
                     value,
                     captureBaseline = !createdArticle,
                 )
-            }
-        }
-        if (mapping != null) {
-            boundedArticles.queryById(mapping.localId)?.let { current ->
-                val feedMapping =
-                    database.syncIdentityMappingDao().findByLocalId(
-                        operation.syncSpaceId,
-                        SyncEntityType.FEED.wireName,
-                        current.feed.id,
-                    )
-                val canonicalKey =
-                    SyncCanonicalIdentity.articleCandidateKey(
-                        feedCanonicalKey = feedMapping?.canonicalKey,
-                        articleLink = current.article.link,
-                    )
-                if (mapping.canonicalKey != canonicalKey) {
-                    database.syncIdentityMappingDao().update(
-                        mapping.copy(
-                            canonicalKey = canonicalKey,
-                            updatedAt = System.currentTimeMillis(),
-                        )
-                    )
-                }
             }
         }
     }
@@ -2857,22 +2823,6 @@ class AndroidSyncBusinessApplier @Inject constructor(
                             )
                     }
                 database.articleDao().update(updated)
-                val feedMapping =
-                    database.syncIdentityMappingDao().findByLocalId(
-                        syncSpaceId,
-                        SyncEntityType.FEED.wireName,
-                        updated.feedId,
-                    )
-                val canonicalKey =
-                    SyncCanonicalIdentity.articleCandidateKey(feedMapping?.canonicalKey, updated.link)
-                if (mapping.canonicalKey != canonicalKey) {
-                    database.syncIdentityMappingDao().update(
-                        mapping.copy(
-                            canonicalKey = canonicalKey,
-                            updatedAt = System.currentTimeMillis(),
-                        )
-                    )
-                }
             }
             SyncEntityType.GROUP.wireName -> {
                 if (field == "name") {
@@ -2950,15 +2900,6 @@ class AndroidSyncBusinessApplier @Inject constructor(
                     else -> throw SyncRebaseUnsafeException("REBASE_UNSAFE: unsupported feed rollback field $field")
                 }
                 database.feedDao().updateAll(listOf(updated))
-                val canonicalKey = SyncCanonicalIdentity.feedCandidateKey(updated.sourceType, updated.url)
-                if (mapping.canonicalKey != canonicalKey) {
-                    database.syncIdentityMappingDao().update(
-                        mapping.copy(
-                            canonicalKey = canonicalKey,
-                            updatedAt = System.currentTimeMillis(),
-                        )
-                    )
-                }
             }
             SyncEntityType.FILTER_RULE.wireName -> {
                 if (field == "feedGeneration") return

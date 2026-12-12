@@ -292,7 +292,7 @@ class AndroidSyncBusinessApplierTest {
             val feed = Feed("local-feed-1", "Tech", null, "https://example.com/rss", "local-group-1", 7, false, false, false, SourceType.RSS)
             val newGroup = Group("local-group-2", "New Group", 7)
             `when`(database.syncIdentityMappingDao().findBySyncId("space", "feed", "feed-sync-1"))
-                .thenReturn(SyncIdentityMappingEntity("space", "feed", feed.id, "feed-sync-1", createdAt = 1, updatedAt = 1))
+                .thenReturn(SyncIdentityMappingEntity("space", "feed", feed.id, "feed-sync-1", canonicalKey = "feed:v1:original", createdAt = 1, updatedAt = 1))
             `when`(database.syncIdentityMappingDao().findBySyncId("space", "group", "group-sync-2"))
                 .thenReturn(SyncIdentityMappingEntity("space", "group", newGroup.id, "group-sync-2", createdAt = 1, updatedAt = 1))
             `when`(database.feedDao().queryById(feed.id)).thenReturn(feed)
@@ -307,6 +307,9 @@ class AndroidSyncBusinessApplierTest {
 
             createApplier(database).apply(operation)
             assertEquals("local-group-2", updatedFeeds.single().groupId)
+            // 变更所属分组不得把历史候选键升级成基于当前 URL 的 v2。
+            org.mockito.kotlin.verify(database.syncIdentityMappingDao(), org.mockito.kotlin.never())
+                .update(org.mockito.kotlin.any())
         }
     }
 

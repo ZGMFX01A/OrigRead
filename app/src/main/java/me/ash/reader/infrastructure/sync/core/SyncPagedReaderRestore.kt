@@ -62,10 +62,10 @@ class SyncPagedReaderRestore @Inject constructor(
     private suspend fun article(options: Options) {
         val fields = options.value.getValue("fields").jsonObject
         val parent = identities.parent(SyncPagedEntityIdentity.Parent(options.space, fields, "feed"))
-        val feed = database.feedDao().queryById(parent.localId)
+        database.feedDao().queryById(parent.localId)
             ?: throw SnapshotDependencyMissingError("Snapshot article has no materialized Feed")
         val mapping = identities.materialize(SyncPagedEntityIdentity.Options(options.space, options.value, options.now,
-            canonicalKey = SyncCanonicalIdentity.articleCandidateKey(SyncCanonicalIdentity.feedCandidateKey(feed.sourceType, feed.url), text(fields, "url"))))
+            canonicalKey = SyncCanonicalIdentity.articleCandidateKey(parent.canonicalKey, text(fields, "url"))))
         checkAccount(options, "article", mapping.localId)
         val sql = database.openHelper.writableDatabase
         sql.execSQL("""INSERT OR IGNORE INTO article(id,date,title,rawDescription,shortDescription,link,feedId,accountId,isUnread,isStarred,isReadLater)

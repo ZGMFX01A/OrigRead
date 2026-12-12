@@ -745,20 +745,13 @@ class AndroidSnapshotInstallService @Inject constructor(
 
                 val localFeedId = when {
                     existingMapping != null -> {
-                        if (existingMapping.canonicalKey != canonicalFeedKey) {
-                            database.syncIdentityMappingDao().update(
-                                existingMapping.copy(
-                                    canonicalKey = canonicalFeedKey,
-                                    updatedAt = now,
-                                )
-                            )
-                        }
                         val existingFeed = database.feedDao().queryById(existingMapping.localId)
                         if (existingFeed != null) {
                             database.feedDao().updateAll(
                                 listOf(
                                     existingFeed.copy(
                                         name = feedSnapshot.name,
+                                        url = feedSnapshot.url,
                                         icon = feedSnapshot.icon ?: existingFeed.icon,
                                         groupId = targetLocalGroupId,
                                         isNotification = feedSnapshot.isNotification,
@@ -887,17 +880,13 @@ class AndroidSnapshotInstallService @Inject constructor(
                         "Article ${articleSnapshot.syncId} omits feedGeneration for revived feed ${articleSnapshot.feedSyncId}"
                     )
                 }
-                val targetFeed =
-                    database.feedDao().queryById(targetLocalFeedId)
+                database.feedDao().queryById(targetLocalFeedId)
                         ?: throw SnapshotDependencyMissingError(
                             "Article ${articleSnapshot.syncId} missing local feed ${articleSnapshot.feedSyncId}",
                         )
                 val canonicalArticleKey =
                     SyncCanonicalIdentity.articleCandidateKey(
-                        SyncCanonicalIdentity.feedCandidateKey(
-                            targetFeed.sourceType,
-                            targetFeed.url,
-                        ),
+                        parentFeedMapping.canonicalKey,
                         articleSnapshot.link,
                     )
 
@@ -918,14 +907,6 @@ class AndroidSnapshotInstallService @Inject constructor(
                     }
                 }
                 val localArticleId = if (existingMapping != null) {
-                    if (existingMapping.canonicalKey != canonicalArticleKey) {
-                        database.syncIdentityMappingDao().update(
-                            existingMapping.copy(
-                                canonicalKey = canonicalArticleKey,
-                                updatedAt = now,
-                            )
-                        )
-                    }
                     val existing = database.articleDao().queryById(existingMapping.localId)
                     if (existing != null) {
                         database.articleDao().update(

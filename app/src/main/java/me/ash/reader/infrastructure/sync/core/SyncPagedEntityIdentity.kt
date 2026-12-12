@@ -38,7 +38,8 @@ class SyncPagedEntityIdentity @Inject constructor(private val database: AndroidD
         }
         val mapping = SyncIdentityMappingEntity(syncSpaceId = options.space, entityType = type,
             localId = existing?.localId ?: options.localId ?: UUID.randomUUID().toString(), syncId = id,
-            canonicalKey = options.canonicalKey ?: existing?.canonicalKey,
+            // 快照覆盖业务字段而非身份；已映射的弱身份即使为 null 也保持不变。
+            canonicalKey = if (existing == null) options.canonicalKey else existing.canonicalKey,
             generation = options.value.getValue("generation").jsonPrimitive.long,
             createdAt = existing?.createdAt ?: options.now, updatedAt = options.now)
         if (existing == null) database.syncIdentityMappingDao().insert(mapping) else database.syncIdentityMappingDao().update(mapping)
