@@ -107,6 +107,17 @@ class AndroidSyncSessionCoordinatorTest {
         }
     }
 
+    /** 进度消费者失败必须停止协议，不能继续协商并最终报告成功。 */
+    @Test fun progressFailureStopsBeforeNegotiation(): Unit = runBlocking {
+        val f = Fixture()
+        val failure = IllegalStateException("progress failed")
+        val thrown = runCatching {
+            f.coordinator.run("space", f.session, onProgress = { throw failure })
+        }.exceptionOrNull()
+        assertSame(failure, thrown)
+        verify(f.session, never()).negotiateProtocolAndCapabilities()
+    }
+
     @Test fun pendingInboxIsRetriedEvenWithoutNetworkChanges(): Unit = runBlocking {
         val f = Fixture()
         f.coordinator.run("space", f.session)

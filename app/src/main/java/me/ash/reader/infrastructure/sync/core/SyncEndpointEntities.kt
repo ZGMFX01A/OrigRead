@@ -25,6 +25,10 @@ data class SyncEndpointEntity(
 
 @Dao
 interface SyncEndpointDao {
+    /** 排队后按端点主键复核启用状态和地址，不重复扫描完整端点表。 */
+    @Query("SELECT * FROM sync_endpoint WHERE endpointId = :endpointId AND enabled = 1")
+    suspend fun findEnabled(endpointId: String): SyncEndpointEntity?
+
     @Query("SELECT * FROM sync_endpoint ORDER BY updatedAt DESC, endpointId ASC")
     suspend fun listAll(): List<SyncEndpointEntity>
 

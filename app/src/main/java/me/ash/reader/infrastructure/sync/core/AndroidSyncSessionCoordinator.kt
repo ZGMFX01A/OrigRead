@@ -3,8 +3,6 @@ package me.ash.reader.infrastructure.sync.core
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.decodeFromString
 import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.infrastructure.db.AndroidDatabase
@@ -49,7 +47,6 @@ class AndroidSyncSessionCoordinator @Inject constructor(
 ) {
     @Inject lateinit var pagedSnapshots: SyncPagedSessionSnapshots
     private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val peerSessions = SyncPeerSessions()
     companion object {
         /** 单次会话只推进有限批次，正常积压通过 MORE_WORK 留给下一轮，不进入失败退避。 */
         private const val MAX_SESSION_BATCHES = 20
@@ -82,16 +79,10 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         allowStableGc: Boolean = false,
         automaticMaintenance: Boolean = false,
         onProgress: suspend (SyncSessionProgress) -> Unit = {},
-    ): AndroidSyncSessionRunResult = peerSessions.run("$syncSpaceId:${endpointId ?: session.hashCode()}") {
+    ): AndroidSyncSessionRunResult {
+        // 端点准入由出站执行者持有，协议只拥有其消费租约，不再重复获取同一把锁。
         var snapshotConsumption: SyncPagedSessionSnapshots.Context? = null
-        try {
-        suspend fun report(progress: SyncSessionProgress) {
-            try {
-                onProgress(progress)
-            } catch (_: Throwable) {
-                // Progress/history is diagnostic state and must never break the Sync Core run.
-            }
-        }
+        return withSyncRelease({ snapshotConsumption?.let { pagedSnapshots.release(it) } }) {
         require(syncSpaceId.isNotBlank()) { "Sync Space ID must not be blank" }
         require(maxOperations > 0) { "maxOperations must be positive" }
         val localBinding =
@@ -114,7 +105,7 @@ class AndroidSyncSessionCoordinator @Inject constructor(
             }
         }
 
-        report(SyncSessionProgress(stage = "NEGOTIATING"))
+        onProgress(SyncSessionProgress(stage = "NEGOTIATING"))
         val negotiation = session.negotiateProtocolAndCapabilities()
         check(negotiation.syncSpaceId == syncSpaceId) { "Sync session negotiated a different Sync Space" }
         val localDeviceId =
@@ -157,7 +148,7 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         val effectiveMaxOperations = minOf(maxOperations, negotiation.capabilities.maxOperationBatch)
         val effectiveBlobChunkBytes =
             minOf(1_048_576, negotiation.capabilities.maxBlobChunkBytes)
-        report(
+        onProgress(
             SyncSessionProgress(
                 stage = "AUTHORIZING",
                 remoteDeviceId = negotiation.remoteDeviceId,
@@ -240,7 +231,7 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         var blobBytesReceived = 0L
 
         suspend fun reportStage(stage: String) {
-            report(
+            onProgress(
                 SyncSessionProgress(
                     stage = stage,
                     remoteDeviceId = negotiation.remoteDeviceId,
@@ -1415,8 +1406,6 @@ class AndroidSyncSessionCoordinator @Inject constructor(
             blobBytesSent = blobBytesSent,
             blobBytesReceived = blobBytesReceived,
         )
-        } finally {
-            snapshotConsumption?.let { pagedSnapshots.release(it) }
         }
     }
 

@@ -2,6 +2,11 @@ package me.ash.reader.infrastructure.sync.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import me.ash.reader.domain.service.AccountService
 import me.ash.reader.infrastructure.db.AndroidDatabase
@@ -15,6 +20,7 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.whenever
 
@@ -93,6 +99,27 @@ class AndroidSyncManagerTest {
         }
     }
 
+    /** 首轮未完成时再次手动触发，第二次必须返回自己的执行结果。 */
+    @Test
+    fun concurrentManualSyncReturnsTheActualSecondResult(): Unit = runBlocking {
+        val finishFirst = CompletableDeferred<Unit>()
+        val firstResult = AndroidSyncRunSummary(1, 1, emptyList())
+        val secondResult = AndroidSyncRunSummary(1, 0, listOf("offline"))
+        var calls = 0
+        whenever(registry.syncAll(any(), any())).doSuspendableAnswer {
+            if (++calls == 1) {
+                finishFirst.await()
+                firstResult
+            } else secondResult
+        }
+        val first = async(start = CoroutineStart.UNDISPATCHED) { syncManager.syncNow() }
+        val second = async(start = CoroutineStart.UNDISPATCHED) { syncManager.syncNow() }
+        finishFirst.complete(Unit)
+        assertEquals(firstResult, first.await())
+        assertEquals(secondResult, second.await())
+        assertFalse(syncManager.syncState.value.isSyncing)
+    }
+
     @Test
     fun `endpoint management delegates to registry`() {
         runBlocking {
@@ -120,39 +147,7 @@ class AndroidSyncManagerTest {
     @Test
     fun `setLanSyncEnabled toggles listener and advertisement`() {
         runBlocking {
-            val advMock = mock(AndroidNsdAdvertisementProvider::class.java)
-            `when`(runtimeDao.findDeviceIdentity()).thenReturn(
-                SyncDeviceIdentityEntity(
-                    deviceId = "dev-lan-test",
-                    witnessId = "witness-lan-test",
-                    createdAt = 1L,
-                    updatedAt = 1L,
-                )
-            )
-            `when`(runtimeDao.findBinding(1)).thenReturn(
-                SyncLocalSpaceBindingEntity(
-                    localAccountId = 1,
-                    syncSpaceId = "space-lan-test",
-                    lifecycleState = "ACTIVE",
-                    createdAt = 1L,
-                    updatedAt = 1L,
-                )
-            )
-            `when`(lanListener.start(0)).thenReturn(8888)
-            whenever(
-                advMock.register(
-                    port = eq(8888),
-                    deviceId = any(),
-                    displayName = any(),
-                    syncSpaceIds = any(),
-                    tls = any(),
-                    fingerprint = anyOrNull(),
-                )
-            ).thenReturn(true)
-            syncManager.advertisementProvider = advMock
-
-            syncManager.setLanSyncEnabled(true).join()
-
+            val advMock = startLan()
             assertTrue(syncManager.syncState.value.isLanEnabled)
             assertEquals(8888, syncManager.syncState.value.lanPort)
 
@@ -163,6 +158,94 @@ class AndroidSyncManagerTest {
             verify(lanListener).stop()
             verify(advMock).unregister()
         }
+    }
+
+    /** 以真实管理器启动重连任务，便于验证切换时对运行者的取消和等待。 */
+    private suspend fun startLan(): AndroidNsdAdvertisementProvider {
+        val advMock = mock(AndroidNsdAdvertisementProvider::class.java)
+        val trusted = mock(SyncTrustedDeviceDao::class.java)
+        whenever(database.syncTrustedDeviceDao()).thenReturn(trusted)
+        whenever(trusted.listBySpace("space-lan-test")).thenReturn(emptyList())
+        `when`(runtimeDao.findDeviceIdentity()).thenReturn(
+            SyncDeviceIdentityEntity(
+                deviceId = "dev-lan-test",
+                witnessId = "witness-lan-test",
+                createdAt = 1L,
+                updatedAt = 1L,
+            )
+        )
+        `when`(runtimeDao.findBinding(1)).thenReturn(
+            SyncLocalSpaceBindingEntity(
+                localAccountId = 1,
+                syncSpaceId = "space-lan-test",
+                lifecycleState = "ACTIVE",
+                createdAt = 1L,
+                updatedAt = 1L,
+            )
+        )
+        `when`(lanListener.start(0)).thenReturn(8888)
+        whenever(
+            advMock.register(
+                port = eq(8888),
+                deviceId = any(),
+                displayName = any(),
+                syncSpaceIds = any(),
+                tls = any(),
+                fingerprint = anyOrNull(),
+            )
+        ).thenReturn(true)
+        syncManager.advertisementProvider = advMock
+
+        syncManager.setLanSyncEnabled(true).join()
+        return advMock
+    }
+
+    /** 关停等待远端时再次开启，必须先释放旧监听，再用新端口落实最后一次意图。 */
+    @Test fun reenableDuringLanPauseWaitsForShutdown(): Unit = runBlocking {
+        val advertisement = startLan()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        whenever(registry.pauseLanSnapshots()).doSuspendableAnswer {
+            entered.complete(Unit)
+            release.await()
+        }
+        val stopping = syncManager.setLanSyncEnabled(false)
+        entered.await()
+        whenever(lanListener.start(0)).thenReturn(9999)
+        val reopening = syncManager.setLanSyncEnabled(true)
+        val queued = !reopening.isCompleted && !syncManager.syncState.value.isLanRequested
+        release.complete(Unit)
+        stopping.join()
+        reopening.join()
+        try {
+            assertTrue(queued)
+            assertTrue(syncManager.syncState.value.isLanRequested)
+            assertTrue(syncManager.syncState.value.isLanEnabled)
+            assertEquals(9999, syncManager.syncState.value.lanPort)
+            verify(advertisement).unregister()
+            verify(lanListener).stop()
+        } finally {
+            syncManager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 已关闭开关后即使等待远程暂停时被取消，仍须停止监听和广播并发布关闭状态。 */
+    @Test fun cancellationDuringLanPauseStillStopsRuntime(): Unit = runBlocking {
+        val advertisement = startLan()
+        assertTrue(syncManager.syncState.value.isLanEnabled)
+        val entered = CompletableDeferred<Unit>()
+        whenever(registry.pauseLanSnapshots()).doSuspendableAnswer {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        val stopping = syncManager.setLanSyncEnabled(false)
+        entered.await()
+        stopping.cancelAndJoin()
+        assertTrue(stopping.isCancelled)
+        verify(advertisement).unregister()
+        verify(lanListener).stop()
+        assertFalse(syncManager.syncState.value.isLanEnabled)
+        assertFalse(syncManager.syncState.value.isLanRequested)
     }
 
     @Test

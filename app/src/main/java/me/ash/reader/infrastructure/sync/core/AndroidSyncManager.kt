@@ -6,9 +6,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
@@ -30,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -159,8 +162,12 @@ class AndroidSyncManager @Inject constructor(
     )
     val syncState: StateFlow<SyncManagerState> = _syncState.asStateFlow()
 
-    private val isSyncingFlag = AtomicBoolean(false)
+    // 只串行更新手动请求计数和界面状态，网络执行权由各端点独立管理。
+    private val manualStateLock = Any()
+    private var manualRequests = 0
     private val lanRequested = AtomicBoolean(initialLanRequested)
+    // 用户意图按调用顺序排队到清理完成；网络变化只取生命周期锁，不等待远端暂停。
+    private val lanIntentMutex = Mutex()
     private val lanLifecycleMutex = Mutex()
     private var lastLanNetworkSignature: String? = null
     private var reconnectJob: Job? = null
@@ -301,29 +308,43 @@ class AndroidSyncManager @Inject constructor(
      *
      * @param enabled true 开启监听与广播；false 停止并释放资源
      */
-    fun setLanSyncEnabled(enabled: Boolean): kotlinx.coroutines.Job = scope.launch {
+    fun setLanSyncEnabled(enabled: Boolean): Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        // 返回 Job 前先取得或排队等待公平锁，不能让 IO 调度顺序反转连续点击。
+        lanIntentMutex.withLock {
+            // 只在调用线程登记顺序，持久化、网络和停机工作交回管理器的 IO 调度器。
+            yield()
+            applyLanIntent(enabled)
+        }
+    }
+
+    /** 在释放本次开关的执行权之前发布失败，不让旧错误覆盖下一次开关结果。 */
+    private suspend fun applyLanIntent(enabled: Boolean) {
         try {
-            // This switch represents user intent rather than the lifetime of the current socket.
-            // Persist it so process death/app upgrade cannot silently disable LAN sync. Runtime
-            // activation is still gated by foreground, permission and LAN availability below.
-            lanPreferences.requested = enabled
-            lanRequested.set(enabled)
-            _syncState.update { it.copy(isLanRequested = enabled) }
-            if (!enabled) {
-                try { registry.pauseLanSnapshots() }
-                finally { lanLifecycleMutex.withLock { stopLanRuntime(null) } }
-                return@launch
-            }
-            if (networkMonitor == null) {
-                lanLifecycleMutex.withLock {
-                    if (enabled) startLanRuntime(null) else stopLanRuntime(null)
-                }
-            } else {
-                val diag = networkMonitor.updateDiagnostics()
-                reconcileLanRuntime(diag, networkMonitor.appForeground.value)
-            }
-        } catch (t: Throwable) {
+            changeLanPreference(enabled)
+        } catch (t: Exception) {
+            // 用户取消切换时保留取消语义，普通启停错误显示给前台。
+            if (t is CancellationException) throw t
             _syncState.update { it.copy(lastError = t.message ?: "Failed to toggle LAN") }
+        }
+    }
+
+    /** 持久开关表达用户意图；前后台和网络变化只影响监听器本次运行。 */
+    private suspend fun changeLanPreference(enabled: Boolean) {
+        lanPreferences.requested = enabled
+        lanRequested.set(enabled)
+        _syncState.update { it.copy(isLanRequested = enabled) }
+        if (!enabled) {
+            // 远端暂停允许取消；已持久关闭后，必须取得生命周期锁并完成本地停机。
+            withSyncRelease({ lanLifecycleMutex.withLock { stopLanRuntime(null) } }) {
+                registry.pauseLanSnapshots()
+            }
+            return
+        }
+        if (networkMonitor == null) {
+            lanLifecycleMutex.withLock { startLanRuntime(null) }
+        } else {
+            val diag = networkMonitor.updateDiagnostics()
+            reconcileLanRuntime(diag, networkMonitor.appForeground.value)
         }
     }
 
@@ -398,52 +419,71 @@ class AndroidSyncManager @Inject constructor(
     }
 
     /** 回前台/换网后先重查已信任设备地址，再同步；离线或停止 listener 时取消整个轮次。 */
-    private fun startLanReconnect() {
-        reconnectJob?.cancel()
-        reconnectJob = scope.launch {
-            var retryMs = RECONNECT_INITIAL_MS
-            while (isActive && _syncState.value.isLanEnabled) {
-                var nextDelay = RECONNECT_INTERVAL_MS
-                try {
-                    refreshTrustedDevices()
-                    if (_syncState.value.trustedDevices.any { it.trustState == "TRUSTED" }) {
-                        discoverLanPeers()
-                        val summary = registry.syncLan()
-                        check(summary.completed) { "LAN automatic sync failed" }
-                        if (summary.moreWork) nextDelay = RECONNECT_INITIAL_MS
-                    }
-                    retryMs = RECONNECT_INITIAL_MS
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    // 重连失败明确显示在诊断状态，使用退避避免离线设备造成发现风暴。
-                    _syncState.update { it.copy(lastError = failure.message) }
-                    nextDelay = retryMs
-                    retryMs = minOf(RECONNECT_MAX_MS, retryMs * 2)
-                }
-                delay(nextDelay)
+    private suspend fun startLanReconnect() {
+        reconnectJob?.cancelAndJoin()
+        reconnectJob = scope.launch { pollLan() }
+    }
+
+    /** 自动重连独占退避状态；停止或换网后新轮次重新计算间隔。 */
+    private suspend fun pollLan() {
+        var retryMs = RECONNECT_INITIAL_MS
+        while (currentCoroutineContext().isActive && _syncState.value.isLanEnabled) {
+            val nextDelay = try {
+                val interval = reconnectLanOnce()
+                retryMs = RECONNECT_INITIAL_MS
+                interval
+            } catch (cancelled: CancellationException) {
+                // 停止或换网取消不进入失败退避，等待所有者完成清理再重新发现。
+                throw cancelled
+            } catch (failure: Exception) {
+                // 重连失败明确显示在诊断状态，使用原退避策略避免离线设备造成发现风暴。
+                _syncState.update { it.copy(lastError = failure.message) }
+                val delayMs = retryMs
+                retryMs = minOf(RECONNECT_MAX_MS, retryMs * RECONNECT_FACTOR)
+                delayMs
             }
+            delay(nextDelay)
         }
     }
 
+    /** 只有已信任设备才触发自动发现；积压和空闲沿用不同的轮询间隔。 */
+    private suspend fun reconnectLanOnce(): Long {
+        refreshTrustedDevices()
+        if (_syncState.value.trustedDevices.none { it.trustState == "TRUSTED" }) return RECONNECT_INTERVAL_MS
+        discoverLanPeers()
+        val summary = registry.syncLan()
+        check(summary.completed) { "LAN automatic sync failed: ${summary.failedEndpointIds}" }
+        return if (summary.moreWork) RECONNECT_INITIAL_MS else RECONNECT_INTERVAL_MS
+    }
+
+    /** 等旧轮次完全退出后再释放监听和广播，避免换网后两轮并存。 */
     private suspend fun stopLanRuntime(reason: String?) {
-        reconnectJob?.cancel()
+        reconnectJob?.cancelAndJoin()
         reconnectJob = null
-        runCatching { getAdvertisement().unregister() }
-        lanListener.stop()
-        _syncState.update {
-            it.copy(
-                isLanRequested = lanRequested.get(),
-                isLanEnabled = false,
-                lanPort = null,
-                discoveredPeers = emptyList(),
-                lastError = reason ?: it.lastError,
-            )
+        // 广播注销失败也必须关闭监听；两个错误同时发生时保留原始原因。
+        withSyncRelease({ stopLanListener(reason) }) { advertisementProvider?.unregister() }
+    }
+
+    /** 停机时清除旧端口和发现结果，停止失败由上层报告。 */
+    private fun stopLanListener(reason: String?) {
+        try {
+            lanListener.stop()
+        } finally {
+            _syncState.update {
+                it.copy(
+                    isLanRequested = lanRequested.get(),
+                    isLanEnabled = false,
+                    lanPort = null,
+                    discoveredPeers = emptyList(),
+                    lastError = reason ?: it.lastError,
+                )
+            }
         }
     }
 
     private companion object {
         // 自动发现与反熵间隔、失败退避范围，限制离线重试对局域网的负担。
+        const val RECONNECT_FACTOR = 2
         const val RECONNECT_INITIAL_MS = 5_000L
         const val RECONNECT_MAX_MS = 60_000L
         const val RECONNECT_INTERVAL_MS = 30_000L
@@ -799,57 +839,76 @@ class AndroidSyncManager @Inject constructor(
      * @return 同步执行摘要
      */
     suspend fun syncNow(): AndroidSyncRunSummary {
-        if (!isSyncingFlag.compareAndSet(false, true)) {
-            return AndroidSyncRunSummary(0, 0, emptyList())
+        synchronized(manualStateLock) {
+            manualRequests++
+            if (manualRequests == 1) {
+                _syncState.update { it.copy(isSyncing = true, phase = SyncStatusPhase.CONNECTING, lastError = null) }
+            }
         }
-        _syncState.update {
-            it.copy(
-                isSyncing = true,
-                phase = SyncStatusPhase.CONNECTING,
-                lastError = null,
-            )
-        }
+        var summary: AndroidSyncRunSummary? = null
+        var failure: Exception? = null
         try {
-            val summary =
-                registry.syncAll { progress ->
-                    val phase =
-                        when (progress.stage) {
-                            "NEGOTIATING" -> SyncStatusPhase.NEGOTIATING
-                            "AUTHORIZING" -> SyncStatusPhase.AUTHORIZING
-                            "SYNCING_SNAPSHOT" -> SyncStatusPhase.SYNCING_SNAPSHOT
-                            "SYNCING_BLOBS" -> SyncStatusPhase.SYNCING_BLOBS
-                            "SYNCING_OPERATIONS" -> SyncStatusPhase.SYNCING_OPERATIONS
-                            "FINALIZING" -> SyncStatusPhase.APPLYING
-                            else -> SyncStatusPhase.CONNECTING
-                        }
-                    _syncState.update { it.copy(phase = phase) }
-                }
-            _syncState.update {
-                it.copy(
-                    lastSyncSummary = summary,
-                    phase = when {
-                        !summary.completed -> SyncStatusPhase.FAILED
-                        summary.moreWork -> SyncStatusPhase.MORE_WORK
-                        summary.authStabilityPending -> SyncStatusPhase.AUTH_STABILITY_PENDING
-                        else -> SyncStatusPhase.COMPLETED
-                    },
-                    lastError = if (summary.completed) null else "Sync partially failed: ${summary.failedEndpointIds}",
-                )
+            // 每个请求都要获得能覆盖本次调用前写入的结果；排队由 registry 按端点负责。
+            val result = registry.syncAll { progress ->
+                _syncState.update { it.copy(phase = progressPhase(progress.stage)) }
             }
-            return summary
-        } catch (error: Throwable) {
-            val msg = error.message ?: "Sync execution failed"
-            _syncState.update {
-                it.copy(
-                    phase = SyncStatusPhase.FAILED,
-                    lastError = msg,
-                )
-            }
+            summary = result
+            return result
+        } catch (cancelled: CancellationException) {
+            // 取消等待者不得覆盖仍在执行的手动任务状态。
+            throw cancelled
+        } catch (error: Exception) {
+            // 本地执行或历史错误需要同时对前台和调用者可见。
+            failure = error
             throw error
         } finally {
-            isSyncingFlag.set(false)
-            _syncState.update { it.copy(isSyncing = false) }
+            finishManualSync(summary, failure)
         }
+    }
+
+    /** 手动请求全部退出时才发布终态，避免旧轮次覆盖后续轮次的进行中状态。 */
+    private fun finishManualSync(summary: AndroidSyncRunSummary?, failure: Exception?) {
+        synchronized(manualStateLock) {
+            manualRequests--
+            _syncState.update { it.manualResult(summary, failure) }
+        }
+    }
+
+    /** 有其他请求时只记录最后实际完成的摘要，取消本身不伪造失败或成功。 */
+    private fun SyncManagerState.manualResult(summary: AndroidSyncRunSummary?, failure: Exception?): SyncManagerState =
+        when {
+            manualRequests != 0 -> copy(lastSyncSummary = summary ?: lastSyncSummary)
+            summary != null -> copy(
+                isSyncing = false,
+                lastSyncSummary = summary,
+                phase = resultPhase(summary),
+                lastError = if (summary.completed) null else "Sync partially failed: ${summary.failedEndpointIds}",
+            )
+            failure != null -> copy(
+                isSyncing = false,
+                phase = SyncStatusPhase.FAILED,
+                lastError = failure.message ?: "Sync execution failed",
+            )
+            else -> copy(isSyncing = false, phase = SyncStatusPhase.IDLE)
+        }
+
+    /** 协议进度转为前台阶段，连接及准备均沿用连接中状态。 */
+    private fun progressPhase(stage: String): SyncStatusPhase = when (stage) {
+        "NEGOTIATING" -> SyncStatusPhase.NEGOTIATING
+        "AUTHORIZING" -> SyncStatusPhase.AUTHORIZING
+        "SYNCING_SNAPSHOT" -> SyncStatusPhase.SYNCING_SNAPSHOT
+        "SYNCING_BLOBS" -> SyncStatusPhase.SYNCING_BLOBS
+        "SYNCING_OPERATIONS" -> SyncStatusPhase.SYNCING_OPERATIONS
+        "FINALIZING" -> SyncStatusPhase.APPLYING
+        else -> SyncStatusPhase.CONNECTING
+    }
+
+    /** 业务失败优先于续跑，授权稳定等待不等同于业务失败。 */
+    private fun resultPhase(summary: AndroidSyncRunSummary): SyncStatusPhase = when {
+        !summary.completed -> SyncStatusPhase.FAILED
+        summary.moreWork -> SyncStatusPhase.MORE_WORK
+        summary.authStabilityPending -> SyncStatusPhase.AUTH_STABILITY_PENDING
+        else -> SyncStatusPhase.COMPLETED
     }
 
     /**

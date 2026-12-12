@@ -4,7 +4,6 @@ import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import androidx.room.withTransaction
 import java.net.URI
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -12,29 +11,27 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import me.ash.reader.infrastructure.db.AndroidDatabase
-import okhttp3.OkHttpClient
 
-/** Single Android entry point for foreground, manual and WorkManager-triggered sync. */
+/** 前台、手动及 WorkManager 共用端点配置、准入和批次汇总。 */
 @Singleton
 class AndroidSyncEndpointRegistry @Inject constructor(
     private val database: AndroidDatabase,
-    private val client: OkHttpClient,
-    private val coordinator: AndroidSyncSessionCoordinator,
-    private val signingKeys: SyncDeviceSigningKeyStore,
-    private val feedScopedConfigReconciler: SyncFeedScopedConfigReconciler,
-    private val networkMonitor: LanNetworkMonitor,
+    private val connections: SyncOutboundConnections,
     @ApplicationContext context: Context,
 ) {
     private val lanPreference = SyncLanPreference(context)
+    @Inject lateinit var coordinator: AndroidSyncSessionCoordinator
+    @Inject lateinit var feedScopedConfigReconciler: SyncFeedScopedConfigReconciler
     @Inject lateinit var genesisSnapshotService: SyncGenesisSnapshotService
     @Inject lateinit var runHistoryRecovery: SyncRunHistoryRecovery
     @Inject lateinit var snapshotOwners: SyncSnapshotSpaceOwner
     @Inject lateinit var snapshotJobs: SyncSnapshotJobs
-    private val activeLanSessions = java.util.concurrent.ConcurrentHashMap<AndroidSyncHttpEndpointSession, String>()
+    private val admission = SyncOutboundAdmission()
+    private val lanSessions = SyncLanSessions { lanPreference.requested }
 
     /** 用户关闭 LAN 时通知真实本地执行器，并用仍有效的会话请求远端取消。 */
     suspend fun pauseLanSnapshots() {
-        val sessions = activeLanSessions.keys.toList()
+        val sessions = lanSessions.pause()
         val spaces = database.syncEndpointDao().listAll().filter { it.transport.equals("LAN", true) }
             .map { it.syncSpaceId }.toSet()
         for (space in spaces) {
@@ -52,18 +49,19 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         }
         failure?.let { throw it }
     }
+
     suspend fun list(): List<AndroidSyncEndpointConfig> =
         database.syncEndpointDao().listAll().map { it.toConfig() }
 
     suspend fun listRunHistory(syncSpaceId: String, limit: Int = 100): List<SyncRunHistoryEntity> {
         runHistoryRecovery.ensureRecovered()
-        return database.syncRunHistoryDao().listForSpace(syncSpaceId, limit.coerceIn(1, 500))
+        return database.syncRunHistoryDao().listForSpace(syncSpaceId, limit.coerceIn(1, HISTORY_RETENTION))
     }
 
     /** 观察前沿用历史恢复边界，LAN 关闭时也能正确结束上个进程的 RUNNING 记录。 */
     fun observeRunHistory(syncSpaceId: String, limit: Int): Flow<List<SyncRunHistoryEntity>> = flow {
         runHistoryRecovery.ensureRecovered()
-        emitAll(database.syncRunHistoryDao().observeForSpace(syncSpaceId, limit.coerceIn(1, 500)))
+        emitAll(database.syncRunHistoryDao().observeForSpace(syncSpaceId, limit.coerceIn(1, HISTORY_RETENTION)))
     }
 
     suspend fun save(config: AndroidSyncEndpointConfig, now: Long = System.currentTimeMillis()) {
@@ -101,206 +99,139 @@ class AndroidSyncEndpointRegistry @Inject constructor(
             database.syncEndpointDao().delete(endpointId) > 0
         }
 
-    /** 手动/WorkManager 保留全端点同步入口。 */
-    suspend fun syncAll(maxOperations: Int = 500, onProgress: suspend (SyncSessionProgress) -> Unit = {}): AndroidSyncRunSummary =
-        syncMatching(maxOperations, null, onProgress)
-
-    /** LAN 生命周期自动重连只同步 LAN，避免触发用户配置的云端任务。 */
-    suspend fun syncLan(): AndroidSyncRunSummary = syncMatching(500, "LAN")
-
-    private suspend fun syncMatching(
-        maxOperations: Int = 500,
-        transportFilter: String? = null,
+    /** 手动请求和可能携带新写入的 WorkManager 轮次必须取得自己的固定目标。 */
+    suspend fun syncAll(
+        maxOperations: Int = DEFAULT_OPERATIONS,
         onProgress: suspend (SyncSessionProgress) -> Unit = {},
-    ): AndroidSyncRunSummary {
-        // 历史恢复先于任何新 RUNNING 行，避免界面读取与自动/手动同步互相覆盖。
+    ): AndroidSyncRunSummary = syncMatching(Round(maxOperations, onProgress, periodicLan = false))
+
+    /** 重连扫描不代表新写入，可以等待同一配置正在执行的结果。 */
+    suspend fun syncLan(): AndroidSyncRunSummary = syncMatching(Round(DEFAULT_OPERATIONS, {}, periodicLan = true))
+
+    /** 一轮顺序遍历时同空间只捕获一次；不同调用之间不能共享旧的准备结果。 */
+    private class Round(
+        val maxOperations: Int,
+        val onProgress: suspend (SyncSessionProgress) -> Unit,
+        val periodicLan: Boolean,
+    ) {
+        val prepared = mutableMapOf<String, Result<Unit>>()
+    }
+
+    /** 恢复先于新历史；逐端点汇总，避免保留所有会话的操作 ID 列表。 */
+    private suspend fun syncMatching(round: Round): AndroidSyncRunSummary {
         runHistoryRecovery.ensureRecovered()
-        // 本地维护在网络连接之前运行；端点离线或列表为空也不阻止安全回收。
-        val spaces = database.openHelper.writableDatabase.query("SELECT syncSpaceId FROM sync_local_space_binding", emptyArray()).use { cursor ->
-            buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
-        }
-        for (space in spaces) coordinator.maintainLocal(space)
-        val endpoints = database.syncEndpointDao().listEnabled().filter {
-            val enabled = !it.transport.equals("LAN", true) || lanPreference.requested
-            enabled && (transportFilter == null || it.transport.equals(transportFilter, ignoreCase = true))
-        }
-        if (endpoints.isEmpty()) return AndroidSyncRunSummary(0, 0, emptyList())
-        val deviceId = database.syncRuntimeDao().findDeviceIdentity()?.deviceId
-            ?: return AndroidSyncRunSummary(endpoints.size, 0, endpoints.map(SyncEndpointEntity::endpointId))
+        val endpoints = selectedTargets(round)
+        maintainOfflineSpaces(endpoints.map { it.endpoint.syncSpaceId }.toSet())
         val failed = mutableListOf<String>()
-        var succeeded = 0
         var moreWork = false
-        var authStabilityPending = false
-        val preparationErrors = mutableMapOf<String, Throwable>()
-        for (syncSpaceId in endpoints.map(SyncEndpointEntity::syncSpaceId).distinct()) {
-            try {
-                val binding = database.syncRuntimeDao().findBindingBySpace(syncSpaceId)
-                if (binding?.genesisSessionId?.startsWith("join-") == true) {
-                    // 不发送旧空间 Operation；全域固定视图捕获后才允许目标空间反熵。
-                    genesisSnapshotService.runPaged(SyncGenesisSnapshotService.PagedRunOptions(binding.localAccountId, syncSpaceId, binding.genesisSessionId))
-                }
-                feedScopedConfigReconciler.reconcile(syncSpaceId)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                // 基线/配置准备失败必须保留原始原因，禁止发送半初始化空间的数据。
-                preparationErrors[syncSpaceId] = failure
+        var pending = false
+        for (target in endpoints) {
+            val result = admission.run(target, round.periodicLan) { publish -> syncEndpoint(target, round, publish) }
+            if (result == null) failed += target.endpoint.endpointId
+            moreWork = moreWork || result?.status == "MORE_WORK"
+            pending = pending || result?.maintenanceStatus == "AUTH_STABILITY_PENDING"
+        }
+        if (endpoints.isNotEmpty()) database.syncRunHistoryDao().pruneKeepingNewest(HISTORY_RETENTION)
+        return AndroidSyncRunSummary(
+            attempted = endpoints.size,
+            succeeded = endpoints.size - failed.size,
+            failedEndpointIds = failed,
+            moreWork = moreWork,
+            authStabilityPending = pending,
+        )
+    }
+
+    /** 单轮的 LAN 端点共享同一开关代次；手动和 Worker 仍可在关闭 LAN 后同步云端。 */
+    private suspend fun selectedTargets(round: Round): List<SyncOutboundTarget> {
+        val ticket = lanSessions.ticket()
+        return database.syncEndpointDao().listEnabled().mapNotNull { endpoint ->
+            when {
+                endpoint.transport.trim().equals("LAN", true) -> ticket?.let { SyncOutboundTarget(endpoint, it) }
+                round.periodicLan -> null
+                else -> SyncOutboundTarget(endpoint, null)
             }
         }
-        endpoints.forEach { endpoint ->
-            val historyDao = database.syncRunHistoryDao()
-            val previousRun = historyDao.findLatestForEndpoint(endpoint.endpointId)
-            val retryAttempt = if (previousRun?.status == "FAILED") previousRun.retryAttempt + 1 else 0
-            val startedAt = System.currentTimeMillis()
-            val initialRemoteDeviceId =
-                endpoint.endpointId.removePrefix("lan:")
-                    .takeIf {
-                        endpoint.transport.equals("LAN", ignoreCase = true) &&
-                            it != endpoint.endpointId &&
-                            it.isNotBlank()
-                    }
-            var runHistory =
-                SyncRunHistoryEntity(
-                    runId = UUID.randomUUID().toString(),
-                    syncSpaceId = endpoint.syncSpaceId,
-                    endpointId = endpoint.endpointId,
-                    remoteDeviceId = initialRemoteDeviceId,
-                    transport = endpoint.transport.uppercase(),
-                    stage = "CONNECTING",
-                    status = "RUNNING",
-                    startedAt = startedAt,
-                    finishedAt = null,
-                    pushedOperations = 0,
-                    pulledOperations = 0,
-                    appliedOperations = 0,
-                    rejectedOperations = 0,
-                    blobBytesSent = 0L,
-                    blobBytesReceived = 0L,
-                    retryAttempt = retryAttempt,
-                    errorCode = null,
-                    errorMessage = null,
-                )
-            historyDao.upsert(runHistory)
+    }
 
-            suspend fun failRun(error: Throwable, stage: String = runHistory.stage) {
-                runHistory =
-                    runHistory.copy(
-                        stage = stage,
-                        status = "FAILED",
-                        finishedAt = System.currentTimeMillis(),
-                        errorCode = syncRunErrorCode(error),
-                        errorMessage = (error.message ?: error::class.java.simpleName).take(1_000),
-                    )
-                historyDao.upsert(runHistory)
-            }
+    /** 无端点的绑定仍需本地回收；有端点的空间留到取得执行权后再维护。 */
+    private suspend fun maintainOfflineSpaces(scheduled: Set<String>) {
+        val sql = database.openHelper.writableDatabase
+        val spaces = sql.query("SELECT syncSpaceId FROM sync_local_space_binding", emptyArray()).use { cursor ->
+            buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        }
+        for (space in spaces - scheduled) coordinator.maintainLocal(space)
+    }
 
-            if (endpoint.syncSpaceId in preparationErrors) {
-                failed += endpoint.endpointId
-                failRun(checkNotNull(preparationErrors[endpoint.syncSpaceId]), "PREPARING")
-                return@forEach
+    /** 获准执行后才读取当前端点、准备空间、建连；终态和释放都在同一准入区间。 */
+    private suspend fun syncEndpoint(
+        queued: SyncOutboundTarget,
+        round: Round,
+        publish: (SyncOutboundTarget) -> Unit,
+    ): AndroidSyncSessionRunResult? {
+        val journal = SyncRunJournal(database.syncRunHistoryDao(), queued.endpoint)
+        return journal.record {
+            val current = currentEndpoint(queued.endpoint)
+            val target = queued.copy(endpoint = current)
+            publish(target)
+            val deviceId = checkNotNull(database.syncRuntimeDao().findDeviceIdentity()?.deviceId) {
+                "Sync Device Identity is not initialized"
             }
-            var tlsPeer: AndroidSyncPinnedLanClient? = null
-            val session = try {
-                val transport = endpoint.transport.trim().uppercase()
-                val secureBaseUrl = normalizeBaseUrl(endpoint.baseUrl, transport)
-                if (secureBaseUrl != endpoint.baseUrl) {
-                    save(endpoint.toConfig().copy(baseUrl = secureBaseUrl))
-                }
-                val sessionClient = if (transport == "LAN") {
-                    val endpointHost = runCatching { java.net.URI(secureBaseUrl).host }.getOrNull()
-                    val lanClient = networkMonitor.bindLanClient(client, endpointHost)
-                    val peerDeviceId = endpoint.endpointId.removePrefix("lan:").takeIf { it != endpoint.endpointId && it.isNotBlank() }
-                        ?: error("LAN endpoint has no paired device identity")
-                    val peer = database.syncTrustedDeviceDao().find(endpoint.syncSpaceId, peerDeviceId)
-                        ?: error("LAN endpoint has no durable trust record; pair this device again")
-                    check(peer.trustState == "TRUSTED") { "LAN peer trust is revoked; pair this device again before syncing" }
-                    tlsPeer = SyncLanTlsTransport.connect(
-                        baseClient = lanClient,
-                        secureBaseUrl = secureBaseUrl,
-                        expectedPublicKeySpkiBase64 = peer.staticPublicKey,
-                        expectedDeviceId = peer.deviceId,
-                    )
-                    database.syncTrustedDeviceDao().updateLastSeen(peer.syncSpaceId, peer.deviceId, System.currentTimeMillis())
-                    tlsPeer.client
-                } else {
-                    // 设备签名绑定原始请求地址，不能跟随重定向发送代理凭据和业务正文。
-                    client.newBuilder().followRedirects(false).followSslRedirects(false).build()
-                }
-                AndroidSyncHttpEndpointSession(
-                    client = sessionClient,
-                    baseUrl = secureBaseUrl,
-                    syncSpaceId = endpoint.syncSpaceId,
-                    deviceId = deviceId,
-                    accessToken = endpoint.accessToken,
-                    signingKeys = signingKeys,
+            target.lan?.checkCurrent()
+            round.prepared.getOrPut(current.syncSpaceId) { prepareSpace(current.syncSpaceId) }.getOrThrow()
+            journal.connecting()
+            // 长时间捕获期间可能换址或停用；不把变更后的配置结果发布给原配置等待者。
+            check(database.syncEndpointDao().findEnabled(current.endpointId)?.connectionConfig() == target.key.config) {
+                "Sync endpoint changed during preparation"
+            }
+            connections.run(target, deviceId) { session ->
+                // 只在当前连接作用域内协商，进度落盘与前台回调都属于本次真实执行。
+                coordinator.run(
+                    syncSpaceId = current.syncSpaceId,
+                    session = session,
+                    maxOperations = round.maxOperations,
+                    endpointId = current.endpointId,
+                    automaticMaintenance = true,
+                    onProgress = { journal.report(it, round.onProgress) },
                 )
-            } catch (cancelled: CancellationException) {
-                tlsPeer?.close()
-                failRun(cancelled, "CANCELLED")
-                throw cancelled
-            } catch (error: Throwable) {
-                tlsPeer?.close()
-                failed += endpoint.endpointId
-                failRun(error, "CONNECTING")
-                return@forEach
-            }
-            if (endpoint.transport.equals("LAN", true)) activeLanSessions[session] = endpoint.syncSpaceId
-            try {
-                val result =
-                    coordinator.run(
-                        endpoint.syncSpaceId,
-                        session,
-                        maxOperations = maxOperations,
-                        endpointId = endpoint.endpointId,
-                        automaticMaintenance = true,
-                        onProgress = { progress ->
-                            runHistory =
-                                runHistory.copy(
-                                    remoteDeviceId = progress.remoteDeviceId ?: runHistory.remoteDeviceId,
-                                    stage = progress.stage,
-                                    pushedOperations = progress.pushedOperations,
-                                    pulledOperations = progress.pulledOperations,
-                                    appliedOperations = progress.appliedOperations,
-                                    rejectedOperations = progress.rejectedOperations,
-                                    blobBytesSent = progress.blobBytesSent,
-                                    blobBytesReceived = progress.blobBytesReceived,
-                                )
-                            historyDao.upsert(runHistory)
-                            runCatching { onProgress(progress) }
-                        },
-                    )
-                runHistory =
-                    runHistory.copy(
-                        stage = if (result.status == "MORE_WORK") "MORE_WORK" else if (result.maintenanceStatus == "AUTH_STABILITY_PENDING") "AUTH_STABILITY_PENDING" else "COMPLETED",
-                        status = "SUCCEEDED",
-                        finishedAt = System.currentTimeMillis(),
-                        pushedOperations = result.pushedOperationIds.size,
-                        pulledOperations = result.pulledOperationIds.size,
-                        appliedOperations = result.appliedOperationIds.size,
-                        rejectedOperations = result.rejectedOperationIds.size,
-                        blobBytesSent = result.blobBytesSent,
-                        blobBytesReceived = result.blobBytesReceived,
-                        errorCode = null,
-                        errorMessage = null,
-                    )
-                historyDao.upsert(runHistory)
-                moreWork = moreWork || result.status == "MORE_WORK"
-                authStabilityPending = authStabilityPending || result.maintenanceStatus == "AUTH_STABILITY_PENDING"
-                succeeded++
-            } catch (cancelled: CancellationException) {
-                failRun(cancelled, "CANCELLED")
-                throw cancelled
-            } catch (error: Throwable) {
-                failed += endpoint.endpointId
-                failRun(error)
-            } finally {
-                activeLanSessions.remove(session)
-                session.close()
-                tlsPeer?.close()
             }
         }
-        database.syncRunHistoryDao().pruneKeepingNewest(500)
-        return AndroidSyncRunSummary(endpoints.size, succeeded, failed, moreWork, authStabilityPending)
+    }
+
+    /** 排队期间可能发生地址更新、用户停用或移除，不使用排队前的地址和凭据。 */
+    private suspend fun currentEndpoint(queued: SyncEndpointEntity): SyncEndpointEntity {
+        val current = database.syncEndpointDao().findEnabled(queued.endpointId)
+        check(current != null && current.syncSpaceId == queued.syncSpaceId && current.transport == queued.transport) {
+            "Sync endpoint was removed, disabled or reassigned"
+        }
+        val transport = current.transport.trim().uppercase()
+        check(transport != "LAN" || lanPreference.requested) { "LAN sync is disabled" }
+        val url = normalizeBaseUrl(current.baseUrl, transport)
+        if (url != current.baseUrl) save(current.toConfig().copy(baseUrl = url))
+        return current.copy(baseUrl = url, transport = transport)
+    }
+
+    /** 不发送旧空间 Operation；全域固定视图捕获后才允许目标空间反熵。 */
+    private suspend fun prepareSpace(space: String): Result<Unit> = try {
+        coordinator.maintainLocal(space)
+        val binding = database.syncRuntimeDao().findBindingBySpace(space)
+        if (binding?.genesisSessionId?.startsWith("join-") == true) {
+            genesisSnapshotService.runPaged(
+                SyncGenesisSnapshotService.PagedRunOptions(binding.localAccountId, space, binding.genesisSessionId),
+            )
+        }
+        feedScopedConfigReconciler.reconcile(space)
+        Result.success(Unit)
+    } catch (failure: Exception) {
+        // 同空间端点共享本轮准备失败的原始原因，但取消必须终止整轮。
+        if (failure is CancellationException) throw failure
+        Result.failure(failure)
+    }
+
+    private companion object {
+        /** 原有单次反熵操作预算。 */
+        const val DEFAULT_OPERATIONS = 500
+        /** 历史表保留的最近运行数量。 */
+        const val HISTORY_RETENTION = 500
     }
 
     private fun normalizeBaseUrl(value: String, transport: String): String {
@@ -329,10 +260,4 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         return trimmed
     }
 
-}
-
-private fun syncRunErrorCode(error: Throwable): String {
-    val prefix = error.message?.substringBefore(':')?.trim().orEmpty()
-    if (prefix.matches(Regex("[A-Z][A-Z0-9_]{2,63}"))) return prefix
-    return error::class.java.simpleName.uppercase().take(64)
 }
