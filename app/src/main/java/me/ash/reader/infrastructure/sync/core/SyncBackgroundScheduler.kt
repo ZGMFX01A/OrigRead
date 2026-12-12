@@ -1,6 +1,9 @@
 package me.ash.reader.infrastructure.sync.core
 
 import android.content.Context
+import androidx.hilt.work.HiltWorker
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedInject
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -17,9 +20,6 @@ import java.util.concurrent.TimeUnit
 object SyncBackgroundScheduler {
     private const val IMMEDIATE_WORK = "origread-sync-immediate"
     private const val COMPENSATION_WORK = "origread-sync-compensation"
-
-    @Volatile
-    var runner: (suspend () -> Boolean)? = null
 
     fun enqueueImmediate(context: Context) {
         val request =
@@ -49,13 +49,20 @@ object SyncBackgroundScheduler {
             .build()
 }
 
-class SyncOpportunityWorker(
-    context: Context,
-    workerParameters: WorkerParameters,
+/** 冷启动直接注入执行器，进程尚未初始化时不能把缺失的执行器当作成功。 */
+@HiltWorker
+class SyncOpportunityWorker @AssistedInject constructor(
+    @Assisted context: Context,
+    @Assisted workerParameters: WorkerParameters,
+    private val registry: AndroidSyncEndpointRegistry,
 ) : CoroutineWorker(context, workerParameters) {
-    override suspend fun doWork(): Result =
-        runCatching {
-            val completed = SyncBackgroundScheduler.runner?.invoke() ?: true
-            if (completed) Result.success() else Result.retry()
-        }.getOrElse { Result.retry() }
+    /** 批次未耗尽时续跑；明确失败保留端点历史，交给下次网络机会，不吞掉取消。 */
+    override suspend fun doWork(): Result {
+        val summary = registry.syncAll()
+        return when {
+            !summary.completed -> Result.failure()
+            summary.moreWork -> Result.retry()
+            else -> Result.success()
+        }
+    }
 }

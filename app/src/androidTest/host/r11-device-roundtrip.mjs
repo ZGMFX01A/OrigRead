@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer as httpServer } from 'node:http'
@@ -18,6 +19,8 @@ const loopback = '127.0.0.1'
 const runner = 'me.ash.reader.llm.test/androidx.test.runner.AndroidJUnitRunner'
 const testClass = 'me.ash.reader.infrastructure.sync.DeviceRoundTripTest'
 const count = Number(process.argv[2])
+// 指定 --cloud 时追加独立云端测试，令牌仅存在于本轮进程内。
+const cloud = process.argv.includes('--cloud')
 assert(Number.isSafeInteger(count) && count > 0, '需要正整数文章数')
 
 /** 只允许指定的临时 AVD，不在真机或日常设备上创建测试同步空间。 */
@@ -64,11 +67,11 @@ function bridge() {
 }
 
 /** 控制通道不传任何业务状态，SAS 只在内存中比对。 */
-async function withInstrumentation(control, action) {
+async function withInstrumentation(control, action, server) {
   const connection = once(control, 'connection')
   const test = spawn(adb, [...target, 'shell', 'am', 'instrument', '--user', '0', '-w',
     '-e', 'class', testClass, '-e', 'controlPort', String(control.address().port),
-    '-e', 'count', String(count), runner], { windowsHide: true })
+    '-e', 'count', String(count), ...(server ? ['-e', 'cloudPort', String(server.port)] : []), runner], { windowsHide: true })
   let output = ''
   test.stdout.on('data', bytes => { output += bytes })
   test.stderr.pipe(process.stderr)
@@ -144,7 +147,61 @@ async function startDesktop(client, feed) {
   await call('activateSyncGenesis')
   const { lanPort, lanSuspendedReason } = await call('toggleLanSync', true)
   assert(lanPort, lanSuspendedReason)
-  return { call, lanPort, feedId: source.feedId }
+  return { call, lanPort, feedId: source.feedId, page }
+}
+
+// 运行编译后的独立 Server，临时空间与 Electron 的数据库不共享目录。
+async function startServer(root) {
+  const setupToken = randomBytes(32).toString('hex')
+  const child = spawn(process.execPath, [join(desktop, 'out/sync-server/cli.mjs')], {
+    cwd: root, windowsHide: true, env: {
+      ...process.env, SYNC_SERVER_HOST: loopback, SYNC_SERVER_PORT: '0', SYNC_SERVER_ADMIN_TOKEN: setupToken,
+      SYNC_SERVER_DB: join(root, 'server', 'server.db'), SYNC_SERVER_BLOBS: join(root, 'server', 'blobs')
+    }
+  })
+  child.stderr.pipe(process.stderr)
+  const closed = once(child, 'close')
+  const close = async () => { if (child.exitCode === null) child.kill(); await closed }
+  try {
+    const [line] = await Promise.race([once(createInterface({ input: child.stdout }), 'line'),
+      closed.then(() => { throw Error('Server 启动失败') })])
+    return { port: JSON.parse(line).port, setupToken, close }
+  } catch (error) {
+    // 协商失败时也必须先回收进程再清理目录。
+    await close()
+    throw error
+  }
+}
+
+/** 关闭两侧 LAN 后经独立端点交换第二篇文章的两个字段，避免把自动 LAN 误算成云同步。 */
+async function verifyCloud(channel, { call, page, feedId }, server) {
+  await channel.read('OFFLINE')
+  await call('toggleLanSync', false)
+  const status = await call('getSyncStatus')
+  assert.equal(status.isLanEnabled, false)
+  const url = 'http://' + loopback + ':' + server.port
+  await page.locator('.settings-button').click()
+  await page.getByRole('button', { name: /^(多端同步|Multi-Device Sync)$/ }).click()
+  await page.getByLabel('同步服务器地址').fill(url)
+  if (process.env.SYNC_CAPTURE_VIEW) await page.screenshot({ path: process.env.SYNC_CAPTURE_VIEW })
+  await page.getByLabel('服务器初始化令牌').fill(server.setupToken)
+  await page.getByRole('button', { name: '连接并同步' }).click()
+  const feedback = page.locator('.sync-settings-pane').getByText(/同步完成:|同步异常:/).or(page.locator('.sync-settings-pane [role=alert]')).first()
+  await feedback.waitFor()
+  assert.match(await feedback.textContent(), /同步完成:/)
+  const endpoint = (await call('getSyncStatus')).endpoints.find(e => e.kind === 'SERVER')
+  assert(endpoint)
+  channel.send('CLOUD')
+  await channel.read('CLOUD_STAR')
+  await call('syncNow', endpoint.endpointId)
+  const item = (await call('listArticlesByFeed', feedId)).find(row => row.title === 'Sync item 1')
+  assert.equal(item.isStarred, true)
+  await call('setArticleUnread', item.id, false)
+  await call('syncNow', endpoint.endpointId)
+  channel.send('CLOUD_READ')
+  await channel.read('CLOUD_DONE')
+  await call('removeSyncEndpoint', endpoint.endpointId)
+  assert.equal((await call('getSyncStatus')).endpoints.some(e => e.kind === 'SERVER'), false)
 }
 
 /** 本机服务和 Electron 只存在于当前用例，所有出口均释放监听和测试目录。 */
@@ -159,6 +216,7 @@ async function run() {
   const control = socketServer()
   const ports = bridge()
   let client
+  let server
   try {
     await Promise.all([feed, control].map(server => once(server.listen(0, loopback), 'listening')))
     client = await _electron.launch({ args: [desktop], cwd: desktop, env: {
@@ -166,17 +224,22 @@ async function run() {
       ORIGREAD_DISABLE_PERIODIC_SYNC: '1'
     } })
     const session = await startDesktop(client, feed)
+    if (cloud) {
+      server = await startServer(root)
+      ports.add('reverse', server.port)
+    }
     for (const port of [session.lanPort, session.lanPort + 1, control.address().port]) ports.add('reverse', port)
     await withInstrumentation(control, async channel => {
       const reconnect = await pair(channel, ports, session)
       await verify(channel, session, reconnect)
-    })
+      if (server) await verifyCloud(channel, session, server)
+    }, server)
     console.log('双向状态与重复同步通过，文章数：', count)
   } finally {
     feed.close()
     control.close()
     try {
-      try { ports.close() } finally { await client?.close() }
+      try { ports.close() } finally { await Promise.all([client?.close(), server?.close()]) }
     } finally {
       assert.equal(dirname(root), results)
       rmSync(root, { recursive: true })

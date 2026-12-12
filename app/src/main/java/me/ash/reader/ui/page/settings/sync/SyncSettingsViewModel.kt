@@ -185,28 +185,12 @@ class SyncSettingsViewModel @Inject constructor(
         endpointId: String? = null,
     ) {
         viewModelScope.launch {
-            val normalizedUrl = url.trim().let { value ->
-                if (value.contains("://")) value else "https://$value"
-            }
-            val config = if (endpointId == null) {
-                AndroidSyncEndpointConfig(
-                    syncSpaceId = syncSpaceId,
-                    baseUrl = normalizedUrl,
-                    accessToken = accessToken?.ifBlank { null },
-                    transport = "CLOUD",
-                    enabled = true,
-                )
-            } else {
-                AndroidSyncEndpointConfig(
-                    endpointId = endpointId,
-                    syncSpaceId = syncSpaceId,
-                    baseUrl = normalizedUrl,
-                    accessToken = accessToken?.ifBlank { null },
-                    transport = "CLOUD",
-                    enabled = true,
-                )
-            }
-            syncManager.saveEndpoint(config)
+            val config = AndroidSyncEndpointConfig(
+                syncSpaceId = syncSpaceId,
+                baseUrl = url,
+                accessToken = accessToken?.ifBlank { null },
+            )
+            syncManager.saveEndpoint(if (endpointId == null) config else config.copy(endpointId = endpointId))
             loadEndpoints()
         }
     }

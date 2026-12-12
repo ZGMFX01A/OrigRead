@@ -67,6 +67,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import me.ash.reader.R
 import me.ash.reader.infrastructure.sync.core.SyncStatusPhase
+import me.ash.reader.infrastructure.sync.core.SyncCloudAddress
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import me.ash.reader.ui.component.base.DisplayText
 import me.ash.reader.ui.component.base.FeedbackIconButton
 import me.ash.reader.ui.component.base.OrigReadScaffold
@@ -1195,14 +1197,13 @@ fun SyncSettingsPage(
             if (showAddCloudDialog) {
                 val editingCloudEndpoint = endpoints.firstOrNull { it.endpointId == editingCloudEndpointId }
                 var urlText by remember(editingCloudEndpointId) {
-                    mutableStateOf(editingCloudEndpoint?.baseUrl ?: "http://")
+                    mutableStateOf(editingCloudEndpoint?.baseUrl ?: "https://")
                 }
                 var tokenText by remember(editingCloudEndpointId) {
                     mutableStateOf(editingCloudEndpoint?.accessToken.orEmpty())
                 }
-                var spaceText by remember(editingCloudEndpointId, state.syncSpaceId) {
-                    mutableStateOf(editingCloudEndpoint?.syncSpaceId ?: state.syncSpaceId.orEmpty())
-                }
+                val spaceText = state.syncSpaceId.orEmpty()
+                val address = remember(urlText) { runCatching { SyncCloudAddress.normalize(urlText) } }
 
                 Dialog(onDismissRequest = { showAddCloudDialog = false }) {
                     Card(
@@ -1222,28 +1223,26 @@ fun SyncSettingsPage(
                                 label = {
                                     Text(
                                         if (advancedMode) {
-                                            "服务器 URL (如 http://192.168.1.10:8787)"
+                                            "服务器 URL（https://sync.example.org）"
                                         } else {
-                                            "服务器地址（域名或 IP:端口）"
+                                            "HTTPS 服务器地址"
                                         },
                                     )
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            if (advancedMode) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = spaceText,
-                                    onValueChange = { spaceText = it },
-                                    label = { Text("同步空间 ID") },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                            if (spaceText.isEmpty()) {
+                                Text("请先启用本地同步，或与已有空间的设备配对。")
+                            } else if (address.isFailure && urlText != "https://") {
+                                Text("请输入有效的 HTTPS 地址；HTTP 仅限本机隧道。")
                             }
                             Spacer(modifier = Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = tokenText,
                                 onValueChange = { tokenText = it },
-                                label = { Text(if (advancedMode) "Access Token (可选)" else "密钥") },
+                                label = { Text("代理令牌（可选，勿填初始化令牌）") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(modifier = Modifier.height(16.dp))
@@ -1253,19 +1252,13 @@ fun SyncSettingsPage(
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Button(
+                                    enabled = address.isSuccess && spaceText.isNotBlank(),
                                     onClick = {
-                                        if (urlText.isNotBlank() && spaceText.isNotBlank()) {
-                                            viewModel.saveEndpoint(
-                                                urlText.trim(),
-                                                tokenText.trim(),
-                                                spaceText.trim(),
-                                                editingCloudEndpointId,
-                                            )
-                                            showAddCloudDialog = false
-                                        }
+                                        viewModel.saveEndpoint(address.getOrThrow(), tokenText.trim(), spaceText, editingCloudEndpointId)
+                                        showAddCloudDialog = false
                                     },
                                 ) {
-                                    Text(if (advancedMode) stringResource(R.string.confirm) else "保存并连接")
+                                    Text("保存")
                                 }
                             }
                         }

@@ -1,5 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
+import android.content.Context
+import dagger.hilt.android.qualifiers.ApplicationContext
 import androidx.room.withTransaction
 import java.net.URI
 import java.util.UUID
@@ -21,7 +23,9 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     private val signingKeys: SyncDeviceSigningKeyStore,
     private val feedScopedConfigReconciler: SyncFeedScopedConfigReconciler,
     private val networkMonitor: LanNetworkMonitor,
+    @ApplicationContext context: Context,
 ) {
+    private val lanPreference = SyncLanPreference(context)
     @Inject lateinit var genesisSnapshotService: SyncGenesisSnapshotService
     @Inject lateinit var runHistoryRecovery: SyncRunHistoryRecovery
     @Inject lateinit var snapshotOwners: SyncSnapshotSpaceOwner
@@ -117,7 +121,8 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         }
         for (space in spaces) coordinator.maintainLocal(space)
         val endpoints = database.syncEndpointDao().listEnabled().filter {
-            transportFilter == null || it.transport.equals(transportFilter, ignoreCase = true)
+            val enabled = !it.transport.equals("LAN", true) || lanPreference.requested
+            enabled && (transportFilter == null || it.transport.equals(transportFilter, ignoreCase = true))
         }
         if (endpoints.isEmpty()) return AndroidSyncRunSummary(0, 0, emptyList())
         val deviceId = database.syncRuntimeDao().findDeviceIdentity()?.deviceId
@@ -218,7 +223,8 @@ class AndroidSyncEndpointRegistry @Inject constructor(
                     database.syncTrustedDeviceDao().updateLastSeen(peer.syncSpaceId, peer.deviceId, System.currentTimeMillis())
                     tlsPeer.client
                 } else {
-                    client
+                    // 设备签名绑定原始请求地址，不能跟随重定向发送代理凭据和业务正文。
+                    client.newBuilder().followRedirects(false).followSslRedirects(false).build()
                 }
                 AndroidSyncHttpEndpointSession(
                     client = sessionClient,
@@ -298,6 +304,7 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     }
 
     private fun normalizeBaseUrl(value: String, transport: String): String {
+        if (transport == "CLOUD") return SyncCloudAddress.normalize(value)
         var trimmed = value.trim().trimEnd('/')
         val uri = runCatching { URI(trimmed) }.getOrElse { error("Invalid Sync endpoint URL") }
         require(uri.scheme.equals("https", ignoreCase = true) || uri.scheme.equals("http", ignoreCase = true)) {

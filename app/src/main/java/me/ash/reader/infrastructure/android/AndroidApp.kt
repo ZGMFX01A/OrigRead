@@ -31,7 +31,9 @@ import me.ash.reader.infrastructure.preference.AutoCheckUpdatesPreference
 import me.ash.reader.infrastructure.preference.SettingsProvider
 import me.ash.reader.infrastructure.rss.OPMLDataSource
 import me.ash.reader.infrastructure.rss.RssHelper
-import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointRegistry
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import me.ash.reader.infrastructure.sync.core.AndroidSyncManager
 import me.ash.reader.infrastructure.sync.core.SyncBackgroundScheduler
 import me.ash.reader.ui.ext.awaitPreferenceCache
@@ -98,8 +100,6 @@ class AndroidApp : Application(), Configuration.Provider {
     @Inject lateinit var diffMapHolder: DiffMapHolder
     @Inject lateinit var translationCacheMaintenance: me.ash.reader.infrastructure.translation.TranslationCacheMaintenance
 
-    @Inject lateinit var syncEndpointRegistry: AndroidSyncEndpointRegistry
-
     // 启动即创建同步管理器，按已保存的开关、前台状态和网络权限恢复局域网服务。
     // 不能依赖同步设置页首次注入，否则普通阅读期间重启后的设备无法接收同步。
     @Inject lateinit var syncManager: AndroidSyncManager
@@ -119,12 +119,18 @@ class AndroidApp : Application(), Configuration.Provider {
             Timber.plant(Timber.DebugTree())
         }
         applicationScope.launch {
-            SyncBackgroundScheduler.runner = { syncEndpointRegistry.syncAll().completed }
             awaitPreferenceCache()
             accountInit()
             workerInit()
             SyncBackgroundScheduler.scheduleCompensation(applicationContext)
-            SyncBackgroundScheduler.enqueueImmediate(applicationContext)
+            // 注册到已启动的前台也会收到 onStart；切回应用时共用同一条持久同步队列。
+            withContext(Dispatchers.Main.immediate) {
+                ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+                    override fun onStart(owner: LifecycleOwner) {
+                        SyncBackgroundScheduler.enqueueImmediate(applicationContext)
+                    }
+                })
+            }
             checkUpdate()
         }
         Coil.setImageLoader(imageLoader)

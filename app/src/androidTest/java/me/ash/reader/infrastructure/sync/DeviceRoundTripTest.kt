@@ -9,6 +9,7 @@ import kotlinx.coroutines.withTimeout
 import me.ash.reader.infrastructure.android.AndroidApp
 import me.ash.reader.infrastructure.android.MainActivity
 import me.ash.reader.infrastructure.db.AndroidDatabase
+import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointConfig
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 
@@ -51,6 +52,8 @@ class DeviceRoundTripTest {
                         verifyReturn()
                         synchronize()
                         send("DONE ${verifyReturn()}")
+                        val cloud = InstrumentationRegistry.getArguments().getString("cloudPort")
+                        if (cloud != null) cloudRoundTrip(cloud, input, ::send)
                     } finally {
                         manager.setLanSyncEnabled(false).join()
                     }
@@ -64,7 +67,7 @@ class DeviceRoundTripTest {
         do {
             val summary = manager.syncNow()
             check(summary.succeeded > 0 && summary.completed) {
-                "同步失败：$summary，${manager.listRunHistory().firstOrNull()}"
+                "同步失败：$summary，${manager.listRunHistory().firstOrNull { it.status == "FAILED" }}"
             }
         } while (summary.moreWork)
     }
@@ -97,5 +100,28 @@ class DeviceRoundTripTest {
         val row = rows.single { it.title == "Sync item 0" }
         check(row.isStarred && !row.isUnread)
         return rows.size
+    }
+
+    /** 保留配对端点、关闭 LAN 后，收藏和已读只能经过独立服务器。 */
+    private suspend fun cloudRoundTrip(port: String, input: java.io.BufferedReader, send: (String) -> Unit) {
+        val lan = manager.listEndpoints().single { it.transport == "LAN" }
+        manager.setLanSyncEnabled(false).join()
+        send("OFFLINE")
+        check(input.readLine() == "CLOUD")
+        manager.saveEndpoint(AndroidSyncEndpointConfig(syncSpaceId = lan.syncSpaceId, baseUrl = "http://127.0.0.1:$port"))
+        synchronize()
+        val account = app.accountService.getCurrentAccount()
+        val db = AndroidDatabase.getInstance(app)
+        val id = requireNotNull(account.id)
+        val feed = db.feedDao().queryAll(id).single { it.name == "OrigRead LAN fixture" }
+        suspend fun article() = db.articleDao().queryAllByFeedId(id, feed.id).single { it.title == "Sync item 1" }
+        app.localRssService.markAsStarred(account, article().id, true)
+        synchronize()
+        send("CLOUD_STAR")
+        check(input.readLine() == "CLOUD_READ")
+        synchronize()
+        val row = article()
+        check(row.isStarred && !row.isUnread)
+        send("CLOUD_DONE")
     }
 }

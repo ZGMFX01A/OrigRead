@@ -151,9 +151,8 @@ class AndroidSyncManager @Inject constructor(
         return discoveryProvider ?: AndroidNsdDiscoveryProvider(context).also { discoveryProvider = it }
     }
 
-    private val lanPreferences =
-        context.getSharedPreferences("origread_sync_runtime", Context.MODE_PRIVATE)
-    private val initialLanRequested = lanPreferences.getBoolean(PREF_LAN_REQUESTED, false)
+    private val lanPreferences = SyncLanPreference(context)
+    private val initialLanRequested = lanPreferences.requested
 
     private val _syncState = MutableStateFlow(
         SyncManagerState(isLanRequested = initialLanRequested),
@@ -307,7 +306,7 @@ class AndroidSyncManager @Inject constructor(
             // This switch represents user intent rather than the lifetime of the current socket.
             // Persist it so process death/app upgrade cannot silently disable LAN sync. Runtime
             // activation is still gated by foreground, permission and LAN availability below.
-            lanPreferences.edit().putBoolean(PREF_LAN_REQUESTED, enabled).apply()
+            lanPreferences.requested = enabled
             lanRequested.set(enabled)
             _syncState.update { it.copy(isLanRequested = enabled) }
             if (!enabled) {
@@ -444,8 +443,6 @@ class AndroidSyncManager @Inject constructor(
     }
 
     private companion object {
-        // 保存用户开启 LAN 同步的意图，生命周期暂停不会取消该意图。
-        const val PREF_LAN_REQUESTED = "lan_requested"
         // 自动发现与反熵间隔、失败退避范围，限制离线重试对局域网的负担。
         const val RECONNECT_INITIAL_MS = 5_000L
         const val RECONNECT_MAX_MS = 60_000L
