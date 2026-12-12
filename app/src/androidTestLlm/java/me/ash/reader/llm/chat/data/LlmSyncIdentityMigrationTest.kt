@@ -1,6 +1,9 @@
 package me.ash.reader.llm.chat.data
 
 import androidx.room.testing.MigrationTestHelper
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -9,6 +12,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import me.ash.reader.infrastructure.sync.core.MIGRATION_CHAT_17_18
 import me.ash.reader.infrastructure.sync.core.MIGRATION_CHAT_18_19
+import me.ash.reader.infrastructure.sync.core.MIGRATION_CHAT_19_20
 
 /** R10 SYNC-0 Chat 独立库身份映射迁移回归。 */
 @RunWith(AndroidJUnit4::class)
@@ -140,10 +144,48 @@ class LlmSyncIdentityMigrationTest {
         }
     }
 
+    /** 仓库没有导出 v20。用真实 v19 和正式迁移产生中间版本，关库后从 v20 独立升级。 */
+    private fun createChatWithFrozenCut() {
+        helper.createDatabase(TEST_DATABASE_NAME, MIGRATION_CHAT_19_20.startVersion).apply {
+            execSQL("INSERT INTO llm_conversations (id,title,created_at,updated_at) VALUES ('chat','已有会话',1,1)")
+            close()
+        }
+        val callback = object : SupportSQLiteOpenHelper.Callback(MIGRATION_CHAT_19_20.endVersion) {
+            // 必须在上一步创建的真实旧库上升级，不能用空库替代。
+            override fun onCreate(db: SupportSQLiteDatabase) = error("Missing v19 Chat database")
+
+            /** SQLite 负责事务和版本切换，迁移本身复用正式 Chat 库注册的实现。 */
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                assertEquals(MIGRATION_CHAT_19_20.startVersion, oldVersion)
+                assertEquals(MIGRATION_CHAT_19_20.endVersion, newVersion)
+                MIGRATION_CHAT_19_20.migrate(db)
+            }
+        }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context).name(TEST_DATABASE_NAME).callback(callback).build()
+        val db = FrameworkSQLiteOpenHelperFactory().create(config)
+        try {
+            db.writableDatabase.execSQL("""INSERT INTO sync_projection_genesis_cut
+                (syncSpaceId,crossDbCutId,replicationLaneId,actorIncarnationId,sequence,capturedAt)
+                VALUES ('space','cut','AI_HISTORY','actor',9,100)""")
+        } finally {
+            db.close()
+        }
+    }
+
+    /** 验证既有聊天、跨库固定前缀与新建回执表在同一个升级库中可用。 */
     @Test
     fun migration20To21_preservesChatAndAddsDurableApplyReceipts() {
-        helper.createDatabase(TEST_DATABASE_NAME, 20).close()
-        helper.runMigrationsAndValidate(TEST_DATABASE_NAME, 21, true, MIGRATION_CHAT_20_21).apply {
+        createChatWithFrozenCut()
+        helper.runMigrationsAndValidate(TEST_DATABASE_NAME, MIGRATION_CHAT_20_21.endVersion, true, MIGRATION_CHAT_20_21).apply {
+            query("SELECT title FROM llm_conversations WHERE id='chat'").use {
+                check(it.moveToFirst())
+                assertEquals("已有会话", it.getString(0))
+            }
+            query("SELECT sequence FROM sync_projection_genesis_cut WHERE crossDbCutId='cut'").use {
+                check(it.moveToFirst())
+                assertEquals(9L, it.getLong(0))
+            }
             execSQL("""INSERT INTO llm_sync_apply_journal
                 (operationId,syncSpaceId,entityType,entitySyncId,entityGeneration,operationJson,materialized)
                 VALUES('operation','space','message','message',0,'{}',1)""")
@@ -173,7 +215,31 @@ class LlmSyncIdentityMigrationTest {
         }
     }
 
+    /** 新增正文义务不应改变已落 Chat 但尚待 Reader 清理的回执。 */
+    @Test
+    fun migration22To23_keepsOutstandingReaderCleanup() {
+        val cleanup = """["pending-reference"]"""
+        helper.createDatabase(TEST_DATABASE_NAME, MIGRATION_CHAT_22_23.startVersion).apply {
+            execSQL("""INSERT INTO llm_sync_apply_journal
+                (operationId,syncSpaceId,entityType,entitySyncId,entityGeneration,operationJson,materialized,readerBlobCleanupJson)
+                VALUES ('operation','space','message','message',0,'{}',1,?)""", arrayOf(cleanup))
+            close()
+        }
+        helper.runMigrationsAndValidate(TEST_DATABASE_NAME, MIGRATION_CHAT_22_23.endVersion, true, MIGRATION_CHAT_22_23).apply {
+            query("SELECT readerBlobCleanupJson FROM llm_sync_apply_journal WHERE operationId='operation'").use {
+                check(it.moveToFirst())
+                assertEquals(cleanup, it.getString(0))
+            }
+            query("SELECT COUNT(*) FROM llm_snapshot_body_obligation").use {
+                check(it.moveToFirst())
+                assertEquals(0, it.getInt(0))
+            }
+            close()
+        }
+    }
+
     private companion object {
+        /** 只用于单个迁移测试，禁止打开应用正在使用的聊天库。 */
         const val TEST_DATABASE_NAME = "origread-chat-sync-identity-migration-test"
     }
 }
