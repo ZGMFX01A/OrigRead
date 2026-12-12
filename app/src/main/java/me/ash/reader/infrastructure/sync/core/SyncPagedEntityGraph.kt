@@ -10,9 +10,12 @@ internal object SyncPagedEntityGraph {
 
     /** 输入为已冻结的单一 bundle；只复用轻量父元数据，不缓存正文或跨调用的有效性。 */
     fun requireComplete(store: SyncPagedSnapshotStore, bundle: String) {
+        // 同一订阅源可能有数千篇连续文章。只复用上一个已核对墓碑的父实体，不跨冻结视图。
+        var previous: SyncSnapshotEntityMetadata? = null
         for (entity in store.derived.entities(SyncPagedSnapshotStore.RecordFilter(bundle))) {
             for (dependency in entity.parents) {
-                val parent = readParent(store, bundle, dependency)
+                val parent = previous?.takeIf { it.type == dependency.type && it.id == dependency.id }
+                    ?: readParent(store, bundle, dependency).also { previous = it }
                 check(dependency.generation == null || dependency.generation == parent.generation) {
                     "SNAPSHOT_CORRUPTED: parent generation differs"
                 }

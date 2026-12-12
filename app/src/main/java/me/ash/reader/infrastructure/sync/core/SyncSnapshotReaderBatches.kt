@@ -20,14 +20,19 @@ class SyncSnapshotReaderBatches @Inject constructor(private val database: Androi
                 val record = phase.prepare(input.next())
                 Pending(record.key, Json.encodeToString(record).toByteArray(Charsets.UTF_8).size.toLong(), record)
             }
-        }, write)
+        }) { batch ->
+            for (record in batch) {
+                SyncSnapshotCancellation.checkpoint()
+                write(record)
+            }
+        }
     }
 
     /** 字段的候选、胜者与最后业务键在同一批次提交，不再二次扫描已恢复的数据。 */
     suspend fun applyFields(
         phase: Phase,
         records: Sequence<SyncSnapshotFieldIndex.Entry>,
-        write: suspend (SyncSnapshotFieldIndex.Entry) -> Unit,
+        write: suspend (List<SyncSnapshotFieldIndex.Entry>) -> Unit,
     ) {
         val input = records.filterAfter(phase) { it.record.key }
         commitBatches(phase, {
@@ -45,24 +50,26 @@ class SyncSnapshotReaderBatches @Inject constructor(private val database: Androi
     }
 
     /** 写事务外准备下一项，超大记录独占一批；持锁区只包含业务写入及进度。 */
-    private suspend fun <T> commitBatches(phase: Phase, next: suspend () -> Pending<T>?, write: suspend (T) -> Unit) {
+    private suspend fun <T> commitBatches(phase: Phase, next: suspend () -> Pending<T>?, write: suspend (List<T>) -> Unit) {
         var pending = next()
         while (pending != null) {
             SyncSnapshotCancellation.checkpoint()
-            val batch = mutableListOf<Pending<T>>()
+            val batch = mutableListOf<T>()
+            var lastKey = pending.key
             var bytes = 0L
             while (pending != null && batch.size < BATCH_ROWS) {
                 if (batch.isNotEmpty() && bytes + pending.bytes > BATCH_BYTES) break
-                batch.add(pending)
+                batch.add(pending.value)
+                lastKey = pending.key
                 bytes += pending.bytes
                 pending = next()
             }
             database.syncProjectionMutex.withLock {
                 database.withTransaction {
                     val started = System.nanoTime()
-                    for (record in batch) { SyncSnapshotCancellation.checkpoint(); write(record.value) }
+                    write(batch)
                     database.snapshotInstallProgressDao().save(SyncSnapshotInstallProgress(phase.manifest.snapshotBundleId,
-                        phase.name, phase.manifest.rootHash, batch.last().key))
+                        phase.name, phase.manifest.rootHash, lastKey))
                     SyncSnapshotTrace.transactionHold(System.nanoTime() - started)
                 }
             }

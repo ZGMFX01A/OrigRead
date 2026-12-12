@@ -226,6 +226,14 @@ interface SyncInboxDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFieldCandidate(value: SyncFieldCandidateEntity)
 
+    /** 快照批次保留每个候选，不按当前胜者去重。 */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFieldCandidates(values: List<SyncFieldCandidateEntity>)
+
+    /** 同一字段跨代共用胜者主键，必须按原始裁决顺序写入。 */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFieldVersionRows(values: List<SyncFieldVersionEntity>)
+
     @Transaction
     suspend fun upsertFieldVersion(value: SyncFieldVersionEntity) {
         upsertFieldCandidate(SyncFieldCandidateEntity(value))

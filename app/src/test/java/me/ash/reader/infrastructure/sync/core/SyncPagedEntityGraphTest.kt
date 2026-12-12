@@ -71,6 +71,7 @@ class SyncPagedEntityGraphTest {
             """{"conversationSyncId":"conversation","assistantMessageSyncId":"message","contentSnapshot":"${"x".repeat(largeBodySize)}"}""")
         f.roots = (1..evidenceCount).map { entity("evidence_block", "e$it", """{"contextRefSyncId":"context"}""") }
         SyncPagedEntityGraph.requireComplete(f.store, "fixed-root")
+        assertEquals(1, f.parentReads["context_ref" to "context"])
         assertEquals(0, f.bodyReads)
     }
 
@@ -91,6 +92,19 @@ class SyncPagedEntityGraphTest {
             entity("article", "a2", """{"feedSyncId":"f","feedGeneration":3}"""))
         assertThrows(IllegalStateException::class.java) { SyncPagedEntityGraph.requireComplete(f.store, "b") }
         assertEquals(0, f.bodyReads)
+    }
+
+    /** 不同 Feed 即使代次相同也必须独立检查是否已删除。 */
+    @Test fun nextFeedDoesNotInheritThePreviousParentProof() {
+        val f = Fixture()
+        for (id in listOf("first", "second")) {
+            f.parents["feed" to id] = entity("feed", id, """{"groupSyncId":"g"}""")
+        }
+        f.roots = listOf(entity("article", "a1", """{"feedSyncId":"first"}"""),
+            entity("article", "a2", """{"feedSyncId":"second"}"""))
+        f.deleted.add("feed" to "second")
+        assertThrows(IllegalStateException::class.java) { SyncPagedEntityGraph.requireComplete(f.store, "b") }
+        assertEquals(1, f.parentReads["feed" to "second"])
     }
 
     @Test fun missingAndDeletedParentsRemainErrors() {
