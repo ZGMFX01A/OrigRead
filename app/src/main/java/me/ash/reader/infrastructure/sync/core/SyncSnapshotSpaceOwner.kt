@@ -17,6 +17,8 @@ import java.util.concurrent.ConcurrentHashMap
 class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Context) {
     private val database = SyncSnapshotJobsDatabase(context).writableDatabase
     private val current = SyncSnapshotAccess.ownedSpace
+    // 本机维护与远端提交走同一条按空间排队的入口，等待时不持有 SQLite 或业务锁。
+    private val admissions = SyncPeerSessions()
     private val executors = ConcurrentHashMap<String, Job>()
     data class Input(val space: String, val identity: String, val phase: String)
 
@@ -27,6 +29,11 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     /** 异步调用者返回或取消不能提前释放拥有权；finally 等事务及子工作实际退出。 */
     suspend fun <T> run(input: Input, action: suspend () -> T): T {
         if (current.get() == input.space) return action()
+        return admissions.run(input.space) { execute(input, action) }
+    }
+
+    /** 真正取得执行权后再检查持久恢复身份，上一代写完终态才会唤醒下一位。 */
+    private suspend fun <T> execute(input: Input, action: suspend () -> T): T {
         val generation = claim(input)
         executors[input.space] = checkNotNull(currentCoroutineContext()[Job]) { "SNAPSHOT_JOB_OWNER_MISSING" }
         var state = "COMPLETED"

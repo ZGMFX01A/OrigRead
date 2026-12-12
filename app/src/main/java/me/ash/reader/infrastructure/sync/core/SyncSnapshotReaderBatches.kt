@@ -14,26 +14,53 @@ class SyncSnapshotReaderBatches @Inject constructor(private val database: Androi
 
     /** 输入已按稳定键排序，恢复只跳过当前 root 已完成的范围。 */
     suspend fun apply(phase: Phase, records: Sequence<SyncSnapshotRecord>, write: suspend (SyncSnapshotRecord) -> Unit) {
+        val input = records.filterAfter(phase) { it.key }
+        commitBatches(phase, {
+            if (!input.hasNext()) null else {
+                val record = phase.prepare(input.next())
+                Pending(record.key, Json.encodeToString(record).toByteArray(Charsets.UTF_8).size.toLong(), record)
+            }
+        }, write)
+    }
+
+    /** 字段的候选、胜者与最后业务键在同一批次提交，不再二次扫描已恢复的数据。 */
+    suspend fun applyFields(
+        phase: Phase,
+        records: Sequence<SyncSnapshotFieldIndex.Entry>,
+        write: suspend (SyncSnapshotFieldIndex.Entry) -> Unit,
+    ) {
+        val input = records.filterAfter(phase) { it.record.key }
+        commitBatches(phase, {
+            if (!input.hasNext()) null else input.next().let { Pending(it.record.key, it.bytes, it) }
+        }, write)
+    }
+
+    private data class Pending<T>(val key: String, val bytes: Long, val value: T)
+
+    /** 只接受同一输出根的断点，跨批次仍遵循数据库 BINARY 顺序。 */
+    private suspend fun <T> Sequence<T>.filterAfter(phase: Phase, key: (T) -> String): Iterator<T> {
         val progress = database.snapshotInstallProgressDao().find(phase.manifest.snapshotBundleId, phase.name)
         check(progress == null || progress.rootHash == phase.manifest.rootHash) { "SNAPSHOT_CONFLICT: install progress names another root" }
-        val input = records.filter { progress == null || follows(it.key, progress.cursor) }.iterator()
-        var pending: SyncSnapshotRecord? = null
-        while (pending != null || input.hasNext()) {
+        return filter { progress == null || follows(key(it), progress.cursor) }.iterator()
+    }
+
+    /** 写事务外准备下一项，超大记录独占一批；持锁区只包含业务写入及进度。 */
+    private suspend fun <T> commitBatches(phase: Phase, next: suspend () -> Pending<T>?, write: suspend (T) -> Unit) {
+        var pending = next()
+        while (pending != null) {
             SyncSnapshotCancellation.checkpoint()
-            val batch = mutableListOf<SyncSnapshotRecord>()
+            val batch = mutableListOf<Pending<T>>()
             var bytes = 0L
-            while (batch.size < BATCH_ROWS && (pending != null || input.hasNext())) {
-                val record = pending ?: phase.prepare(input.next())
-                pending = null
-                val size = Json.encodeToString(record).toByteArray(Charsets.UTF_8).size.toLong()
-                if (batch.isNotEmpty() && bytes + size > BATCH_BYTES) { pending = record; break }
-                batch.add(record)
-                bytes += size
+            while (pending != null && batch.size < BATCH_ROWS) {
+                if (batch.isNotEmpty() && bytes + pending.bytes > BATCH_BYTES) break
+                batch.add(pending)
+                bytes += pending.bytes
+                pending = next()
             }
             database.syncProjectionMutex.withLock {
                 database.withTransaction {
                     val started = System.nanoTime()
-                    for (record in batch) { SyncSnapshotCancellation.checkpoint(); write(record) }
+                    for (record in batch) { SyncSnapshotCancellation.checkpoint(); write(record.value) }
                     database.snapshotInstallProgressDao().save(SyncSnapshotInstallProgress(phase.manifest.snapshotBundleId,
                         phase.name, phase.manifest.rootHash, batch.last().key))
                     SyncSnapshotTrace.transactionHold(System.nanoTime() - started)

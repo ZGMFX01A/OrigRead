@@ -7,10 +7,9 @@ import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
-/** 全部候选保留后才计算字段 winner，业务安装事务由调用者持有。 */
+/** 每个字段的最后一条候选与胜者共同提交；中断后从同一业务键继续。 */
 class SyncPagedFieldRestore @Inject constructor(
     private val database: AndroidDatabase,
-    private val store: SyncPagedSnapshotStore,
     private val index: SyncSnapshotFieldIndex,
 ) {
     @Inject lateinit var batches: SyncSnapshotReaderBatches
@@ -22,13 +21,16 @@ class SyncPagedFieldRestore @Inject constructor(
     /** 每次恢复一个候选/字段，因果元数据不能只跟随当前传输页中的 winner。 */
     suspend fun restore(options: Options) {
         val filter = SyncPagedSnapshotStore.RecordFilter(options.bundleId, options.lane, "FIELD_VERSION")
-        batches.apply(SyncSnapshotReaderBatches.Phase(options.manifest, "fields:${options.lane}"), store.compactRecords(filter)) { record ->
-            database.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(restoredVersion(options, record)))
-        }
-        // 候选全部持久化后再按相同的字节和条数预算恢复胜者，不为每个字段单独提交事务。
-        val phase = SyncSnapshotReaderBatches.Phase(options.manifest, "winners:${options.lane}")
-        batches.apply(phase, index.winners(filter)) { record ->
-            database.syncInboxDao().upsertFieldVersion(restoredVersion(options, record))
+        val phase = SyncSnapshotReaderBatches.Phase(options.manifest, "registers:v2:${options.lane}")
+        val inbox = database.syncInboxDao()
+        batches.applyFields(phase, index.entries(filter)) { entry ->
+            val version = restoredVersion(options, entry.record)
+            inbox.upsertFieldCandidate(SyncFieldCandidateEntity(version))
+            // 只在该字段最后一个候选写完后更新胜者。候选已经持久化，无需重复 REPLACE。
+            entry.winner?.let { winner ->
+                val selected = if (winner === entry.record) version else restoredVersion(options, winner)
+                inbox.upsertFieldVersionRow(selected)
+            }
         }
     }
 

@@ -2,7 +2,6 @@ package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -12,7 +11,7 @@ import kotlinx.serialization.json.long
 class SyncPagedAliasProjection @Inject constructor(
     private val store: SyncPagedSnapshotStore,
     private val aliases: AndroidSyncAliasResolver,
-    private val resolver: SyncPagedFieldResolver,
+    private val index: SyncSnapshotFieldIndex,
 ) {
     data class Options(val space: String, val bundle: String, val record: SyncSnapshotRecord) {
         constructor(manifest: SyncPagedSnapshotManifest, record: SyncSnapshotRecord) : this(manifest.syncSpaceId, manifest.snapshotBundleId, record)
@@ -27,20 +26,32 @@ class SyncPagedAliasProjection @Inject constructor(
         val members = aliases.componentMembers(options.space, type, id, generation)
         val filter = SyncPagedSnapshotStore.RecordFilter(options.bundle,
             SyncSnapshotRecordLane.entityLane(type), entityType = type, generation = generation)
+        if (members.size == 1 && id in members) {
+            return projectSingle(options.record, filter.copy(kind = "FIELD_VERSION", entitySyncId = id), type)
+        }
         val fields = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
         for (member in members.sorted()) {
             val entity = store.records(filter.copy(kind = "ENTITY", entitySyncId = member)).firstOrNull()
             if (entity != null) fields.putAll(entity.value.getValue("fields").jsonObject)
         }
         for (name in fields.keys.toList()) {
-            val field = if (type == "article" && name == "fullContentHash") SYNC_ARTICLE_FULL_CONTENT_FIELD else name
-            val candidates = { members.asSequence().flatMap { member ->
-                store.derived.fields(filter.copy(kind = "FIELD_VERSION", entitySyncId = member, fieldId = field))
-            } }
-            if (name == "fullContentHash" && candidates().none()) continue
-            val winner = resolver.resolveIndexed(SyncPagedFieldResolver.IndexedOptions(fieldId = field, fields = candidates))
+            val winner = index.aliasWinner(filter, members, name) ?: continue
             fields[name] = Json.parseToJsonElement(winner.value.getValue("valueJson").jsonPrimitive.content)
         }
         return options.record.copy(value = JsonObject(value + ("fields" to JsonObject(fields))))
+    }
+
+    /** 独立身份批读同一实体的所有胜者，仍逐字段核对业务投影，不直接相信实体内的初始值。 */
+    private fun projectSingle(record: SyncSnapshotRecord, filter: SyncPagedSnapshotStore.RecordFilter, type: String): SyncSnapshotRecord {
+        val fields = record.value.getValue("fields").jsonObject.toMutableMap()
+        val remaining = fields.keys.toMutableSet()
+        for (winner in index.winners(filter)) {
+            val field = winner.value.getValue("fieldId").jsonPrimitive.content
+            val name = if (type == "article" && field == SYNC_ARTICLE_FULL_CONTENT_FIELD) "fullContentHash" else field
+            if (!remaining.remove(name)) continue
+            fields[name] = Json.parseToJsonElement(winner.value.getValue("valueJson").jsonPrimitive.content)
+        }
+        check(remaining.all { type == "article" && it == "fullContentHash" }) { "SNAPSHOT_CORRUPTED: field has no causally maximal candidate" }
+        return record.copy(value = JsonObject(record.value + ("fields" to JsonObject(fields))))
     }
 }

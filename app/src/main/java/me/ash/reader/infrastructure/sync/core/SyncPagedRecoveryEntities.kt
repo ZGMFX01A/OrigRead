@@ -11,7 +11,7 @@ import kotlinx.serialization.json.put
 data class SyncPagedRecoveryIndex(val localId: String, val targetId: String, val workId: String, val lanes: List<String>)
 
 /** 轻量身份索引驱动恢复；业务正文和历史候选仅按当前实体读取。 */
-class SyncPagedRecoveryEntities @Inject constructor(private val store: SyncPagedSnapshotStore, private val resolver: SyncPagedFieldResolver) {
+class SyncPagedRecoveryEntities @Inject constructor(private val store: SyncPagedSnapshotStore, private val fields: SyncSnapshotFieldIndex) {
     private data class Identity(val lane: String, val type: String, val id: String, val generation: Long)
     private data class Output(val record: SyncSnapshotRecordPersistence.Prepared, val cursor: String, val bytes: Long)
 
@@ -23,6 +23,9 @@ class SyncPagedRecoveryEntities @Inject constructor(private val store: SyncPaged
     /** 候选先以原稳定断点保留，ENTITY 结果再按同 lane 的小批次发布。 */
     private fun mergeLane(index: SyncPagedRecoveryIndex, lane: String) {
         val progress = SyncSnapshotBatchProgress(store.database)
+        val candidates = SyncSnapshotCandidateCopy(store)
+        candidates.copy(SyncSnapshotCandidateCopy.Input(source = index.localId, peer = index.targetId, target = index.workId, lane = lane))
+        candidates.copy(SyncSnapshotCandidateCopy.Input(source = index.targetId, peer = index.localId, target = index.workId, lane = lane))
         val phase = "entities:$lane"
         val cursor = progress.cursor(index.workId, phase)?.let { Json.parseToJsonElement(it).jsonObject }
         var after = cursor?.let { it.getValue("type").jsonPrimitive.content to it.getValue("id").jsonPrimitive.content }
@@ -83,9 +86,6 @@ class SyncPagedRecoveryEntities @Inject constructor(private val store: SyncPaged
         val entity = sequenceOf(index.localId, index.targetId).mapNotNull { id ->
             store.records(filter.copy(bundleId = id, kind = "ENTITY")).firstOrNull()
         }.firstOrNull() ?: error("SNAPSHOT_CORRUPTED: recovery generation has no entity or deletion")
-        for (id in listOf(index.localId, index.targetId)) {
-            SyncSnapshotCandidateCopy(store).copy(SyncSnapshotCandidateCopy.Input(filter.copy(bundleId = id), index.workId))
-        }
         val value = JsonObject(entity.value + ("fields" to mergedFields(index, identity, entity.value.getValue("fields").jsonObject)))
         return SyncSnapshotRecord("ENTITY", SyncSnapshotRecordCodec.key("ENTITY", value), value)
     }
@@ -101,28 +101,14 @@ class SyncPagedRecoveryEntities @Inject constructor(private val store: SyncPaged
 
     /** 字段名称遵循实际产品投影，Article 的大正文版本值在快照中使用对应 hash。 */
     private fun mergedFields(index: SyncPagedRecoveryIndex, identity: Identity, initial: JsonObject): JsonObject {
-        var fields = initial
-        for (field in fieldIds(index, identity)) {
-                val candidates = filter(index.workId, identity).copy(kind = "FIELD_VERSION", fieldId = field)
-                val winner = resolver.resolve(SyncPagedFieldResolver.Options(candidates, field, includeSource = false))
-                val name = if (identity.type == "article" && field == "fullContentHtml") "fullContentHash" else field
-                fields = JsonObject(fields + (name to Json.parseToJsonElement(winner.value.getValue("valueJson").jsonPrimitive.content)))
+        val values = initial.toMutableMap()
+        val candidates = filter(index.workId, identity).copy(kind = "FIELD_VERSION")
+        for (winner in fields.winners(candidates)) {
+            val field = winner.value.getValue("fieldId").jsonPrimitive.content
+            val name = if (identity.type == "article" && field == SYNC_ARTICLE_FULL_CONTENT_FIELD) "fullContentHash" else field
+            values[name] = Json.parseToJsonElement(winner.value.getValue("valueJson").jsonPrimitive.content)
         }
-        return fields
-    }
-
-    /** 先关闭轻量身份游标，再解码当前 winner，避免跨查询持有旧读视图。 */
-    private fun fieldIds(index: SyncPagedRecoveryIndex, identity: Identity): Sequence<String> = sequence {
-        var after: String? = null
-        while (true) {
-            val seek = if (after == null) "" else " AND field_id>?"
-            val args = listOf(index.workId, identity.lane, identity.type, identity.id, identity.generation.toString()) + listOfNotNull(after)
-            val batch = store.database.rawQuery("SELECT DISTINCT field_id FROM sync_paged_snapshot_record WHERE snapshot_bundle_id=? AND replication_lane_id=? AND entity_type=? AND entity_sync_id=? AND generation=? AND kind='FIELD_VERSION'$seek ORDER BY field_id LIMIT $IDENTITY_BATCH_ROWS", args.toTypedArray()).use { cursor ->
-                buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
-            }
-            if (batch.isEmpty()) break
-            for (field in batch) { after = field; yield(field) }
-        }
+        return JsonObject(values)
     }
 
     /** 关联查询精确限定实体代次，避免跨代次继承候选。 */

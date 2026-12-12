@@ -162,12 +162,6 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     fun records(filter: RecordFilter): Sequence<SyncSnapshotRecord> =
         SyncPagedSnapshotRecords.read(SyncPagedSnapshotRecords.Read(database, filter, ::readRecordJson))
 
-    /** 实际候选导入读取紧凑值，因果裁决和图校验使用独立轻索引。 */
-    internal fun compactRecords(filter: RecordFilter): Sequence<SyncSnapshotRecord> =
-        SyncPagedSnapshotRecords.read(SyncPagedSnapshotRecords.Read(database, filter) {
-            SyncPagedSnapshotText.read(database, SyncPagedSnapshotText.Source.RECORD, it)
-        })
-
     /** winner 通过精确逻辑键读取一次，不再扫描并展开同字段的全部来源。 */
     internal fun fieldRecord(filter: RecordFilter, key: String, includeSource: Boolean = true): SyncSnapshotRecord {
         val id = database.rawQuery("SELECT rowid FROM sync_paged_snapshot_record WHERE snapshot_bundle_id=? AND replication_lane_id=? AND kind='FIELD_VERSION' AND record_key=?",
