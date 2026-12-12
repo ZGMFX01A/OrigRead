@@ -3,6 +3,9 @@ package me.ash.reader.infrastructure.sync
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import android.util.Base64
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -49,11 +52,10 @@ class DeviceRoundTripTest {
                         send("CHECK")
                         check(input.readLine() == "PUSH")
                         synchronize()
-                        verifyReturn()
                         synchronize()
                         send("DONE ${verifyReturn()}")
-                        val cloud = InstrumentationRegistry.getArguments().getString("cloudPort")
-                        if (cloud != null) cloudRoundTrip(cloud, input, ::send)
+                        val cloud = InstrumentationRegistry.getArguments().getString("cloud")
+                        if (cloud == "true") cloudRoundTrip(input, ::send)
                     } finally {
                         manager.setLanSyncEnabled(false).join()
                     }
@@ -73,7 +75,7 @@ class DeviceRoundTripTest {
     }
 
     /** 只读取本次测试来源，逐条核对链接、标题及内容后由业务接口收藏。 */
-    private suspend fun verifyArticlesAndStar(): Int {
+    private suspend fun verifyArticlesAndStar(): String {
         val account = app.accountService.getCurrentAccount()
         val db = AndroidDatabase.getInstance(app)
         val id = requireNotNull(account.id)
@@ -88,27 +90,41 @@ class DeviceRoundTripTest {
             check(article.rawDescription.contains("原文🌍-$index-终"))
         }
         app.localRssService.markAsStarred(account, titles.getValue("Sync item 0").id, true)
-        return articles.size
+        return bodyEvidence(articles.map { it.title to it.rawDescription })
     }
 
     /** 桌面端修改已读后，重复同步必须继续保留两端各自更改的字段。 */
-    private suspend fun verifyReturn(): Int {
+    private suspend fun verifyReturn(): String {
         val db = AndroidDatabase.getInstance(app)
         val id = app.accountService.getCurrentAccountId()
         val feed = db.feedDao().queryAll(id).single { it.name == "OrigRead LAN fixture" }
         val rows = db.articleDao().queryAllByFeedId(id, feed.id)
         val row = rows.single { it.title == "Sync item 0" }
         check(row.isStarred && !row.isUnread)
-        return rows.size
+        return bodyEvidence(rows.map { it.title to it.rawDescription })
+    }
+
+    /** 以标题排序，每个 UTF-8 正文前加长度，避免单条边界变化被总长度掩盖。 */
+    private fun bodyEvidence(rows: List<Pair<String, String>>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        for ((_, body) in rows.sortedBy { it.first }) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(bytes.size).array())
+            digest.update(bytes)
+            total += bytes.size
+        }
+        return "${rows.size} $total ${Base64.encodeToString(digest.digest(), Base64.NO_WRAP)}"
     }
 
     /** 保留配对端点、关闭 LAN 后，收藏和已读只能经过独立服务器。 */
-    private suspend fun cloudRoundTrip(port: String, input: java.io.BufferedReader, send: (String) -> Unit) {
+    private suspend fun cloudRoundTrip(input: java.io.BufferedReader, send: (String) -> Unit) {
         val lan = manager.listEndpoints().single { it.transport == "LAN" }
         manager.setLanSyncEnabled(false).join()
         send("OFFLINE")
         check(input.readLine() == "CLOUD")
-        manager.saveEndpoint(AndroidSyncEndpointConfig(syncSpaceId = lan.syncSpaceId, baseUrl = "http://127.0.0.1:$port"))
+        val url = requireNotNull(input.readLine())
+        manager.saveEndpoint(AndroidSyncEndpointConfig(syncSpaceId = lan.syncSpaceId, baseUrl = url))
         synchronize()
         val account = app.accountService.getCurrentAccount()
         val db = AndroidDatabase.getInstance(app)

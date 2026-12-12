@@ -67,8 +67,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import me.ash.reader.R
 import me.ash.reader.infrastructure.sync.core.SyncStatusPhase
-import me.ash.reader.infrastructure.sync.core.SyncCloudAddress
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import me.ash.reader.ui.component.base.DisplayText
 import me.ash.reader.ui.component.base.FeedbackIconButton
 import me.ash.reader.ui.component.base.OrigReadScaffold
@@ -1193,77 +1191,17 @@ fun SyncSettingsPage(
                 }
             }
 
-            // 添加云端端点弹窗
             if (showAddCloudDialog) {
-                val editingCloudEndpoint = endpoints.firstOrNull { it.endpointId == editingCloudEndpointId }
-                var urlText by remember(editingCloudEndpointId) {
-                    mutableStateOf(editingCloudEndpoint?.baseUrl ?: "https://")
-                }
-                var tokenText by remember(editingCloudEndpointId) {
-                    mutableStateOf(editingCloudEndpoint?.accessToken.orEmpty())
-                }
-                val spaceText = state.syncSpaceId.orEmpty()
-                val address = remember(urlText) { runCatching { SyncCloudAddress.normalize(urlText) } }
-
-                Dialog(onDismissRequest = { showAddCloudDialog = false }) {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text(
-                                text = if (advancedMode) "云端同步服务器" else "同步服务器",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            OutlinedTextField(
-                                value = urlText,
-                                onValueChange = { urlText = it },
-                                label = {
-                                    Text(
-                                        if (advancedMode) {
-                                            "服务器 URL（https://sync.example.org）"
-                                        } else {
-                                            "HTTPS 服务器地址"
-                                        },
-                                    )
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            if (spaceText.isEmpty()) {
-                                Text("请先启用本地同步，或与已有空间的设备配对。")
-                            } else if (address.isFailure && urlText != "https://") {
-                                Text("请输入有效的 HTTPS 地址；HTTP 仅限本机隧道。")
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedTextField(
-                                value = tokenText,
-                                onValueChange = { tokenText = it },
-                                label = { Text("代理令牌（可选，勿填初始化令牌）") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Row(modifier = Modifier.align(Alignment.End)) {
-                                TextButton(onClick = { showAddCloudDialog = false }) {
-                                    Text(stringResource(R.string.cancel))
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Button(
-                                    enabled = address.isSuccess && spaceText.isNotBlank(),
-                                    onClick = {
-                                        viewModel.saveEndpoint(address.getOrThrow(), tokenText.trim(), spaceText, editingCloudEndpointId)
-                                        showAddCloudDialog = false
-                                    },
-                                ) {
-                                    Text("保存")
-                                }
-                            }
-                        }
-                    }
-                }
+                val space = state.syncSpaceId.orEmpty()
+                val endpoint = endpoints.firstOrNull { it.endpointId == editingCloudEndpointId }
+                SyncCloudDialog(
+                    SyncCloudForm(endpoint, space.isNotBlank()),
+                    onSave = { url, token ->
+                        viewModel.saveEndpoint(url, token, space, editingCloudEndpointId)
+                        showAddCloudDialog = false
+                    },
+                    onDismiss = { showAddCloudDialog = false },
+                )
             }
 
             // 局域网访问权限拒绝说明弹窗 (U01)

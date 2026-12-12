@@ -435,7 +435,9 @@ class AndroidSyncHttpEndpointSession(
         }
     }
 
-    private fun path(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+    /** 与桌面端一致，快照 ID 中合法的冒号直接签名，不依赖代理是否保留 %3A。 */
+    private fun path(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("%3A", ":")
 
     @Serializable
     private data class SessionRequest(val deviceId: String, val protocolVersions: List<Int>,

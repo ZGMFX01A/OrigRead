@@ -2,18 +2,17 @@ package me.ash.reader.infrastructure.sync.core
 
 import java.net.URI
 
-/** 云端只接受可信 HTTPS；本机明文仅限回环隧道，不将密钥发往明文局域网。 */
+/** 自建服务器支持显式 HTTP；省略协议时使用 HTTPS，连接失败不自动降低协议。 */
 object SyncCloudAddress {
     /** UI 允许省略 HTTPS 前缀，存储和连接必须使用同一套校验。 */
     fun normalize(input: String): String {
-        val value = input.trim().trimEnd('/')
+        val value = input.trim()
         val address = if ("://" in value) value else "https://$value"
         val uri = URI.create(address)
         require(!uri.host.isNullOrBlank() && uri.userInfo == null && uri.rawQuery == null && uri.rawFragment == null) {
             "请输入不带凭据、参数或片段的服务器地址"
         }
-        val tunnel = uri.scheme == "http" && uri.host in setOf("127.0.0.1", "[::1]", "localhost")
-        require(uri.scheme == "https" || tunnel) { "云同步需要 HTTPS，只有本机隧道允许 HTTP" }
-        return address
+        require(uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) { "服务器地址需要 HTTP 或 HTTPS" }
+        return uri.scheme.lowercase() + "://" + address.substringAfter("://").trimEnd('/')
     }
 }
