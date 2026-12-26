@@ -61,6 +61,43 @@ class SyncAuthLedgerSecurityTest {
         }
     }
 
+    /** 无目标成员事件不能先入账再导致名册投影失败；同一序号随后仍可接收有效授权。 */
+    @Test fun targetlessMembershipNeverAdvancesLedger(): Unit = runBlocking {
+        val f = Fixture()
+        val root = f.root()
+        val missing = f.signed(SyncAuthObjectType.MEMBER_GRANT, 1)
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { f.service.appendAuthObjects("space", listOf(missing)) }
+        }
+        assertEquals(listOf(root), f.service.getAuthLedger("space").objects)
+        val valid = f.signed(SyncAuthObjectType.MEMBER_GRANT, 1, "member")
+        f.service.appendAuthObjects("space", listOf(valid))
+        assertEquals(listOf(root, valid), f.service.getAuthLedger("space").objects)
+        val legacy = SyncGrantHistory(listOf(root, missing), SyncValidatedAuthObjects())
+        assertEquals(setOf("owner"), legacy.project(emptyMap()).keys)
+    }
+
+    /** 带真签名的错误公钥也不能占用授权序号；补交同序号的有效密钥后可正常投影。 */
+    @Test fun malformedMemberKeyNeverPoisonsTrust(): Unit = runBlocking {
+        val f = Fixture()
+        val root = f.root()
+        val payloads = listOf("[]", "null", """{"publicKeySpkiBase64":""}""", """{"publicKeySpkiBase64":{}}""",
+            """{"publicKeySpkiBase64":null}""", """{"publicKeySpkiBase64":123}""")
+        for (payload in payloads) {
+            val invalid = f.signed(SyncAuthObjectType.MEMBER_GRANT, 1, target = "member", payload = payload)
+            assertTrue(SyncAuthWireCodec.verify(invalid, f.keys.publicKeySpkiBase64("owner"), f.keys))
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { f.service.appendAuthObjects("space", listOf(invalid)) }
+            }
+            assertEquals(listOf(root), f.service.getAuthLedger("space").objects)
+        }
+        val key = f.keys.publicKeySpkiBase64("member")
+        val valid = f.signed(SyncAuthObjectType.MEMBER_GRANT, 1, target = "member", payload = """{"publicKeySpkiBase64":"$key"}""")
+        f.service.appendAuthObjects("space", listOf(valid))
+        val history = SyncGrantHistory(f.service.getAuthLedger("space").objects, SyncValidatedAuthObjects())
+        assertEquals(key, history.project(emptyMap())["member"]?.publicKeySpkiBase64)
+    }
+
     @Test fun secondSelfSignedRootCannotReplaceTrust(): Unit = runBlocking {
         val f = Fixture()
         f.root()

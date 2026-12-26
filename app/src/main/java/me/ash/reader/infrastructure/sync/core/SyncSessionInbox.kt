@@ -11,13 +11,15 @@ class SyncSessionInbox @Inject constructor(
 ) {
     /** 未完成安装先恢复；预检只按本机策略重放，不能因当前 Peer 暂停而丢失本机投影。 */
     internal suspend fun preflight(peer: SyncSessionPeer, progress: SyncSessionProgressLog) {
-        project(peer, peer.localPolicy, progress)
-        reconciler.reconcile(peer.space)
+        project(peer, peer.logPolicy, progress)
+        // 共享规则尚不可见时不能把半安装的配置反向捕获成本空间的新操作。
+        if (peer.options.sharedConfigDeferred) progress.deferRemainder() else reconciler.reconcile(peer.space)
     }
 
     /** 业务失败直接中止，不将失败操作当作待依赖操作。 */
     internal suspend fun project(peer: SyncSessionPeer, policy: Map<String, String>, progress: SyncSessionProgressLog) {
-        val request = SyncProjectionRequest(space = peer.space, limit = peer.limit, now = peer.now, policy = policy)
+        val request = SyncProjectionRequest(space = peer.space, limit = peer.limit, now = peer.now, policy = policy,
+            sharedConfigDeferred = peer.options.sharedConfigDeferred)
         repeat(SYNC_SESSION_BATCHES) {
             val handler = peer.options.applyHandler
             val batch = if (handler == null) {
@@ -37,9 +39,13 @@ class SyncSessionInbox @Inject constructor(
         blobs.fetch(batch)
     }
 
-    /** 只为实际接纳的操作请求正文；历史拒绝即使重放也不消费。 */
-    internal suspend fun accepted(page: SyncOperationPage) =
-        page.operations.filter { database.syncInboxDao().find(it.operationId)?.state != "REJECTED" }
+    /** ACK 后按当前持久状态批量筛选，历史拒绝重放不下载正文，保留原始传输顺序。 */
+    internal suspend fun accepted(page: SyncOperationPage): List<SyncOperationEnvelope> {
+        val ids = page.operations.map { it.operationId }
+        val inbox = database.syncInboxDao()
+        val admitted = ids.chunked(SQLITE_BIND_LIMIT).flatMap { inbox.admittedIds(it) }.toHashSet()
+        return page.operations.filter { it.operationId in admitted }
+    }
 
     /** 按当前域查询，避免无关暂停域阻塞已协商范围。 */
     private suspend fun pending(space: String, paused: List<String>, limit: Int): List<SyncInboxOperationEntity> {
@@ -60,6 +66,8 @@ class SyncSessionInbox @Inject constructor(
     }
 
     companion object {
+        /** 旧版 Android SQLite 单条语句支持的绑定参数数量。 */
+        private const val SQLITE_BIND_LIMIT = 999
         /** 激活前只需确认是否仍存在一条待应用记录。 */
         private const val TAIL_PROBE = 1
     }

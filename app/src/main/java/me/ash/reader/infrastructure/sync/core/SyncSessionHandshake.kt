@@ -21,6 +21,10 @@ data class SyncSessionOptions(
     val applyHandler: SyncRemoteApplyHandler? = null,
     val allowStableGc: Boolean = false,
     val automaticMaintenance: Boolean = false,
+    /** 注册表的单轮空间准备：有持久安装围栏时由恢复完成的连接执行。 */
+    val prepareAfterRecovery: (suspend (String) -> Unit)? = null,
+    /** 其他账户正在安装，当前轮只延期涉及共享配置的工作，不改本机偏好或原快照范围。 */
+    val sharedConfigDeferred: Boolean = false,
     val onProgress: suspend (SyncSessionProgress) -> Unit = {},
 )
 
@@ -39,6 +43,8 @@ internal class SyncSessionPeer(
     val limit = minOf(options.maxOperations, capabilities.maxOperationBatch)
     val chunk = minOf(LOCAL_BLOB_CHUNK, capabilities.maxBlobChunkBytes)
     val now = options.now
+    /** 日志临时范围与固定根的协商范围分离，避免恢复时把临时限制写入快照交付义务。 */
+    val logPolicy = if (options.sharedConfigDeferred) localPolicy + (SyncReplicationLane.CONFIG.wireName to "PAUSED") else localPolicy
 }
 
 /** 协商完成且空间和设备匹配，才允许交换 AUTH。 */
@@ -158,7 +164,10 @@ internal class SyncSessionAuthority(
 }
 
 /** 当前对端历史与生效域；刷新原子替换视图，固定拉取目标由消费方另存。 */
-internal class SyncRemoteWindow(private val peer: SyncSessionPeer) {
+internal class SyncRemoteWindow(
+    private val peer: SyncSessionPeer,
+    private val localPolicy: Map<String, String> = peer.localPolicy,
+) {
     private lateinit var state: SyncStateVectorResponse
     val policy get() = state.policyByLane
     val lanes get() = peer.capabilities.replicationLanes.filter { policy.enabled(it) }.toSet()
@@ -170,7 +179,7 @@ internal class SyncRemoteWindow(private val peer: SyncSessionPeer) {
         val remote = peer.session.getRemoteStateVector()
         val policy = remote.policyByLane.toMutableMap()
         for (lane in requiredLanes) check(policy.enabled(lane)) { "Remote endpoint disabled required Sync core lane: $lane" }
-        policy.putAll(peer.localPolicy.filterValues { it != "ENABLED" })
+        policy.putAll(localPolicy.filterValues { it != "ENABLED" })
         for (lane in SyncReplicationLane.entries) {
             if (lane.wireName !in peer.capabilities.replicationLanes) policy[lane.wireName] = "PAUSED"
         }

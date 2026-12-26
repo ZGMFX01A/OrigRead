@@ -29,8 +29,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
-/** LAN 单批拉取、接收和投影共用已有协议上限。 */
-private const val LAN_OPERATION_BATCH = 500
 private val CHALLENGE_NONCE = Regex("^[A-Za-z0-9._~-]{16,128}$")
 private const val MAX_UNREFERENCED_BLOB_BYTES = 256L * 1024L * 1024L
 private const val MAX_STAGED_BLOB_BYTES_PER_PEER = 512L * 1024L * 1024L
@@ -405,9 +403,9 @@ class AndroidSyncLanSocketListener @Inject constructor(
                     ),
                 )
             request.method == "GET" && segments.getOrNull(3) == "state" ->
-                jsonResponse(200, SyncStateVectorResponse(coverage = coverage(syncSpaceId), policyByLane = policy(syncSpaceId)))
+                jsonResponse(200, SyncLanRelay(database, syncSpaceId, ::policy).state())
             request.method == "GET" && segments.getOrNull(3) == "operations" ->
-                jsonResponse(200, requestOperations(syncSpaceId, uri.query))
+                requestOperations(syncSpaceId, uri.query)
             request.method == "POST" && segments.getOrNull(3) == "operations" ->
                 pushOperations(syncSpaceId, request.body)
             request.method == "GET" && segments.getOrNull(3) == "auth" && segments.getOrNull(4) == "ledger" ->
@@ -487,60 +485,28 @@ class AndroidSyncLanSocketListener @Inject constructor(
         }
     }
 
-    private suspend fun requestOperations(syncSpaceId: String, query: String?): SyncOperationPage {
+    /** 基线缺口按已有协议通知对端先恢复，不能把缺页混在成功响应中。 */
+    private suspend fun requestOperations(syncSpaceId: String, query: String?): HttpResponse {
         val rangesJson = query.orEmpty().split('&')
             .firstOrNull { it.startsWith("ranges=") }
             ?.substringAfter('=')
             ?.let { URLDecoder.decode(it, StandardCharsets.UTF_8.name()) }
-            ?: "[]"
+            ?: error("Missing operation ranges")
         val ranges = json.decodeFromString(ListSerializer(SyncRangeWire.serializer()), rangesJson)
-        require(ranges.size <= LAN_OPERATION_BATCH) { "Too many operation ranges" }
-        val operations = linkedMapOf<String, SyncOperationEnvelope>()
-        for (range in ranges) {
-            require(policy(syncSpaceId)[range.replicationLaneId] == "ENABLED") { "Replication lane is not enabled" }
-            require(range.fromSequence > 0L && range.toSequence >= range.fromSequence) { "Invalid operation range" }
-            if (operations.size >= LAN_OPERATION_BATCH) break
-            val rows = database.syncOperationDao().listRelayRange(
-                syncSpaceId,
-                range.actorIncarnationId,
-                range.replicationLaneId,
-                range.fromSequence,
-                range.toSequence,
-                LAN_OPERATION_BATCH - operations.size,
-            )
-            rows.forEach { operation ->
-                operations[operation.operationId] = SyncOperationWireCodec.toWire(operation)
-            }
+        return when (val reply = SyncLanRelay(database, syncSpaceId, ::policy).read(ranges)) {
+            SyncLanRelay.Reply.BaselineRequired ->
+                jsonResponse(409, ErrorResponse("BASELINE_REQUIRED", "Install the accepted snapshot before requesting its tail"))
+            is SyncLanRelay.Reply.Page -> jsonResponse(200, reply.value)
         }
-        return SyncOperationPage(operations = operations.values.toList(), coverage = coverage(syncSpaceId))
     }
 
+    /** 先按空间和域划分整批，再由接收事务验签；回执中的操作 ID 不能跨类别重复。 */
     private suspend fun pushOperations(syncSpaceId: String, body: String): HttpResponse {
         val request = json.decodeFromJsonElement(OperationBatch.serializer(), SyncStrictJson.parse(body))
         require(request.operations.size <= LAN_OPERATION_BATCH) { "Too many operations" }
         val localPolicy = policy(syncSpaceId)
-        val earlyRejected = mutableListOf<SyncRejectedOperation>()
-        val acceptedForIngest = mutableListOf<SyncOperationEnvelope>()
-        request.operations.forEach { operation ->
-            when {
-                operation.syncSpaceId != syncSpaceId ->
-                    earlyRejected +=
-                        SyncRejectedOperation(
-                            operationId = operation.operationId,
-                            code = "SPACE_MISMATCH",
-                            message = "Operation Sync Space does not match endpoint",
-                        )
-                localPolicy[operation.replicationLaneId] != "ENABLED" ->
-                    earlyRejected +=
-                        SyncRejectedOperation(
-                            operationId = operation.operationId,
-                            code = "PAUSED_LANE",
-                            message = "Replication lane ${operation.replicationLaneId} is not enabled",
-                        )
-                else -> acceptedForIngest += operation
-            }
-        }
-        val result = remoteApply.ingest(acceptedForIngest)
+        val batch = SyncLanOperationBatch(request.operations, syncSpaceId, localPolicy)
+        val result = remoteApply.ingest(batch.admitted)
         authLedgerService.issueStabilityCheckpoint(syncSpaceId)
         while (true) {
             val applied = remoteApply.applyPendingWithBusinessApplier(
@@ -551,15 +517,7 @@ class AndroidSyncLanSocketListener @Inject constructor(
             }
             if (applied.appliedOperationIds.isEmpty()) break
         }
-        return jsonResponse(
-            200,
-            SyncOperationBatchResult(
-                acceptedOperationIds = result.acceptedOperationIds,
-                duplicateOperationIds = result.duplicateOperationIds,
-                rejected = earlyRejected + result.rejected,
-                coverage = coverage(syncSpaceId),
-            ),
-        )
+        return jsonResponse(200, batch.response(result, coverage(syncSpaceId)))
     }
 
     private suspend fun pushAuthLedger(syncSpaceId: String, body: String): HttpResponse {
@@ -1017,20 +975,8 @@ class AndroidSyncLanSocketListener @Inject constructor(
             "Sync Device Identity is not initialized"
         }
 
-    private suspend fun coverage(syncSpaceId: String): SyncCoverageVector {
-        val rows = database.syncInboxDao().listCoverage(syncSpaceId)
-        fun build(selector: (SyncCoverageEntity) -> Long): SyncCoverage =
-            rows.groupBy { it.replicationLaneId }.mapValues { (_, laneRows) ->
-                laneRows.associate { it.actorIncarnationId to selector(it) }.filterValues { it > 0L }
-            }.filterValues { it.isNotEmpty() }
-        return SyncCoverageVector(
-            received = build { it.receivedPrefix },
-            applied = build { it.appliedPrefix },
-            retained = build { it.retainedPrefix },
-            snapshot = build { it.snapshotPrefix },
-            stableGc = build { it.stableGcPrefix },
-        )
-    }
+    private suspend fun coverage(syncSpaceId: String): SyncCoverageVector =
+        database.syncInboxDao().listCoverage(syncSpaceId).toCoverageVector()
 
     private suspend fun policy(syncSpaceId: String): Map<String, String> =
         SyncReplicationLane.entries.associate { it.wireName to "ENABLED" } + SyncLocalLanePolicy(database).read(syncSpaceId)

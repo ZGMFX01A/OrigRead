@@ -10,7 +10,15 @@ class SyncInboxReceiver @Inject constructor(
     private val decoder: SyncVerifiedOperationDecoder,
     private val authority: SyncOperationAuthority,
 ) {
-    private data class Prepared(val operation: SyncOperationEntity, val peer: SyncPeerKey, val encoded: String)
+    /** 快照字段必须重建可追溯的操作来源；普通重放不能越过已安装的稳定基线重新排队。 */
+    internal enum class Origin { LOG, SNAPSHOT }
+
+    private data class Prepared(
+        val operation: SyncOperationEntity,
+        val peer: SyncPeerKey,
+        val encoded: String,
+        val origin: Origin,
+    )
     private sealed interface Receipt {
         /** 首次提交的待应用操作。 */
         data object Accepted : Receipt
@@ -21,10 +29,10 @@ class SyncInboxReceiver @Inject constructor(
     }
 
     /** 只有事务返回后才汇总；重复消息不能覆盖首次接受，真实冲突优先于普通回执。 */
-    suspend fun ingest(batch: List<SyncOperationEnvelope>, now: Long): SyncIngestResult {
+    internal suspend fun ingest(batch: List<SyncOperationEnvelope>, now: Long, origin: Origin = Origin.LOG): SyncIngestResult {
         val receipts = linkedMapOf<String, Receipt>()
         for (envelope in batch) {
-            val receipt = receive(envelope, now)
+            val receipt = receive(envelope, now, origin)
             val id = envelope.operationId
             if (receipt is Receipt.Rejected || id !in receipts) receipts[id] = receipt
         }
@@ -39,10 +47,10 @@ class SyncInboxReceiver @Inject constructor(
     }
 
     /** 大载荷验签不占 Reader 写锁，只有明确的协议错误能转换为拒绝。 */
-    private suspend fun receive(envelope: SyncOperationEnvelope, now: Long): Receipt = try {
+    private suspend fun receive(envelope: SyncOperationEnvelope, now: Long, origin: Origin): Receipt = try {
         val peer = authority.peer(envelope, authority.history(envelope.syncSpaceId))
         val operation = decoder.decode(envelope, peer.publicKeySpkiBase64, now)
-        val prepared = Prepared(operation, peer, SyncOperationWireCodec.encode(envelope))
+        val prepared = Prepared(operation = operation, peer = peer, encoded = SyncOperationWireCodec.encode(envelope), origin = origin)
         database.withTransaction { commit(envelope, prepared) }
     } catch (failure: SyncInputRefusal) {
         // 输入无效或授权不成立。存储错误、取消及程序错误均保持原始异常。
@@ -59,8 +67,9 @@ class SyncInboxReceiver @Inject constructor(
         }
         authority.conflict(op, peer, op.createdAt)?.let { return reject(op.operationId, "DOT_COLLISION", it) }
         authority.requireAuthor(op)
-        val decision = history.decide(op)
-        val rejection = rejection(op, peer, decision)
+        // 原始授权、稳定检查点和撤销切点统一由本事务内的账本裁定，不再用当前名册二次判定历史操作。
+        val rejection = history.decide(op).rejection
+        if (input.origin == Origin.LOG && rejection == null && coveredByBaseline(op)) return Receipt.Duplicate
         insertOperation(op)
         val inserted = database.syncInboxDao().insertIgnore(pending(input))
         val receipt = when {
@@ -75,16 +84,11 @@ class SyncInboxReceiver @Inject constructor(
         return receipt
     }
 
-    /** 只有原始账本可证明的拒绝才写永久拒绝记录，派生状态不产生独立的拒绝前缀。 */
-    private fun rejection(op: SyncOperationEntity, peer: SyncPeerKey, decision: SyncGrantHistory.Decision): String? {
-        if (decision.rejection != null) return decision.rejection
-        val cutoff = peer.revokeCutoffByActorLane[op.replicationLaneId]?.get(op.actorIncarnationId) ?: 0L
-        val epoch = checkNotNull(op.authEpoch)
-        val accepted = peer.acceptedPrefixByEpoch[epoch]?.get(op.replicationLaneId)?.get(op.actorIncarnationId) ?: 0L
-        if ((peer.status == "REVOKED" && op.sequence > cutoff) || (epoch < peer.authEpoch && op.sequence > accepted)) {
-            throw SyncInputRefusal("AUTH_FAILED", "AUTH_FAILED: authorization changed during ingestion")
-        }
-        return null
+    /** 稳定压缩会移除 Inbox 和日志；只认已安装或压缩的前缀，不用单纯已收到的序号跳过投影。 */
+    private suspend fun coveredByBaseline(op: SyncOperationEntity): Boolean {
+        val coverage = database.syncInboxDao().findCoverage(op.syncSpaceId, op.replicationLaneId, op.actorIncarnationId)
+            ?: return false
+        return op.sequence <= maxOf(coverage.snapshotPrefix, coverage.stableGcPrefix)
     }
 
     /** 只允许完全相同的已签名载荷重放。接收时间和本地构建状态不属于签名字段。 */

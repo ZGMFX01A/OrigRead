@@ -15,14 +15,13 @@ internal object SyncPushRanges {
             if (options.policy[actor.replicationLaneId]?.let { it != "ENABLED" } == true) continue
             var sequence = options.received[actor.replicationLaneId]?.get(actor.actorIncarnationId) ?: 0L
             while (result.size < options.limit) {
-                val rows = database.syncOperationDao().pushRange(SimpleSQLiteQuery(SQL, arrayOf(options.space,
+                val rows = database.syncOperationDao().signedRange(SimpleSQLiteQuery(SQL, arrayOf(options.space,
                     actor.replicationLaneId, actor.actorIncarnationId, sequence,
                     options.target?.get(actor.replicationLaneId)?.get(actor.actorIncarnationId) ?: if (options.target == null) Long.MAX_VALUE else 0L,
                     options.limit - result.size)))
                 if (rows.isEmpty()) break
                 rows.filterNot { it.operationId in options.acknowledged }.forEach {
-                    SyncConfigExport.requireExportable(it.entityType, kotlinx.serialization.json.Json.parseToJsonElement(it.payloadJson))
-                    result.add(SyncOperationWireCodec.toWire(it))
+                    result.add(SyncConfigExport.envelope(it))
                 }
                 sequence = rows.last().sequence
             }

@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import androidx.room.withTransaction
+import androidx.sqlite.db.SimpleSQLiteQuery
 import kotlinx.coroutines.CancellationException
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
@@ -13,7 +14,20 @@ data class SyncProjectionRequest(
     val limit: Int = DEFAULT_PROJECTION_LIMIT,
     val now: Long = System.currentTimeMillis(),
     val policy: Map<String, String> = emptyMap(),
-)
+    val sharedConfigDeferred: Boolean = false,
+) {
+    /** 以最后一个 Dot 做续读键。列表长度只决定占位符数量，域名和游标均按值绑定。 */
+    internal fun pageAfter(last: SyncInboxPosition?): SimpleSQLiteQuery {
+        val paused = policy.filterValues { it != "ENABLED" }.keys
+        val exclude = if (paused.isEmpty()) "" else "AND replicationLaneId NOT IN (${paused.joinToString { "?" }})"
+        val sql = """SELECT operationId,replicationLaneId,actorIncarnationId,sequence
+            FROM sync_inbox_operation WHERE syncSpaceId=? AND state='PENDING'
+              AND (replicationLaneId,actorIncarnationId,sequence) > (?,?,?) $exclude
+            ORDER BY replicationLaneId,actorIncarnationId,sequence LIMIT ?"""
+        return SimpleSQLiteQuery(sql, arrayOf(space, last?.replicationLaneId.orEmpty(),
+            last?.actorIncarnationId.orEmpty(), last?.sequence ?: 0L, *paused.toTypedArray(), limit))
+    }
+}
 
 /** 一次投影的状态只存在本轮，后续页面不因前面整页都在等待依赖而饥饿。 */
 internal class SyncInboxProjection(
@@ -24,7 +38,6 @@ internal class SyncInboxProjection(
     private val space = request.space
     private val now = request.now
     private val inbox = database.syncInboxDao()
-    private val paused = request.policy.filterValues { it != "ENABLED" }.keys.toList()
     private val applied = mutableListOf<String>()
     private val deferred = mutableListOf<String>()
     private val failed = mutableListOf<String>()
@@ -32,10 +45,9 @@ internal class SyncInboxProjection(
     /** 由调用方持有投影屏障；每条业务投影和对应 Reader 回执在同一事务完成。 */
     suspend fun run(handler: SyncRemoteApplyHandler): SyncApplyResult {
         require(request.limit > 0)
-        var after: SyncInboxOperationEntity? = null
+        var after: SyncInboxPosition? = null
         while (applied.size < request.limit) {
-            val page = inbox.listPendingPage(space, after?.replicationLaneId.orEmpty(),
-                after?.actorIncarnationId.orEmpty(), after?.sequence ?: 0L, paused, request.limit)
+            val page = inbox.listPendingPage(request.pageAfter(after))
             if (page.isEmpty()) break
             after = page.last()
             for (row in page) {
@@ -47,10 +59,10 @@ internal class SyncInboxProjection(
     }
 
     /** actor 有缺口时不读载荷和授权历史；丢失日志不能当成已经应用。 */
-    private suspend fun project(row: SyncInboxOperationEntity, handler: SyncRemoteApplyHandler) {
+    private suspend fun project(row: SyncInboxPosition, handler: SyncRemoteApplyHandler) {
         val id = row.operationId
         val isolated = database.syncIntegrityDao().isolation(space, row.actorIncarnationId) != null
-        if (isolated || row.sequence != SyncCoverageProgress.processed(database, scope(row)) + 1L) {
+        if (isolated || row.sequence != SyncCoverageProgress.processed(database, row.scope(space, now)) + 1L) {
             deferred += id
             return
         }
@@ -62,33 +74,37 @@ internal class SyncInboxProjection(
         }
         try {
             if (database.withTransaction { commit(row, op, handler) }) applied += id
-        } catch (waiting: SyncApplyDeferredException) {
-            // 缺依赖时事务已经回滚，单独记录待办原因；不得提前推进前缀。
-            recordFailure(id, "DEFERRED", waiting)
-            deferred += id
         } catch (error: Exception) {
             // 取消由会话处理。实际投影失败必须留下可定位的错误，不伪装成依赖延迟。
             if (error is CancellationException) throw error
+            recordProjectionError(id, error)
+        }
+    }
+
+    /** 缺依赖或确实被其他空间的安装围栏阻止时保留待办，不提前推进前缀。 */
+    private suspend fun recordProjectionError(id: String, error: Exception) {
+        if (error is SyncApplyDeferredException || request.sharedConfigDeferred && error is SyncSnapshotInstallingException) {
+            recordFailure(id, "DEFERRED", error)
+            deferred += id
+        } else {
             recordFailure(id, "FAILED", error)
             failed += id
         }
     }
 
     /** 状态检查、业务写入、前缀和正式回执在同一次提交里；撤销不计作成功应用。 */
-    private suspend fun commit(row: SyncInboxOperationEntity, op: SyncOperationEntity, handler: SyncRemoteApplyHandler): Boolean {
+    private suspend fun commit(row: SyncInboxPosition, op: SyncOperationEntity, handler: SyncRemoteApplyHandler): Boolean {
         val id = row.operationId
         if (inbox.findState(id) != "PENDING") return false
         if (database.syncIntegrityDao().isolation(space, row.actorIncarnationId) != null) {
             throw SyncApplyDeferredException("DOT_COLLISION: actor remains isolated")
         }
-        if (!isLegacyEmptyUpsertWithLaterRepair(op)) {
-            if (!materialize(op, handler)) {
-                SyncCoverageProgress.advanceLocked(database, scope(row))
-                return false
-            }
+        if (!materialize(op, handler)) {
+            SyncCoverageProgress.advanceLocked(database, row.scope(space, now))
+            return false
         }
         check(inbox.markApplied(id, now) == 1) { "Pending Inbox operation changed during projection: $id" }
-        SyncCoverageProgress.advanceLocked(database, scope(row))
+        SyncCoverageProgress.advanceLocked(database, row.scope(space, now))
         inbox.upsertApplyJournal(SyncApplyJournalEntity(id, space, "COMMITTED", now, now))
         return true
     }
@@ -98,7 +114,6 @@ internal class SyncInboxProjection(
         if (database.syncRuntimeDao().findBindingBySpace(space)?.lifecycleState == SyncSpaceLifecycleState.GENESIS_CAPTURING.name) {
             throw SyncApplyDeferredException("Genesis fixed-view capture is in progress; remote Apply is deferred")
         }
-        requireDependencies(op)
         authority.requireAuthor(op)
         val decision = authority.history(space).decide(op)
         val code = decision.rejection
@@ -108,13 +123,15 @@ internal class SyncInboxProjection(
             }
             return false
         }
+        requireDependencies(op)
         requireSupported(op)
         if (decision.checkpoint == null && !handler.canApplyProvisionally(op)) {
             throw SyncApplyDeferredException("AUTH_PROVISIONAL: effect requires AuthStabilityCheckpoint before materialization")
         }
         decision.checkpoint?.let { inbox.markAuthorizationStable(op.operationId, it) }
         inbox.upsertApplyJournal(SyncApplyJournalEntity(op.operationId, space, "STARTED", now))
-        handler.apply(op)
+        // 只有业务写入可由后续修复替代，不能绕过授权、依赖或稳定性检查。
+        if (!isLegacyEmptyUpsertWithLaterRepair(op)) handler.apply(op)
         return true
     }
 
@@ -136,11 +153,6 @@ internal class SyncInboxProjection(
         }
     }
 
-    /** 覆盖只属于当前空间和 actor 的一条 lane。 */
-    private fun scope(row: SyncInboxOperationEntity) = SyncCoverageProgress.Scope(
-        space = space, lane = row.replicationLaneId, actor = row.actorIncarnationId, now = now,
-    )
-
     /** 状态和诊断使用同一事务。记录错误本身失败时，保留最初的业务异常。 */
     private suspend fun recordFailure(id: String, state: String, error: Exception) {
         val message = (error.message ?: error.javaClass.name).take(DIAGNOSTIC_LENGTH)
@@ -159,15 +171,7 @@ internal class SyncInboxProjection(
     /** 已知旧版空 UPSERT 仅在同代后续操作可完整修复时消费。 */
     private suspend fun isLegacyEmptyUpsertWithLaterRepair(operation: SyncOperationEntity): Boolean {
         if (operation.operationType != SyncMutationType.UPSERT.name || operation.payloadJson != "{\"fields\":{}}") return false
-        return database.syncOperationDao().hasLaterNonEmptyUpsert(
-            syncSpaceId = operation.syncSpaceId,
-            actor = operation.actorIncarnationId,
-            lane = operation.replicationLaneId,
-            entityType = operation.entityType,
-            entitySyncId = operation.entitySyncId,
-            entityGeneration = operation.entityGeneration,
-            sequence = operation.sequence,
-        )
+        return database.syncOperationDao().hasLaterNonEmptyUpsert(operation.operationId)
     }
 
     private companion object {

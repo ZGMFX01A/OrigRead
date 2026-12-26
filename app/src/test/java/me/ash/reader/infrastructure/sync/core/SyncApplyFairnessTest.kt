@@ -17,20 +17,13 @@ class SyncApplyFairnessTest {
         whenever(db.syncInboxDao()).thenReturn(inbox)
         whenever(db.syncOperationDao()).thenReturn(operations)
         val rows = listOf(
-            SyncInboxOperationEntity("a2", "space", "a", "LIBRARY", 2, "PENDING", "{}", receivedAt = 1),
-            SyncInboxOperationEntity("a3", "space", "a", "LIBRARY", 3, "PENDING", "{}", receivedAt = 1),
-            SyncInboxOperationEntity("z1", "space", "z", "LIBRARY", 1, "PENDING", "{}", receivedAt = 1),
+            SyncInboxPosition(operationId = "a2", actorIncarnationId = "a", replicationLaneId = "LIBRARY", sequence = 2),
+            SyncInboxPosition(operationId = "a3", actorIncarnationId = "a", replicationLaneId = "LIBRARY", sequence = 3),
+            SyncInboxPosition(operationId = "z1", actorIncarnationId = "z", replicationLaneId = "LIBRARY", sequence = 1),
         )
-        whenever(inbox.listPending(eq("space"), any())).thenAnswer { rows.take(it.getArgument(1)) }
-        whenever(inbox.listPendingPage(eq("space"), any(), any(), any(), any(), any())).thenAnswer { call ->
-            rows.filter { it.replicationLaneId > call.getArgument<String>(1) ||
-                (it.replicationLaneId == call.getArgument<String>(1) && (it.actorIncarnationId > call.getArgument<String>(2) ||
-                    (it.actorIncarnationId == call.getArgument<String>(2) && it.sequence > call.getArgument<Long>(3))))
-            }.take(call.getArgument(5))
-        }
-        whenever(inbox.listActorOperations(any(), any(), any())).thenReturn(emptyList())
-        whenever(inbox.listCoverage("space")).thenReturn(emptyList())
-        whenever(inbox.listRevokedRejected("space")).thenReturn(emptyList())
+        // 第一页全有缺口，验证投影器确实继续请求下一页；键集条件由真实 Room 测试覆盖。
+        whenever(inbox.listPendingPage(any())).thenReturn(rows.take(2), rows.drop(2), emptyList())
+        whenever(inbox.unfinishedRollbacks("space")).thenReturn(emptyList())
         SyncRemoteApplyCoordinator(db, mock(), mock()).applyPending(SyncProjectionRequest(space = "space", limit = 2), SyncRemoteApplyHandler {})
         // z1 reaches validation even though the preceding actor cannot make progress.
         verify(operations).findById("z1")

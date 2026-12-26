@@ -2,6 +2,9 @@ package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -9,6 +12,30 @@ import me.ash.reader.infrastructure.db.AndroidDatabase
 
 /** 协议层能拒绝的输入。数据库损坏、IO 和取消不得被包装成对端操作非法。 */
 internal class SyncInputRefusal(val code: String, message: String) : IllegalStateException(message)
+
+/** 只有签发身份的对象能提供公钥，撤销不能换钥，历史无目标授权不产生新身份。 */
+private fun SyncAuthProtocolObject.identityDevice(): String? = when (objectType) {
+    SyncAuthObjectType.SPACE_ROOT -> ownerDeviceId
+    SyncAuthObjectType.MEMBER_GRANT, SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY -> targetDeviceId
+    SyncAuthObjectType.MEMBER_REVOKE, SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT -> null
+}
+
+/** 入账和名册投影使用同一套身份字段，按需复用已验证历史的 JSON。 */
+internal fun SyncAuthProtocolObject.identityKey(
+    author: String? = null,
+    decode: (String) -> JsonObject = {
+        Json.parseToJsonElement(it) as? JsonObject ?: error("AUTH_FAILED: identity payload must be an object")
+    },
+): Pair<String, String>? {
+    val device = identityDevice() ?: return null
+    if (author != null && device != author) return null
+    val payload = decode(payloadJson)
+    val root = if (objectType == SyncAuthObjectType.SPACE_ROOT) payload["ownerPublicKeySpkiBase64"] else null
+    // 早期配对授权可不携带公钥；显式携带的无效字段不能等提交后才让名册刷新失败。
+    val key = root ?: payload["publicKeySpkiBase64"] ?: return null
+    check(key is JsonPrimitive && key.isString && key.content.isNotBlank()) { "AUTH_FAILED: invalid identity key" }
+    return device to key.content
+}
 
 /** 同一份有序、已验签的持久历史决定作者、授权、撤销切点和稳定证明。 */
 internal class SyncGrantHistory(
@@ -22,42 +49,21 @@ internal class SyncGrantHistory(
         if (ordered.isEmpty()) return known
         val keys = known.mapValues { it.value.publicKeySpkiBase64 }.toMutableMap()
         val active = mutableSetOf<String>()
-        val revoked = mutableMapOf<String, SyncCoverage>()
-        val epochCuts = mutableMapOf<Long, SyncCoverage>()
         for (entry in ordered) {
-            publicKey(entry, author)?.let { (device, key) -> keys[device] = key }
+            entry.identityKey(author, validated::payload)?.let { (device, key) -> keys[device] = key }
             when (entry.objectType) {
                 SyncAuthObjectType.SPACE_ROOT -> active.add(entry.ownerDeviceId)
-                SyncAuthObjectType.MEMBER_GRANT -> active.add(checkNotNull(entry.targetDeviceId))
-                SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY -> {
-                    active.add(checkNotNull(entry.targetDeviceId))
-                    epochCuts[entry.authEpoch - 1L] = entry.previousEpochFinalAcceptedPrefixByActorLane
-                }
-                SyncAuthObjectType.MEMBER_REVOKE -> {
-                    val target = checkNotNull(entry.targetDeviceId)
-                    active.remove(target)
-                    revoked[target] = entry.revokeCutoffByActorLane.orEmpty()
-                }
+                SyncAuthObjectType.MEMBER_GRANT, SyncAuthObjectType.OWNER_TRANSFER,
+                // 旧版本可能保存无目标的成员事件；原签名链不改写，没有目标就没有可授予的设备。
+                SyncAuthObjectType.OWNER_RECOVERY -> entry.targetDeviceId?.let(active::add)
+                SyncAuthObjectType.MEMBER_REVOKE -> entry.targetDeviceId?.let(active::remove)
                 SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT -> Unit
             }
         }
         return keys.mapValues { (id, key) ->
             SyncPeerKey(publicKeySpkiBase64 = key, status = if (id in active) "ACTIVE" else "REVOKED",
-                authEpoch = ordered.last().authEpoch, acceptedPrefixByEpoch = epochCuts,
-                revokeCutoffByActorLane = revoked[id] ?: known[id]?.revokeCutoffByActorLane.orEmpty())
+                authEpoch = ordered.last().authEpoch)
         }
-    }
-
-    /** 根可使用旧版公钥字段；无密钥的事件不改变已固定的身份。 */
-    private fun publicKey(entry: SyncAuthProtocolObject, author: String?): Pair<String, String>? {
-        val device = if (entry.objectType == SyncAuthObjectType.SPACE_ROOT) entry.ownerDeviceId
-            else entry.targetDeviceId ?: return null
-        if (author != null && device != author) return null
-        val payload = validated.payload(entry.payloadJson)
-        val root = if (entry.objectType == SyncAuthObjectType.SPACE_ROOT) payload["ownerPublicKeySpkiBase64"] else null
-        val key = (root ?: payload["publicKeySpkiBase64"])?.jsonPrimitive?.content ?: return null
-        check(key.isNotBlank()) { "AUTH_FAILED: empty key in verified ledger" }
-        return device to key
     }
 
     /** 撤销只影响原授予之后、稳定证明之外的尾部；换代截止线独立生效。 */
@@ -74,6 +80,13 @@ internal class SyncGrantHistory(
         }
         return Decision(null, checkpoint)
     }
+
+    /** 已经提交的操作仅核验原始授予；之后的撤销不改变当时已提交的载荷和作者。 */
+    fun originalGrant(operation: SyncOperationEntity): SyncAuthProtocolObject = ordered[grantIndex(operation)]
+
+    /** 只有新建操作才按当前生效的授权封包。 */
+    fun activeGrant(device: String): ActiveAuthGrant? =
+        AndroidSyncAuthLedgerService.computeActiveGrant(ordered, device)
 
     /** 解析签名所引用的原授权，而非用当前名册替代历史授权。 */
     private fun grantIndex(operation: SyncOperationEntity): Int {
@@ -98,7 +111,7 @@ internal class SyncGrantHistory(
     private fun revoked(entry: SyncAuthProtocolObject, grant: SyncAuthProtocolObject, op: SyncOperationEntity): Boolean =
         entry.objectType == SyncAuthObjectType.MEMBER_REVOKE && entry.targetDeviceId == op.authorDeviceId &&
             AndroidSyncAuthLedgerService.AUTH_ORDER.compare(entry, grant) > 0 &&
-            op.sequence > entry.revokeCutoffByActorLane.orEmpty().prefix(op)
+            op.sequence > checkNotNull(entry.revokeCutoffByActorLane) { "MEMBER_REVOKE requires a cutoff" }.prefix(op)
 
     /** 仅接受原授权之后覆盖该 Dot 的最近检查点。 */
     private fun stableAfter(grant: Int, op: SyncOperationEntity): String? {
@@ -149,10 +162,6 @@ class SyncOperationAuthority @Inject constructor(
 
     @Synchronized fun revision(space: String): Long = revisions[space] ?: 0L
     @Synchronized fun trusted(space: String, device: String): SyncPeerKey? = peers[space]?.get(device)
-
-    /** 快照证明按稳定设备序排列，沿用原来的空间和设备组合身份。 */
-    @Synchronized fun fingerprint(space: String): String =
-        peers[space].orEmpty().toSortedMap().entries.joinToString("\n") { "$space\u0000${it.key}:${it.value}" }
 
     /** 不在 monitor 内获取 Room 连接，避免与已持有读写事务的校验者互锁。 */
     internal suspend fun history(space: String): SyncGrantHistory {

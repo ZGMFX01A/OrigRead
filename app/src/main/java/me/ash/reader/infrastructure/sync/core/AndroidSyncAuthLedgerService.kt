@@ -4,12 +4,14 @@ import androidx.room.withTransaction
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.sync.withLock
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
@@ -34,6 +36,7 @@ class AndroidSyncAuthLedgerService @Inject constructor(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** 常规同步可确认本机连续签名日志；外部覆盖度必须由已接受的快照提供。 */
     suspend fun issueStabilityCheckpoint(
         syncSpaceId: String,
         now: Long = System.currentTimeMillis(),
@@ -48,42 +51,73 @@ class AndroidSyncAuthLedgerService @Inject constructor(
             val head = history.lastOrNull() ?: return@withTransaction null
             val device = database.syncRuntimeDao().findDeviceIdentity() ?: return@withTransaction null
             if (head.ownerDeviceId != device.deviceId) return@withTransaction null
-            val previous = history.lastOrNull { it.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT }
-                ?.let(::checkpointCoverage) ?: emptyMap()
-            val accepted = previous.mapValues { it.value.toMutableMap() }.toMutableMap()
-            database.syncInboxDao().listCoverage(syncSpaceId).forEach { row ->
-                if (row.retainedPrefix > 0) {
-                    val lane = accepted.getOrPut(row.replicationLaneId) { mutableMapOf() }
-                    lane[row.actorIncarnationId] = maxOf(lane[row.actorIncarnationId] ?: 0L, row.retainedPrefix)
-                }
-            }
-            verifiedExternalCoverage.orEmpty().forEach { (laneId, actors) ->
-                val lane = accepted.getOrPut(laneId) { mutableMapOf() }
-                actors.forEach { (actorId, prefix) ->
-                    lane[actorId] = maxOf(lane[actorId] ?: 0L, prefix)
-                }
-            }
+            val previous = latestCheckpointCoverage(history)
+            val accepted = mergeCoverage(previous, retainedCoverage(syncSpaceId), verifiedExternalCoverage.orEmpty())
             val contiguous = signedPrefixes(syncSpaceId, accepted)
             if (contiguous == previous && acceptedSnapshotBundleId == null) return@withTransaction null
-            val payloadJson =
-                SyncOperationCanonicalizer.canonicalJson(
-                    buildJsonObject {
-                        put(
-                            "acceptedPrefixByActorLane",
-                            json.parseToJsonElement(json.encodeToString(contiguous)),
-                        )
-                        acceptedSnapshotBundleId?.let { put("acceptedSnapshotBundleId", it) }
-                    }.toString()
-                )
-            val checkpoint = SyncAuthWireCodec.sign(SyncAuthProtocolObject(
-                authObjectId = "pending", syncSpaceId = syncSpaceId, authEpoch = head.authEpoch,
-                authSequence = head.authSequence + 1L, objectType = SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT,
-                authorDeviceId = device.deviceId, ownerDeviceId = device.deviceId,
-                payloadJson = payloadJson,
-                payloadHash = "pending", signingDigest = "pending", authorSignature = "pending"), signingKeys)
+            val checkpoint = signCheckpoint(head, contiguous, acceptedSnapshotBundleId)
             appendAuthObjects(syncSpaceId, listOf(checkpoint), now)
             checkpoint
         } }
+
+    /** 设置页已持有投影锁和 Room 写事务。补签与撤销连续入账，端点清理提交后才发布授权。 */
+    internal suspend fun revokeMemberLocked(space: String, device: String) {
+        check(database.inTransaction()) { "Member revocation requires a Reader transaction" }
+        val owner = database.syncRuntimeDao().findDeviceIdentity()
+        val history = getAuthLedger(space).objects
+        val head = history.lastOrNull()
+        check(head != null && head.ownerDeviceId == owner?.deviceId) {
+            "AUTH_FAILED: Only the Sync Space OWNER can revoke members"
+        }
+        // 日志提交与 ACK 之间可能中断。只证明撤销所需的切点，不顺带确认其他本机签名日志。
+        val previous = latestCheckpointCoverage(history)
+        val cut = SyncRevocationCut(database, space, device).resolve(retainedCoverage(space), previous)
+        val proof = if (coverageDominates(previous, cut)) null else signCheckpoint(head, mergeCoverage(previous, cut))
+        val payload = buildJsonObject { put("targetDeviceId", device) }
+        val draft = nextAuth(proof ?: head, SyncAuthObjectType.MEMBER_REVOKE, payload)
+        val revoke = SyncAuthWireCodec.sign(draft.copy(targetDeviceId = device, revokeCutoffByActorLane = cut), signingKeys)
+        appendAuthObjects(space, listOfNotNull(proof, revoke), refreshPeerCache = false)
+    }
+
+    /** 普通同步和撤销共用稳定证明载荷与签名；撤销不伪造快照接受记录。 */
+    private fun signCheckpoint(
+        head: SyncAuthProtocolObject,
+        accepted: SyncCoverage,
+        bundle: String? = null,
+    ): SyncAuthProtocolObject {
+        val payload = buildJsonObject {
+            put("acceptedPrefixByActorLane", json.encodeToJsonElement(accepted))
+            bundle?.let { put("acceptedSnapshotBundleId", it) }
+        }
+        return SyncAuthWireCodec.sign(nextAuth(head, SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT, payload), signingKeys)
+    }
+
+    /** 同一任期内紧接当前账本头；摘要、规范化和对象 ID 仍由 AUTH 编码器生成。 */
+    private fun nextAuth(head: SyncAuthProtocolObject, type: SyncAuthObjectType, payload: JsonObject) =
+        SyncAuthProtocolObject(
+            authObjectId = "pending", syncSpaceId = head.syncSpaceId, authEpoch = head.authEpoch,
+            authSequence = head.authSequence + 1L, objectType = type,
+            authorDeviceId = head.ownerDeviceId, ownerDeviceId = head.ownerDeviceId, payloadJson = payload.toString(),
+            payloadHash = "pending", signingDigest = "pending", authorSignature = "pending",
+        )
+
+    /** 只取持久收件记录的保留前缀，零值不能出现在签名切点。 */
+    private suspend fun retainedCoverage(space: String): SyncCoverage =
+        database.syncInboxDao().listCoverage(space).filter { it.retainedPrefix > 0L }
+            .groupBy { it.replicationLaneId }
+            .mapValues { (_, rows) -> rows.associate { it.actorIncarnationId to it.retainedPrefix } }
+
+    /** 逐个通道和作者保留最高证明，避免本次切点覆盖掉其他已稳定的历史。 */
+    private fun mergeCoverage(vararg values: SyncCoverage): SyncCoverage {
+        val merged = mutableMapOf<String, MutableMap<String, Long>>()
+        for (coverage in values) {
+            for ((lane, actors) in coverage) {
+                val prefixes = merged.getOrPut(lane) { mutableMapOf() }
+                for ((actor, prefix) in actors) prefixes[actor] = maxOf(prefixes[actor] ?: 0L, prefix)
+            }
+        }
+        return merged
+    }
 
     /** 稳定前缀只读签名操作的轻量 Dot，不能把全量正文日志装入 Room CursorWindow。 */
     private fun signedPrefixes(space: String, initial: SyncCoverage): SyncCoverage {
@@ -91,6 +125,8 @@ class AndroidSyncAuthLedgerService @Inject constructor(
         database.openHelper.writableDatabase.query("""SELECT o.replicationLaneId,o.actorIncarnationId,o.sequence
             FROM sync_operation_log o WHERE o.syncSpaceId=? AND o.buildStatus='SIGNED' AND NOT EXISTS(
               SELECT 1 FROM sync_inbox_operation i WHERE i.operationId=o.operationId AND i.state='REJECTED')
+            AND NOT EXISTS (SELECT 1 FROM sync_actor_isolation a
+              WHERE a.syncSpaceId=o.syncSpaceId AND a.actorIncarnationId=o.actorIncarnationId)
             ORDER BY o.replicationLaneId,o.actorIncarnationId,o.sequence""", arrayOf(space)).use { cursor ->
             while (cursor.moveToNext()) {
                 val lane = cursor.getString(0)
@@ -264,6 +300,11 @@ class AndroidSyncAuthLedgerService @Inject constructor(
             return
         }
 
+        // 旧对象只允许原样重放；新成员事件必须能投影到具体设备，否则不能先提交再让名册刷新失败。
+        if (obj.objectType == SyncAuthObjectType.MEMBER_GRANT || obj.objectType == SyncAuthObjectType.MEMBER_REVOKE) {
+            check(!obj.targetDeviceId.isNullOrBlank()) { "AUTH_FAILED: ${obj.objectType} requires targetDeviceId" }
+        }
+        if (obj.objectType != SyncAuthObjectType.SPACE_ROOT) obj.identityKey()
         val existingObjects = existingRows.map { SyncAuthWireCodec.decode(it.authObjectJson) }.sortedWith(AUTH_ORDER)
         check(existingObjects.none { it.authEpoch == obj.authEpoch && it.authSequence == obj.authSequence }) {
             "AUTH_COLLISION: conflicting object at ${obj.authEpoch}/${obj.authSequence}"
@@ -394,48 +435,16 @@ class AndroidSyncAuthLedgerService @Inject constructor(
 
         if (obj.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT) {
             val accepted = checkpointCoverage(obj)
-            val previousStable = existingObjects
-                .lastOrNull { it.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT }
-                ?.let(::checkpointCoverage)
-                ?: emptyMap()
+            val previousStable = latestCheckpointCoverage(existingObjects)
             check(coverageDominates(accepted, previousStable)) {
                 "AUTH stability checkpoint cannot move backwards"
             }
         }
 
-        val cut = when (obj.objectType) {
-            SyncAuthObjectType.MEMBER_REVOKE -> obj.revokeCutoffByActorLane ?: error("MEMBER_REVOKE requires a cutoff")
-            SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY -> obj.previousEpochFinalAcceptedPrefixByActorLane
-            else -> null
-        }
-        if (cut != null) {
-            val stableCoverage = existingObjects
-                .lastOrNull { it.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT }
-                ?.let(::checkpointCoverage)
-                ?: emptyMap()
-            if (obj.objectType == SyncAuthObjectType.OWNER_TRANSFER ||
-                obj.objectType == SyncAuthObjectType.OWNER_RECOVERY
-            ) {
-                check(coverageDominates(cut, stableCoverage)) {
-                    "Owner epoch cut cannot cross an AuthStabilityCheckpoint"
-                }
-            }
-            database.syncInboxDao().listCoverage(syncSpaceId).forEach { coverage ->
-                if (obj.objectType == SyncAuthObjectType.MEMBER_REVOKE &&
-                    !database.syncOperationDao().hasActorAuthor(syncSpaceId, coverage.actorIncarnationId, obj.targetDeviceId.orEmpty())) return@forEach
-                check((cut[coverage.replicationLaneId]?.get(coverage.actorIncarnationId) ?: 0L) >= coverage.stableGcPrefix) {
-                    "AUTH cutoff cannot revoke stable history"
-                }
-                val authStablePrefix =
-                    stableCoverage[coverage.replicationLaneId]?.get(coverage.actorIncarnationId) ?: 0L
-                check((cut[coverage.replicationLaneId]?.get(coverage.actorIncarnationId) ?: 0L) >= authStablePrefix) {
-                    "AUTH cutoff cannot cross an AuthStabilityCheckpoint"
-                }
-            }
-        }
         // 回滚与新增账本行同事务，传递原签名对象以保持空间、世代和授权切点一致。
         if (obj.objectType in setOf(SyncAuthObjectType.MEMBER_REVOKE,
                 SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY)) {
+            requireStableCut(obj, latestCheckpointCoverage(existingObjects))
             remoteApply.rollbackAuthorization(obj, now)
         }
         // 5. 校验通过，持久化写入数据库
@@ -450,6 +459,24 @@ class AndroidSyncAuthLedgerService @Inject constructor(
         syncDurableTrustFromAuthObject(syncSpaceId, obj, now)
         if (obj.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT) {
             remoteApply.promoteStableAuthorization(syncSpaceId, obj)
+        }
+    }
+
+    /** 换代覆盖全空间；成员撤销只约束目标设备已绑定的作者。签名证明与本地 GC 都是下限。 */
+    private suspend fun requireStableCut(obj: SyncAuthProtocolObject, stable: SyncCoverage) {
+        val member = obj.objectType == SyncAuthObjectType.MEMBER_REVOKE
+        val cut = if (member) checkNotNull(obj.revokeCutoffByActorLane) { "MEMBER_REVOKE requires a cutoff" }
+            else obj.previousEpochFinalAcceptedPrefixByActorLane
+        if (member) {
+            SyncRevocationCut(database, obj.syncSpaceId, checkNotNull(obj.targetDeviceId)).requireStable(cut, stable)
+        } else {
+            check(coverageDominates(cut, stable)) { "Owner epoch cut cannot cross an AuthStabilityCheckpoint" }
+        }
+        for (row in database.syncInboxDao().listCoverage(obj.syncSpaceId)) {
+            if ((cut[row.replicationLaneId]?.get(row.actorIncarnationId) ?: 0L) >= row.stableGcPrefix) continue
+            check(member && !database.syncOperationDao().hasActorAuthor(obj.syncSpaceId, row.actorIncarnationId, checkNotNull(obj.targetDeviceId))) {
+                "AUTH cutoff cannot revoke stable history"
+            }
         }
     }
 
@@ -485,16 +512,31 @@ class AndroidSyncAuthLedgerService @Inject constructor(
         }
     }
 
+    /** 历史按 AUTH 序排列；最新证明损坏时不能回退到更早的切点。 */
+    private fun latestCheckpointCoverage(history: List<SyncAuthProtocolObject>): SyncCoverage =
+        history.lastOrNull { it.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT }
+            ?.let(::checkpointCoverage) ?: emptyMap()
+
+    /** 和 Desktop 一致，签名仅证明来源，非法前缀不能被当作有效授权继续补签。 */
     private fun checkpointCoverage(obj: SyncAuthProtocolObject): SyncCoverage {
         check(obj.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT)
         val payload = json.parseToJsonElement(obj.payloadJson).jsonObject
         val accepted = payload["acceptedPrefixByActorLane"]?.jsonObject
             ?: error("AUTH stability checkpoint requires acceptedPrefixByActorLane")
-        return accepted.mapValues { (_, laneValue) ->
-            laneValue.jsonObject.mapValues { (_, prefixValue) ->
-                prefixValue.jsonPrimitive.content.toLong()
-            }
+        return accepted.mapValues { (lane, value) ->
+            check(lane.isNotBlank() && value is JsonObject) { "AUTH_FAILED: invalid checkpoint lane: $lane" }
+            value.mapValues { (actor, prefix) -> checkpointPrefix(lane, actor, prefix as? JsonPrimitive) }
+                .filterValues { it > 0L }
+        }.filterValues { it.isNotEmpty() }
+    }
+
+    /** 不接受字符串数字，避免 Android 和 Desktop 对同一签名载荷作出不同的覆盖判断。 */
+    private fun checkpointPrefix(lane: String, actor: String, value: JsonPrimitive?): Long {
+        val prefix = value?.longOrNull
+        check(actor.isNotBlank() && value?.isString == false && prefix != null && prefix in 0L..MAX_WIRE_INTEGER) {
+            "AUTH_FAILED: invalid checkpoint prefix for $lane/$actor"
         }
+        return prefix
     }
 
     private fun coverageDominates(left: SyncCoverage, right: SyncCoverage): Boolean =
@@ -511,42 +553,14 @@ class AndroidSyncAuthLedgerService @Inject constructor(
         obj: SyncAuthProtocolObject,
         existingObjects: List<SyncAuthProtocolObject>,
     ): String? {
-        // 如果是 SPACE_ROOT，公钥通常存在于 payloadJson 中（例如 {"ownerPublicKeySpkiBase64": "..."}）
-        if (obj.objectType == SyncAuthObjectType.SPACE_ROOT) {
-            runCatching {
-                val element = json.parseToJsonElement(obj.payloadJson)
-                element.jsonObject["ownerPublicKeySpkiBase64"]?.jsonPrimitive?.content
-                    ?: element.jsonObject["publicKeySpkiBase64"]?.jsonPrimitive?.content
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
+        if (obj.objectType == SyncAuthObjectType.SPACE_ROOT) obj.identityKey()?.let { return it.second }
+        for (entry in existingObjects.asReversed()) {
+            entry.identityKey(obj.authorDeviceId)?.let { return it.second }
         }
-
-        // 从现有 AUTH 历史反向查找最近对该 author 的 MEMBER_GRANT 或 SPACE_ROOT
-        for (historic in existingObjects.reversed()) {
-            if (historic.objectType in setOf(SyncAuthObjectType.MEMBER_GRANT, SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY) && historic.targetDeviceId == obj.authorDeviceId) {
-                val key = runCatching {
-                    json.parseToJsonElement(historic.payloadJson).jsonObject["publicKeySpkiBase64"]?.jsonPrimitive?.content
-                }.getOrNull()
-                if (!key.isNullOrBlank()) return key
-            }
-            if (historic.objectType == SyncAuthObjectType.SPACE_ROOT && historic.authorDeviceId == obj.authorDeviceId) {
-                val key = runCatching {
-                    val rootPayload = json.parseToJsonElement(historic.payloadJson)
-                    rootPayload.jsonObject["ownerPublicKeySpkiBase64"]?.jsonPrimitive?.content
-                        ?: rootPayload.jsonObject["publicKeySpkiBase64"]?.jsonPrimitive?.content
-                }.getOrNull()
-                if (!key.isNullOrBlank()) return key
-            }
-        }
-
-        // 从本地设备自身查找（如果是本机所创）
-        val localDevice = runCatching {
-            database.syncRuntimeDao().findDeviceIdentity()
-        }.getOrNull()
-        if (localDevice != null && localDevice.deviceId == obj.authorDeviceId) {
-            return runCatching { signingKeys.publicKeySpkiBase64(localDevice.deviceId) }.getOrNull()
-        }
-
-        return null
+        // 只有本机签发的授权能从本机密钥库取身份，持久化或密钥库故障须直接暴露。
+        val device = database.syncRuntimeDao().findDeviceIdentity() ?: return null
+        if (device.deviceId != obj.authorDeviceId) return null
+        return signingKeys.publicKeySpkiBase64(device.deviceId)
     }
 
     /**
@@ -563,6 +577,9 @@ class AndroidSyncAuthLedgerService @Inject constructor(
     }
 
     companion object {
+        /** Android 和 Desktop 均可精确表示的协议整数上限。 */
+        private const val MAX_WIRE_INTEGER = 9_007_199_254_740_991L
+
         val AUTH_ORDER: Comparator<SyncAuthProtocolObject> =
             compareBy<SyncAuthProtocolObject> { it.authEpoch }.thenBy { it.authSequence }
         /**

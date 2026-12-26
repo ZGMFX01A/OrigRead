@@ -10,8 +10,6 @@ data class SyncPeerKey(
     val publicKeySpkiBase64: String,
     val status: String = "ACTIVE",
     val authEpoch: Long = 0L,
-    val revokeCutoffByActorLane: SyncCoverage = emptyMap(),
-    val acceptedPrefixByEpoch: Map<Long, SyncCoverage> = emptyMap(),
 )
 
 data class SyncIngestResult(
@@ -51,8 +49,6 @@ class SyncRemoteApplyCoordinator @Inject constructor(
     suspend fun prepareSnapshotAuthority(space: String) = authority.refresh(space)
 
     fun trustedPeer(syncSpaceId: String, deviceId: String): SyncPeerKey? = authority.trusted(syncSpaceId, deviceId)
-
-    fun authorityFingerprint(syncSpaceId: String): String = authority.fingerprint(syncSpaceId)
 
     /** AUTH 事务提交后再发布给 LAN 的签名校验入口。 */
     fun applyAuthLedger(syncSpaceId: String, objects: List<SyncAuthProtocolObject>) = authority.publish(syncSpaceId, objects)
@@ -106,7 +102,7 @@ class SyncRemoteApplyCoordinator @Inject constructor(
     /** 快照来源只恢复真实 Inbox 与授权，不把单个字段安装冒充整条操作完成。 */
     suspend fun stageSnapshotOperation(envelope: SyncOperationEnvelope, now: Long) {
         val proof = verifySnapshotOperation(envelope)
-        val report = ingest(listOf(envelope), now)
+        val report = receiver.ingest(listOf(envelope), now, SyncInboxReceiver.Origin.SNAPSHOT)
         check(report.rejected.isEmpty() && database.syncInboxDao().findState(envelope.operationId) != "REJECTED") { "AUTH_FAILED: Snapshot operation was rejected" }
         proof.second?.let { database.syncInboxDao().markAuthorizationStable(envelope.operationId, it) }
     }
@@ -132,23 +128,16 @@ class SyncRemoteApplyCoordinator @Inject constructor(
         syncSpaceId: String,
         now: Long,
     ) {
-        database.syncInboxDao().listRevokedRejected(syncSpaceId).forEach { inbox ->
-            val remaining =
-                database.syncInboxDao()
-                    .findFieldVersionsBySourceOperation(syncSpaceId, inbox.operationId)
-            remaining.forEach { field ->
-                businessApplier.rollbackField(
-                    syncSpaceId = syncSpaceId,
-                    entityType = field.entityType,
-                    entitySyncId = field.entitySyncId,
-                    field = field.fieldId,
-                    revokedOperationId = inbox.operationId,
-                )
-            }
+        val pending = database.syncInboxDao().unfinishedRollbacks(syncSpaceId)
+        for ((position, fields) in pending.groupBy { it.position }) {
             database.withTransaction {
-                SyncCoverageProgress.advanceLocked(database, SyncCoverageProgress.Scope(
-                    space = syncSpaceId, lane = inbox.replicationLaneId, actor = inbox.actorIncarnationId, now = now,
-                ))
+                for (field in fields) {
+                    businessApplier.rollbackField(
+                        syncSpaceId = syncSpaceId, entityType = field.entityType, entitySyncId = field.entitySyncId,
+                        field = field.fieldId, revokedOperationId = position.operationId,
+                    )
+                }
+                SyncCoverageProgress.advanceLocked(database, position.scope(syncSpaceId, now))
             }
         }
     }

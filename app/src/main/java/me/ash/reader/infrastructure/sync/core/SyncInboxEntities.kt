@@ -8,6 +8,26 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 
+/** 调度分页只需 Dot 和主键；大载荷留给真正到达可投影位置的操作。 */
+data class SyncInboxPosition(
+    val operationId: String,
+    val replicationLaneId: String,
+    val actorIncarnationId: String,
+    val sequence: Long,
+) {
+    fun scope(space: String, now: Long) = SyncCoverageProgress.Scope(
+        space = space, lane = replicationLaneId, actor = actorIncarnationId, now = now,
+    )
+}
+
+/** 仅保留仍由已撤销操作支配的字段，已完成的回滚无需再开写事务。 */
+data class SyncUnfinishedRollback(
+    @androidx.room.Embedded val position: SyncInboxPosition,
+    val entityType: String,
+    val entitySyncId: String,
+    val fieldId: String,
+)
+
 @Entity(
     tableName = "sync_inbox_operation",
     indices = [
@@ -133,20 +153,25 @@ interface SyncInboxDao {
     @Query("SELECT authorizationState FROM sync_inbox_operation WHERE operationId=:operationId")
     suspend fun findAuthorizationState(operationId: String): String?
 
+    /** 只返回仍可接收附件的操作 ID，不把已拒绝或已被回收的操作正文载入内存。 */
+    @Query("SELECT operationId FROM sync_inbox_operation WHERE operationId IN (:ids) AND state IN ('PENDING','APPLIED')")
+    suspend fun admittedIds(ids: List<String>): List<String>
+
     /** 恢复队列只需真实应用状态，不读取 Inbox 中可能巨大的 operationJson。 */
     @Query("SELECT state FROM sync_inbox_operation WHERE operationId=:operationId")
     suspend fun findState(operationId: String): String?
 
     @Query(
         """
-        SELECT * FROM sync_inbox_operation
-        WHERE syncSpaceId=:syncSpaceId
-          AND state='REJECTED'
-          AND authorizationState='REVOKED'
-        ORDER BY replicationLaneId, actorIncarnationId, sequence
+        SELECT i.operationId,i.replicationLaneId,i.actorIncarnationId,i.sequence,
+               v.entityType,v.entitySyncId,v.fieldId
+        FROM sync_inbox_operation i JOIN sync_field_version v
+          ON v.sourceOperationId=i.operationId AND v.syncSpaceId=i.syncSpaceId
+        WHERE i.syncSpaceId=:syncSpaceId AND i.state='REJECTED' AND i.authorizationState='REVOKED'
+        ORDER BY i.replicationLaneId,i.actorIncarnationId,i.sequence
         """,
     )
-    suspend fun listRevokedRejected(syncSpaceId: String): List<SyncInboxOperationEntity>
+    suspend fun unfinishedRollbacks(syncSpaceId: String): List<SyncUnfinishedRollback>
 
     @Query(
         """
@@ -158,8 +183,9 @@ interface SyncInboxDao {
     )
     suspend fun listPending(syncSpaceId: String, limit: Int): List<SyncInboxOperationEntity>
 
-    @Query("SELECT * FROM sync_inbox_operation WHERE syncSpaceId=:syncSpaceId AND state='PENDING' AND (replicationLaneId,actorIncarnationId,sequence) > (:afterLane,:afterActor,:afterSequence) AND replicationLaneId NOT IN (:pausedLanes) ORDER BY replicationLaneId,actorIncarnationId,sequence LIMIT :limit")
-    suspend fun listPendingPage(syncSpaceId: String, afterLane: String, afterActor: String, afterSequence: Long, pausedLanes: List<String>, limit: Int): List<SyncInboxOperationEntity>
+    /** 动态暂停域和续读位置由 SyncProjectionRequest 绑定，页面只投影身份列。 */
+    @androidx.room.RawQuery
+    suspend fun listPendingPage(query: androidx.sqlite.db.SupportSQLiteQuery): List<SyncInboxPosition>
 
     @Query("SELECT * FROM sync_inbox_operation WHERE syncSpaceId=:syncSpaceId AND state='PENDING' AND replicationLaneId NOT IN (:pausedLanes) ORDER BY replicationLaneId, actorIncarnationId, sequence LIMIT :limit")
     suspend fun listPendingAllowed(syncSpaceId: String, pausedLanes: List<String>, limit: Int): List<SyncInboxOperationEntity>

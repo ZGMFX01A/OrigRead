@@ -14,8 +14,14 @@ interface SyncOperationDao {
     @Query("SELECT DISTINCT replicationLaneId,actorIncarnationId FROM sync_operation_log WHERE syncSpaceId=:space AND buildStatus='SIGNED' ORDER BY replicationLaneId,actorIncarnationId")
     suspend fun pushActors(space: String): List<SyncPushActor>
 
+    /** 推送及 LAN 响应按不同的授权范围读取相同的签名日志。 */
     @RawQuery
-    suspend fun pushRange(query: SupportSQLiteQuery): List<SyncOperationEntity>
+    suspend fun signedRange(query: SupportSQLiteQuery): List<SyncOperationEntity>
+
+    /** 尾部协商仅额外取必须审查的配置内容，不加载文章和聊天正文。 */
+    @RawQuery
+    suspend fun relaySequences(query: SupportSQLiteQuery): List<SyncRelayPosition>
+
     @Query("""
         SELECT operation.* FROM sync_operation_log operation
         LEFT JOIN sync_inbox_operation inbox ON inbox.operationId = operation.operationId
@@ -76,31 +82,24 @@ interface SyncOperationDao {
         sequence: Long,
     ): SyncOperationEntity?
 
+    /** 旧版空 UPSERT 仅允许同一条作者链、实体和代次中未被拒绝的真实后续操作修复。 */
     @Query(
         """
         SELECT EXISTS(
-            SELECT 1 FROM sync_operation_log
-            WHERE syncSpaceId=:syncSpaceId
-              AND actorIncarnationId=:actor
-              AND replicationLaneId=:lane
-              AND entityType=:entityType
-              AND entitySyncId=:entitySyncId
-              AND entityGeneration=:entityGeneration
-              AND operationType='UPSERT'
-              AND sequence>:sequence
-              AND payloadJson!='{"fields":{}}'
+            SELECT 1 FROM sync_operation_log original
+            JOIN sync_operation_log later ON later.syncSpaceId=original.syncSpaceId
+              AND later.actorIncarnationId=original.actorIncarnationId AND later.authorDeviceId=original.authorDeviceId
+              AND later.replicationLaneId=original.replicationLaneId AND later.sequence>original.sequence
+              AND later.entityType=original.entityType AND later.entitySyncId=original.entitySyncId
+              AND later.entityGeneration=original.entityGeneration
+            LEFT JOIN sync_inbox_operation receipt ON receipt.operationId=later.operationId
+            WHERE original.operationId=:operationId AND later.buildStatus='SIGNED'
+              AND later.operationType='UPSERT' AND later.payloadJson!='{"fields":{}}'
+              AND (receipt.operationId IS NULL OR receipt.state!='REJECTED')
         )
         """
     )
-    suspend fun hasLaterNonEmptyUpsert(
-        syncSpaceId: String,
-        actor: String,
-        lane: String,
-        entityType: String,
-        entitySyncId: String,
-        entityGeneration: Long,
-        sequence: Long,
-    ): Boolean
+    suspend fun hasLaterNonEmptyUpsert(operationId: String): Boolean
 
     @Query(
         """
@@ -159,31 +158,6 @@ interface SyncOperationDao {
         actor: String,
         prefix: Long,
     ): Int
-
-    @Query(
-        """
-        SELECT operation.* FROM sync_operation_log operation
-        WHERE operation.syncSpaceId = :syncSpaceId
-          AND operation.actorIncarnationId = :actor
-          AND operation.replicationLaneId = :lane
-          AND operation.sequence BETWEEN :fromSequence AND :toSequence
-          AND operation.buildStatus = 'SIGNED'
-          AND NOT EXISTS (
-              SELECT 1 FROM sync_inbox_operation inbox
-              WHERE inbox.operationId = operation.operationId AND inbox.state = 'REJECTED'
-          )
-        ORDER BY operation.sequence
-        LIMIT :limit
-        """,
-    )
-    suspend fun listRelayRange(
-        syncSpaceId: String,
-        actor: String,
-        lane: String,
-        fromSequence: Long,
-        toSequence: Long,
-        limit: Int,
-    ): List<SyncOperationEntity>
 
     @Query(
         """
