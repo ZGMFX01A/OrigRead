@@ -156,6 +156,16 @@ data class SyncPagedMergeSession(
     val endpointId: String?,
     val lanes: Set<String>,
 ) {
+    /** 长时间同步后须复核账户双向绑定、端点启用状态以及 LAN 设备归属。 */
+    internal suspend fun requireBinding(database: AndroidDatabase) {
+        val runtime = database.syncRuntimeDao()
+        check(runtime.findBinding(accountId)?.syncSpaceId == space &&
+            runtime.findBindingBySpace(space)?.localAccountId == accountId) {
+            "SPACE_MISMATCH: paged session binding changed"
+        }
+        if (endpointId != null) requireEndpoint(database.syncEndpointDao())
+    }
+
     /** 端点可能在排队期间被删除、禁用或换绑；不以旧连接仍能收发作为授权。 */
     internal suspend fun requireEndpoint(dao: SyncEndpointDao) {
         val id = endpointId ?: return

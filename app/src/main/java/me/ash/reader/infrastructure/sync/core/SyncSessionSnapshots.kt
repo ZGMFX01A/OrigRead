@@ -17,6 +17,7 @@ class SyncSessionSnapshots @Inject constructor(
     private val installer: AndroidSnapshotInstallService,
     private val paged: SyncPagedSessionSnapshots,
 ) {
+    @Inject lateinit var pagedRecovery: SyncPagedInstallRecovery
     @Inject internal lateinit var legacySources: SyncLegacyPublication.Sources
     @Inject lateinit var remote: SyncRemoteApplyCoordinator
     @Inject lateinit var owners: SyncSnapshotSpaceOwner
@@ -43,9 +44,9 @@ class SyncSessionSnapshots @Inject constructor(
         if (started != null) {
             if (!peer.paged) return resumeWire(peer, capture, started).snapshotBundleId
             requireSource(peer, started)
-            return checkNotNull(paged.resume(peer)).snapshotBundleId
+            return checkNotNull(pagedRecovery.resume(peer)).snapshotBundleId
         }
-        if (peer.paged) paged.resume(peer)?.let { return it.snapshotBundleId }
+        if (peer.paged) pagedRecovery.resume(peer)?.let { return it.snapshotBundleId }
         val binding = database.syncRuntimeDao().findBindingBySpace(peer.space)
         if (binding?.lifecycleState != SyncSpaceLifecycleState.STAGING.name) return null
         return staged(peer).bundle.snapshotBundleId
@@ -64,7 +65,7 @@ class SyncSessionSnapshots @Inject constructor(
         }
         val bundle = requireSource(peer, ready)
         val admission = if (peer.paged) {
-            paged.requireStaged(peer, ready)
+            pagedRecovery.requireStaged(peer, ready)
         } else {
             val current = view ?: SyncRemoteWindow(peer).also { it.refresh() }
             legacyAdmission(peer, current).also {

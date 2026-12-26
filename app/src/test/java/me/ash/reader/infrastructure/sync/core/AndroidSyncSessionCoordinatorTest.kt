@@ -60,6 +60,7 @@ class AndroidSyncSessionCoordinatorTest {
         private val projection = SyncSessionInbox(db, remote, externalConfig)
         private val endpoints = SyncLogEndpoints(db, capture, projection).also { it.remote = remote }
         val snapshots = SyncSessionSnapshots(db, installer, paged).also {
+            it.pagedRecovery = mock()
             it.remote = remote
             it.legacySources = SyncLegacyPublication.Sources(exporter, mock(), legacyPromotion).also { sources -> sources.export = mock() }
             it.owners = mock()
@@ -71,7 +72,7 @@ class AndroidSyncSessionCoordinatorTest {
             it.resources = SyncBlobResources(applier, state, SyncBlobTransferCoordinator(state))
             it.maintenance = SyncStableMaintenance(db, SyncMaintenanceSchedule(db), gc).also { maintenance ->
                 maintenance.ledger = auth
-                maintenance.paged = paged
+                maintenance.retention = mock()
                 maintenance.genesis = exporter
             }
         }
@@ -361,7 +362,7 @@ class AndroidSyncSessionCoordinatorTest {
         var fenced = true
         val fence = SyncSnapshotSpaceOwner.InstallFence(1, "root", "AUTH,CORE_META", 1)
         whenever(f.snapshots.owners.installFence("space")).thenAnswer { if (fenced) fence else null }
-        whenever(f.paged.resume(any())).thenAnswer {
+        whenever(f.snapshots.pagedRecovery.resume(any())).thenAnswer {
             check(fenced)
             fenced = false
             AndroidSnapshotInstallResult("preview", "space", 0, listOf("AUTH", "CORE_META"))

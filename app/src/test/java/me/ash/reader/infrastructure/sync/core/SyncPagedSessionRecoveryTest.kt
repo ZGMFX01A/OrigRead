@@ -37,6 +37,13 @@ class SyncPagedSessionRecoveryTest {
             it.owners = owner
             it.deliveries = deliveries
             it.receiveJournal = receiveJournal
+        }
+        val recovery = SyncPagedInstallRecovery(db, store, owner).also {
+            it.installer = paged.installer
+            it.validation = paged.validation
+            it.deliveries = deliveries
+            it.receiveJournal = receiveJournal
+            it.jobs = mock()
             it.auth = mock()
             it.remote = mock()
             it.localPolicy = mock()
@@ -106,10 +113,10 @@ class SyncPagedSessionRecoveryTest {
             )
             val identity = SyncConfirmedIdentity("peer", "key")
             whenever(peer.authenticatedLanPeer).thenReturn(identity)
-            whenever(paged.auth.isPairedMember("space", identity)).thenReturn(true)
-            whenever(paged.remote.trustedPeer("space", "peer")).thenReturn(SyncPeerKey("key"))
-            whenever(paged.auth.findActiveGrant("space", "peer")).thenReturn(ActiveAuthGrant("grant", 1L, false))
-            whenever(paged.localPolicy.read("space")).thenReturn(emptyMap())
+            whenever(recovery.auth.isPairedMember("space", identity)).thenReturn(true)
+            whenever(recovery.remote.trustedPeer("space", "peer")).thenReturn(SyncPeerKey("key"))
+            whenever(recovery.auth.findActiveGrant("space", "peer")).thenReturn(ActiveAuthGrant("grant", 1L, false))
+            whenever(recovery.localPolicy.read("space")).thenReturn(emptyMap())
             whenever(peer.getRemoteStateVector()).thenReturn(SyncStateVectorResponse())
             val caps = SyncPeerCapabilities(syncCompatibilityVersion = SYNC_COMPATIBILITY_VERSION, pagedSnapshots = true)
             return SyncSessionPeer(session = peer, negotiation = SyncSessionNegotiation("space", "owner", "peer", caps),
@@ -274,12 +281,15 @@ class SyncPagedSessionRecoveryTest {
             val view = SyncRemoteWindow(session).also { it.refresh() }
             val ready = f.stagingReceipt(session)
             val installer = AndroidSnapshotInstallService(f.db, mock(), mock())
-            val snapshots = SyncSessionSnapshots(f.db, installer, f.paged).also { it.owners = f.owner }
+            val snapshots = SyncSessionSnapshots(f.db, installer, f.paged).also {
+                it.owners = f.owner
+                it.pagedRecovery = f.recovery
+            }
             installer.transactionRunner = { commit ->
                 verify(f.paged.validation).verifyAuthor(any())
                 when (change) {
-                    "policy" -> whenever(f.paged.localPolicy.read("space")).thenReturn(mapOf("CONFIG" to "PAUSED"))
-                    "revoke" -> whenever(f.paged.auth.findActiveGrant("space", "peer")).thenReturn(null)
+                    "policy" -> whenever(f.recovery.localPolicy.read("space")).thenReturn(mapOf("CONFIG" to "PAUSED"))
+                    "revoke" -> whenever(f.recovery.auth.findActiveGrant("space", "peer")).thenReturn(null)
                     "source" -> {
                         val old = SyncSnapshotInstallJournal.scope(ready)
                         val replaced = old.copy(source = checkNotNull(old.source).copy(peer = "other"))
@@ -321,8 +331,8 @@ class SyncPagedSessionRecoveryTest {
         whenever(db.syncGenesisDao().findBundle("preview")).thenReturn(bundle)
         whenever(db.syncGenesisDao().findRecoveryCapsule("space", ready.capsuleId)).thenReturn(ready)
         whenever(store.verifiedInput("space", "preview")).thenReturn(manifest)
-        whenever(paged.remote.trustedPeer("space", "owner")).thenReturn(SyncPeerKey("owner-key"))
-        whenever(paged.auth.findActiveGrant("space", "owner")).thenReturn(ActiveAuthGrant("owner-grant", 1L, true))
+        whenever(recovery.remote.trustedPeer("space", "owner")).thenReturn(SyncPeerKey("owner-key"))
+        whenever(recovery.auth.findActiveGrant("space", "owner")).thenReturn(ActiveAuthGrant("owner-grant", 1L, true))
         return ready
     }
 
@@ -331,7 +341,7 @@ class SyncPagedSessionRecoveryTest {
         val f = Fixture()
         f.prepare()
         val peer = f.fencedPeer()
-        assertEquals("preview", f.paged.resume(peer)?.snapshotBundleId)
+        assertEquals("preview", f.recovery.resume(peer)?.snapshotBundleId)
         verify(f.paged.installer).install(argThat { manifest == f.preview && accountId == peer.account })
         verify(f.store, never()).verifiedInput("space", "previous")
     }
@@ -341,8 +351,8 @@ class SyncPagedSessionRecoveryTest {
         val f = Fixture()
         f.prepare()
         val peer = f.fencedPeer()
-        whenever(f.paged.auth.isPairedMember("space", SyncConfirmedIdentity("peer", "key"))).thenReturn(false)
-        val failure = runCatching { f.paged.resume(peer) }.exceptionOrNull()
+        whenever(f.recovery.auth.isPairedMember("space", SyncConfirmedIdentity("peer", "key"))).thenReturn(false)
+        val failure = runCatching { f.recovery.resume(peer) }.exceptionOrNull()
         assertTrue(failure?.message.orEmpty().startsWith("AUTH_REVOKED"))
         verify(f.paged.installer, never()).install(any())
     }
@@ -359,7 +369,7 @@ class SyncPagedSessionRecoveryTest {
             )
             SyncStateVectorResponse()
         }
-        val failure = runCatching { f.paged.resume(peer) }.exceptionOrNull()
+        val failure = runCatching { f.recovery.resume(peer) }.exceptionOrNull()
         assertTrue(failure?.message.orEmpty().startsWith("SNAPSHOT_JOB_CONFLICT"))
         verify(f.paged.installer, never()).install(any())
     }

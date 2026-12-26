@@ -14,7 +14,7 @@ class SyncStableMaintenance @Inject constructor(
     private val gc: SyncStableGcCoordinator,
 ) {
     @Inject lateinit var ledger: AndroidSyncAuthLedgerService
-    @Inject lateinit var paged: SyncPagedSessionSnapshots
+    @Inject lateinit var retention: SyncPagedSnapshotRetention
     @Inject lateinit var genesis: SyncGenesisSnapshotService
 
     internal class Publication(
@@ -30,7 +30,7 @@ class SyncStableMaintenance @Inject constructor(
         schedule.run(Window(space, now, local = true)) {
             val binding = database.syncRuntimeDao().findBindingBySpace(space)
             if (binding?.lifecycleState != SyncSpaceLifecycleState.ACTIVE.name) return@run Outcome.SKIPPED
-            paged.collectUnused(space, now)
+            retention.collectUnused(space, now)
             val device = database.syncRuntimeDao().findDeviceIdentity() ?: return@run Outcome.COMPLETED
             val baseline = database.syncGenesisDao().findLatestOwnedPagedBundle(space, device.deviceId, "GC_BASELINE")
                 ?: return@run Outcome.COMPLETED
