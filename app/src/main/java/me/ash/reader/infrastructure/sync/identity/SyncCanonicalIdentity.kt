@@ -84,6 +84,7 @@ object SyncCanonicalIdentity {
     fun configRuleSyncId(entityType: SyncEntityType, ruleId: String): String =
         "cfg:v$CONFIG_RULE_ID_VERSION:${sha256Framed(entityType.wireName, ruleId.trim())}"
 
+    /** 保持原始长度前缀和小写十六进制，批量生成候选键时不再逐字节构造格式化器。 */
     private fun sha256Framed(vararg parts: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
         parts.forEach { part ->
@@ -91,6 +92,6 @@ object SyncCanonicalIdentity {
             digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(bytes.size).array())
             digest.update(bytes)
         }
-        return digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        return digest.digest().toHexString()
     }
 }

@@ -11,7 +11,7 @@ import kotlinx.serialization.json.long
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.identity.SyncCanonicalIdentity
 
-/** Reader 实体逐行安装，大文章只用绑定参数写入，绝不整行读回 CursorWindow。 */
+/** 安装 Reader 订阅层级；文章业务行由批次安装器写入，附件在事务外物化。 */
 class SyncPagedReaderRestore @Inject constructor(
     private val database: AndroidDatabase,
     private val identities: SyncPagedEntityIdentity,
@@ -24,7 +24,6 @@ class SyncPagedReaderRestore @Inject constructor(
         when (options.value.getValue("entityType").jsonPrimitive.content) {
             "group" -> group(options)
             "feed" -> feed(options)
-            "article" -> article(options)
             else -> error("SNAPSHOT_CORRUPTED: unsupported Reader entity")
         }
     }
@@ -59,39 +58,19 @@ class SyncPagedReaderRestore @Inject constructor(
                 bool(fields, "isNotification"), bool(fields, "isFullContent"), bool(fields, "isBrowser"), sourceType.name, mapping.localId, options.accountId))
     }
 
-    /** 保留本地 updateAt/fullContent，只写协议共享正文及阅读状态。 */
-    private suspend fun article(options: Options) {
-        val fields = options.value.getValue("fields").jsonObject
-        val parent = identities.parent(SyncPagedEntityIdentity.Parent(options.space, fields, "feed"))
-        database.feedDao().queryById(parent.localId)
-            ?: throw SnapshotDependencyMissingError("Snapshot article has no materialized Feed")
-        val mapping = identities.materialize(SyncPagedEntityIdentity.Options(options.space, options.value, options.now,
-            canonicalKey = SyncCanonicalIdentity.articleCandidateKey(parent.canonicalKey, text(fields, "url"))))
-        checkAccount(options, "article", mapping.localId)
-        val sql = database.openHelper.writableDatabase
-        sql.execSQL("""INSERT OR IGNORE INTO article(id,date,title,rawDescription,shortDescription,link,feedId,accountId,isUnread,isStarred,isReadLater)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)""", arrayOf(mapping.localId, fields.getValue("publishedAt").jsonPrimitive.long,
-            text(fields, "title"), text(fields, "contentHtml"), text(fields, "description"), text(fields, "url"),
-            parent.localId, options.accountId, bool(fields, "isUnread"), bool(fields, "isStarred"), bool(fields, "isReadLater")))
-        sql.execSQL("""UPDATE article SET date=?,title=?,author=?,rawDescription=?,shortDescription=?,img=?,link=?,feedId=?,
-            isUnread=?,isStarred=?,isReadLater=? WHERE id=? AND accountId=?""", arrayOf(fields.getValue("publishedAt").jsonPrimitive.long,
-            text(fields, "title"), nullableText(fields, "author"), text(fields, "contentHtml"), text(fields, "description"),
-            nullableText(fields, "imageUrl"), text(fields, "url"), parent.localId, bool(fields, "isUnread"), bool(fields, "isStarred"),
-            bool(fields, "isReadLater"), mapping.localId, options.accountId))
-    }
+    /** 只依据别名及因果裁决后的正文哈希决定是否需要文件阶段。 */
+    internal fun attachmentHash(value: JsonObject): String? = nullableText(value.getValue("fields").jsonObject, "fullContentHash")
 
     /** 文章大正文属于文件阶段，禁止继承 Reader 写事务。 */
-    suspend fun materializeAttachment(options: Options) {
+    suspend fun materializeAttachment(options: Options, root: SyncPagedEntityIdentity.ArticleRoot? = null) {
         check(!database.inTransaction()) { "Snapshot article attachment cannot inherit Reader transaction" }
-        val fields = options.value.getValue("fields").jsonObject
-        val hash = nullableText(fields, "fullContentHash") ?: return
+        val hash = attachmentHash(options.value) ?: return
         val id = options.value.getValue("entitySyncId").jsonPrimitive.content
         // 分页实体事务已经结束；从确认当前身份、驱逐状态到写缓存必须与本机清理串行。
         database.syncProjectionMutex.withLock {
             val generation = options.value.getValue("generation").jsonPrimitive.long
-            val mapping = checkNotNull(identities.aliases.resolveMapping(options.space, "article", id, generation)) {
-                "REBASE_UNSAFE: article attachment identity or generation changed"
-            }
+            val mapping = identities.attachment(ReaderEntityKey(options.space, "article", id, generation), root)
+                ?: return@withLock
             applier.materializeSnapshotArticleFullContent(AndroidSyncBusinessApplier.ArticleAttachment(
                 syncSpaceId = options.space, entitySyncId = mapping.syncId, generation = mapping.generation,
                 localAccountId = options.accountId, localArticleId = mapping.localId, hash = hash,

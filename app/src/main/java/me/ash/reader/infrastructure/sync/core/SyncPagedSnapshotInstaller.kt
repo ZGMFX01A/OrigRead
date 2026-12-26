@@ -19,6 +19,7 @@ class SyncPagedSnapshotInstaller @Inject constructor(
     @Inject lateinit var validation: SyncPagedInstallValidation
     @Inject lateinit var identities: SyncPagedEntityIdentity
     @Inject lateinit var reader: SyncPagedReaderRestore
+    @Inject lateinit var articles: SyncPagedArticleRestore
     @Inject lateinit var fields: SyncPagedFieldRestore
     @Inject lateinit var metadata: SyncPagedMetadataRestore
     @Inject lateinit var config: SyncPagedConfigRestore
@@ -105,10 +106,8 @@ class SyncPagedSnapshotInstaller @Inject constructor(
             store.lifecycle.completed(manifest.snapshotBundleId)
             return result(manifest, 0)
         }
-        SyncSnapshotTrace.suspendPhase("install.validate_entities", manifest.snapshotBundleId) { validateEntities(manifest) }
+        val started = SyncSnapshotTrace.suspendPhase("install.validate_entities", manifest.snapshotBundleId) { validateEntities(manifest) }
         reserveBodies(manifest)
-        val started = SyncSnapshotInstallJournal.readStarted(database, manifest.syncSpaceId)
-        requireSameStarted(started, manifest, lanes)
         coverage.requireRecoverable(manifest, coverage.current(manifest.syncSpaceId))
         owners.fence(options.accountId, manifest)
         drainWriters()
@@ -131,22 +130,40 @@ class SyncPagedSnapshotInstaller @Inject constructor(
         return result(manifest, count)
     }
 
-    /** 在 Reader 破坏性事务前校验全部代次及已安装 Edition 的类型能力。 */
-    private suspend fun validateEntities(manifest: SyncPagedSnapshotManifest) {
-        for (record in store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, kind = "ENTITY"))) {
-            val entity = projection(record)
-            val extension = extensions.firstOrNull { it.owns(entity.entityType) }
-            if (SyncSnapshotRecordLane.entityLane(entity.entityType) == "AI_HISTORY") {
-                checkNotNull(extension) { "REBASE_UNSAFE: Edition cannot materialize AI_HISTORY entity" }
-                    .validateSnapshotEntity(manifest.syncSpaceId, entity)
-            } else identities.validate(manifest.syncSpaceId, record.value)
+    /** 首装逐代预检。只有同根、同范围的未完成安装可沿用各 Reader 阶段已原子提交的前缀。 */
+    internal suspend fun validateEntities(manifest: SyncPagedSnapshotManifest): SyncRecoveryCapsuleEntity? {
+        val started = SyncSnapshotInstallJournal.readStarted(database, manifest.syncSpaceId)
+        requireSameStarted(started, manifest, manifest.lanes.map { it.replicationLaneId }.toSet())
+        val committed = if (started == null) emptyMap() else READER_TYPES.associateWith { type ->
+            batches.progress(SyncSnapshotReaderBatches.Phase(manifest, "entity:$type"))
         }
+        val keys = ArrayList<SyncSnapshotFieldIdentity>(SyncSnapshotReaderBatches.BATCH_ROWS)
+        for (record in store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, kind = "ENTITY"))) {
+            val type = record.value.getValue("entityType").jsonPrimitive.content
+            if (SyncSnapshotRecordLane.entityLane(type) == "AI_HISTORY") {
+                val extension = extensions.firstOrNull { it.owns(type) }
+                checkNotNull(extension) { "REBASE_UNSAFE: Edition cannot materialize AI_HISTORY entity" }
+                    .validateSnapshotEntity(manifest.syncSpaceId, projection(record))
+                continue
+            }
+            // 同批的后一代可能已推进本地映射；已提交的早期代次不会再次写入。
+            if (!batches.pending(record.key, committed[type])) continue
+            // 仅保留轻量身份，不把超大文章与同批其他正文同时留在内存。
+            keys.add(SyncSnapshotFieldIdentity(type, record.value.getValue("entitySyncId").jsonPrimitive.content,
+                record.value.getValue("generation").jsonPrimitive.long))
+            if (keys.size == SyncSnapshotReaderBatches.BATCH_ROWS) {
+                identities.validate(manifest.syncSpaceId, keys)
+                keys.clear()
+            }
+        }
+        if (keys.isNotEmpty()) identities.validate(manifest.syncSpaceId, keys)
         check(manifest.lanes.none { it.replicationLaneId == "ARTICLE_STATE" } || manifest.lanes.any { it.replicationLaneId == "LIBRARY" }) {
             "SNAPSHOT_DEPENDENCY_MISSING: ARTICLE_STATE requires LIBRARY"
         }
+        return started
     }
 
-    /** 所有记录完整验证后按父优先安装；每次只持有当前实体/字段记录。 */
+    /** 所有记录完整验证后按父优先安装；Reader 只持有当前小批次。 */
     private suspend fun installRecords(options: Options): Int {
         val manifest = options.manifest
         operationEvidence.stageSources(manifest, options.now)
@@ -155,17 +172,7 @@ class SyncPagedSnapshotInstaller @Inject constructor(
         var count = 0
         for (type in ENTITY_ORDER) {
             SyncSnapshotTrace.suspendPhase("install.entity.$type", manifest.snapshotBundleId) {
-                val records = store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, kind = "ENTITY", entityType = type))
-                // 别名投影需要挂起读取；在批次准备阶段完成，不能在 Sequence 或写事务中等待。
-                val phase = SyncSnapshotReaderBatches.Phase(manifest, "entity:$type") {
-                    aliasProjection.project(SyncPagedAliasProjection.Options(manifest, it))
-                }
-                val write: suspend (SyncSnapshotRecord) -> Unit = { record ->
-                    materialize(options, record)
-                    count++
-                }
-                if (type in READER_TYPES) batches.apply(phase, records, write) else batches.crossDatabase(phase, records, write)
-                if (type == "article") materializeArticleAttachments(options)
+                count += installEntities(options, type)
             }
         }
         for (lane in manifest.lanes) SyncSnapshotTrace.suspendPhase("install.fields.${lane.replicationLaneId}", manifest.snapshotBundleId) {
@@ -176,6 +183,34 @@ class SyncPagedSnapshotInstaller @Inject constructor(
         metadata.restoreAliases(SyncPagedMetadataRestore.Options(manifest, "CORE_META", options.now))
         if (manifest.lanes.any { it.replicationLaneId == "CONFIG" }) config.restore(SyncPagedConfigRestore.Options(manifest.syncSpaceId, manifest.snapshotBundleId, options.now))
         database.withTransaction { SyncSnapshotInstallJournal.baselineReady(database, bundle(manifest), options.now) }
+        return count
+    }
+
+    /** 投影在事务外完成。首次安装若每个投影都没有正文，省去第二遍实体和别名读取。 */
+    private suspend fun installEntities(options: Options, type: String): Int {
+        val manifest = options.manifest
+        val filter = SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, kind = "ENTITY", entityType = type)
+        val phase = if (type == "article") {
+            SyncSnapshotReaderBatches.Phase(manifest, "entity:$type", aliasProjection.articles(manifest, database))
+        } else SyncSnapshotReaderBatches.Phase(manifest, "entity:$type") {
+            aliasProjection.project(SyncPagedAliasProjection.Options(manifest, it))
+        }
+        var count = 0
+        if (type !in READER_TYPES) {
+            batches.crossDatabase(phase, store.records(filter)) { record ->
+                materializeExtension(options, record)
+                count++
+            }
+            return count
+        }
+        var hasAttachment = false
+        val previous = batches.apply(phase, store.records(filter)) { batch ->
+            materializeReader(options, type, batch)
+            count += batch.size
+            if (type == "article" && !hasAttachment) hasAttachment = batch.any { reader.attachmentHash(it.value) != null }
+        }
+        // 文件不随 Reader 游标提交，断点重入必须重新检查已跳过的业务行。
+        if (type == "article" && (previous != null || hasAttachment)) materializeArticleAttachments(options)
         return count
     }
 
@@ -230,12 +265,14 @@ class SyncPagedSnapshotInstaller @Inject constructor(
 
     /** 文件读取和 Reader 缓存写入在业务批次事务退出后执行，不占用写连接等待磁盘。 */
     private suspend fun materializeArticleAttachments(options: Options) {
+        val root = SyncPagedEntityIdentity.ArticleRoot(options.manifest, store, options.accountId)
         val filter = SyncPagedSnapshotStore.RecordFilter(options.manifest.snapshotBundleId, kind = "ENTITY", entityType = "article")
         for (record in store.records(filter)) {
             SyncSnapshotCancellation.checkpoint()
             // 原 ENTITY 可能仍含较早哈希；断点重入也必须按同一根的字段证据重建最终正文。
             val selected = aliasProjection.articleAttachment(SyncPagedAliasProjection.Options(options.manifest, record))
-            reader.materializeAttachment(SyncPagedReaderRestore.Options(options.accountId, options.manifest.syncSpaceId, selected.value, options.now))
+            val input = SyncPagedReaderRestore.Options(options.accountId, options.manifest.syncSpaceId, selected.value, options.now)
+            reader.materializeAttachment(input, root)
         }
     }
 
@@ -245,13 +282,22 @@ class SyncPagedSnapshotInstaller @Inject constructor(
         for (extension in extensions) extension.requirePagedBodies(manifest.syncSpaceId, manifest.snapshotBundleId)
     }
 
-    /** Edition 投影携带当前 bundle/root 身份，跨库完成记录不能由页面顺序推断。 */
-    private suspend fun materialize(options: Options, record: SyncSnapshotRecord) {
-        val entity = projection(record)
-        if (entity.entityType in READER_TYPES) {
-            reader.materialize(SyncPagedReaderRestore.Options(options.accountId, options.manifest.syncSpaceId, record.value, options.now))
+    /** Reader 批次与恢复游标同事务提交；同一批次只含同类实体。 */
+    private suspend fun materializeReader(options: Options, type: String, batch: List<SyncSnapshotRecord>) {
+        val space = options.manifest.syncSpaceId
+        if (type == "article") {
+            articles.restore(SyncPagedArticleRestore.Target(options.accountId, space, options.now), batch)
             return
         }
+        for (record in batch) {
+            SyncSnapshotCancellation.checkpoint()
+            reader.materialize(SyncPagedReaderRestore.Options(options.accountId, space, record.value, options.now))
+        }
+    }
+
+    /** Edition 投影携带当前 bundle/root 身份，跨库完成记录不能由页面顺序推断。 */
+    private suspend fun materializeExtension(options: Options, record: SyncSnapshotRecord) {
+        val entity = projection(record)
         val extension = checkNotNull(extensions.firstOrNull { it.owns(entity.entityType) })
         check(extension.materializePagedEntity(SyncPagedProjectionEntity(options.manifest.syncSpaceId,
             options.manifest.snapshotBundleId, options.manifest.rootHash, record.key, entity, options.now))) {

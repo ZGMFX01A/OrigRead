@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import me.ash.reader.infrastructure.db.AndroidDatabase
 
 /** 多个逻辑身份共享业务行时，按全部因果候选物化，不能由实体安装顺序决定值。 */
 class SyncPagedAliasProjection @Inject constructor(
@@ -15,6 +16,21 @@ class SyncPagedAliasProjection @Inject constructor(
 ) {
     data class Options(val space: String, val bundle: String, val record: SyncSnapshotRecord) {
         constructor(manifest: SyncPagedSnapshotManifest, record: SyncSnapshotRecord) : this(manifest.syncSpaceId, manifest.snapshotBundleId, record)
+    }
+
+    /** 投影器仅供本次安装的有序文章流使用，不跨根或调用缓存别名及字段。 */
+    internal fun articles(
+        manifest: SyncPagedSnapshotManifest,
+        database: AndroidDatabase,
+    ): suspend (SyncSnapshotRecord) -> SyncSnapshotRecord {
+        val window = SyncPagedArticleWindow(store, database, manifest)
+        val filter = SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, SyncReplicationLane.ARTICLE_STATE.wireName,
+            kind = "FIELD_VERSION", entityType = "article")
+        return { record ->
+            val rows = window.independent(record.key)
+            if (rows == null) project(Options(manifest, record))
+            else projectSingle(record, index.winners(filter, rows), "article")
+        }
     }
 
     /** 只读取当前别名组件及字段；独立身份、原始候选和 token 不发生改写。 */
@@ -27,7 +43,7 @@ class SyncPagedAliasProjection @Inject constructor(
         val filter = SyncPagedSnapshotStore.RecordFilter(options.bundle,
             SyncSnapshotRecordLane.entityLane(type), entityType = type, generation = generation)
         if (members.size == 1 && id in members) {
-            return projectSingle(options.record, filter.copy(kind = "FIELD_VERSION", entitySyncId = id), type)
+            return projectSingle(options.record, index.winners(filter.copy(kind = "FIELD_VERSION", entitySyncId = id)), type)
         }
         val fields = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
         for (member in members.sorted()) {
@@ -57,10 +73,10 @@ class SyncPagedAliasProjection @Inject constructor(
     }
 
     /** 独立身份批读同一实体的所有胜者，仍逐字段核对业务投影，不直接相信实体内的初始值。 */
-    private fun projectSingle(record: SyncSnapshotRecord, filter: SyncPagedSnapshotStore.RecordFilter, type: String): SyncSnapshotRecord {
+    private fun projectSingle(record: SyncSnapshotRecord, winners: Sequence<SyncSnapshotRecord>, type: String): SyncSnapshotRecord {
         val fields = record.value.getValue("fields").jsonObject.toMutableMap()
         val remaining = fields.keys.toMutableSet()
-        for (winner in index.winners(filter)) {
+        for (winner in winners) {
             val field = winner.value.getValue("fieldId").jsonPrimitive.content
             val name = if (type == "article" && field == SYNC_ARTICLE_FULL_CONTENT_FIELD) "fullContentHash" else field
             if (!remaining.remove(name) && !(type == "article" && field == SYNC_ARTICLE_FULL_CONTENT_FIELD)) continue
