@@ -15,8 +15,8 @@ class SyncPagedSnapshotJournal @Inject constructor(private val store: SyncPagedS
     data class Receive(val manifest: SyncPagedSnapshotManifest, val peer: String, val now: Long)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
-    // 每个空间只记最近一次首次登记的晋升。一次性信号不参与授权、覆盖或持久恢复。
-    private val arrivals = ConcurrentHashMap<String, String>()
+    // 每个空间的各配对端分别记录最近一次首次登记的晋升。一次性信号不参与授权、覆盖或持久恢复。
+    private val arrivals = ConcurrentHashMap<Pair<String, String>, String>()
 
     /** 同一 bundle 绑定不可变清单和认证 peer，重复请求保留 READY/COMMITTING 的真实进度。 */
     fun begin(options: Receive): Stage {
@@ -50,7 +50,7 @@ class SyncPagedSnapshotJournal @Inject constructor(private val store: SyncPagedS
             store.database.endTransaction()
         }
         if (first && manifest.snapshotClass == SyncSnapshotClass.GC_BASELINE.name) {
-            arrivals[current.space] = current.bundleId
+            arrivals[current.space to current.peer] = current.bundleId
         }
         return current
     }
@@ -69,7 +69,7 @@ class SyncPagedSnapshotJournal @Inject constructor(private val store: SyncPagedS
     /** 握手期间可能已补齐所有页但尚未提交，新清单只能让出一次；滞留断点不能无限阻塞。 */
     internal fun advanced(previous: Progress?, current: Progress): Boolean {
         val input = current.input
-        val arrived = arrivals.remove(input.space, input.manifest.snapshotBundleId)
+        val arrived = arrivals.remove(input.space to input.peer, input.manifest.snapshotBundleId)
         return arrived || previous == null || current.pages > previous.pages
     }
 
@@ -99,7 +99,7 @@ class SyncPagedSnapshotJournal @Inject constructor(private val store: SyncPagedS
         }
         store.database.execSQL("UPDATE sync_paged_snapshot_receive_journal SET state=?,updated_at=? WHERE snapshot_bundle_id=?",
             arrayOf(stage.state, stage.updatedAt, stage.bundleId))
-        if (stage.state == "READY") arrivals.remove(stage.space, stage.bundleId)
+        if (stage.state == "READY") arrivals.remove(stage.space to stage.peer, stage.bundleId)
     }
 
     /** 查询轻量清单 journal，不包含页面或业务正文，也不依赖当前连接对象。 */

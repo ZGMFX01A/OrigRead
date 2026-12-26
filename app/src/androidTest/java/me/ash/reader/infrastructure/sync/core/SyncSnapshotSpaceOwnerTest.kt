@@ -231,6 +231,21 @@ class SyncSnapshotSpaceOwnerTest {
         }
     }
 
+    /** 两个发送者向同一空间投递，后登记的设备不能吃掉先到设备的合并让步信号。 */
+    @Test fun independentPeerArrivalsShareOneSpace() = withPageStore { store, space ->
+        val journal = SyncPagedSnapshotJournal(store)
+        val pending = listOf("A", "B").map { peer ->
+            val source = manifest(space).copy(snapshotBundleId = "work:$peer:$space", authorDeviceId = peer)
+            val variant = source.copy(snapshotBundleId = "gc:$peer:$space", snapshotClass = "GC_BASELINE")
+            journal.begin(SyncPagedSnapshotJournal.Receive(variant, peer, NOW))
+            checkNotNull(journal.promotion(source, variant.snapshotBundleId))
+        }
+        for (input in pending) {
+            assertTrue(journal.advanced(input, input))
+            assertFalse(journal.advanced(input, input))
+        }
+    }
+
     /** 受理后立即取消，包括首次 IO 调度前的窗口。重提同一任务必须真正执行并提交终态。 */
     @Test fun cancelAtAdmissionReleasesExecutor() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
