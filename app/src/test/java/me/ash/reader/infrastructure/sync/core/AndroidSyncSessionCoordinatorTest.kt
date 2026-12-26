@@ -183,7 +183,9 @@ class AndroidSyncSessionCoordinatorTest {
             val view = SyncRemoteWindow(peer)
             view.refresh()
             val queue = SyncOperationBlobs(view, applier, io)
-            val ref = SyncBlobPayloadCodec.utf8TextReference("text", "attachment", "body", SyncBlobDurability.REHYDRATABLE)
+            val ref = SyncBlobPayloadCodec.utf8TextReference(
+                SyncBlobPayloadCodec.TextTarget("text", "attachment", SyncBlobDurability.REHYDRATABLE), "body",
+            )
             val payload = Json.encodeToString(mapOf("blobRefs" to listOf(ref)))
             whenever(applier.canApplyWithoutBlob("message", "attachment")).thenReturn(true)
             queue.upload(listOf(envelope().copy(replicationLaneId = "AI_HISTORY", entityType = "message", payloadJson = payload)))

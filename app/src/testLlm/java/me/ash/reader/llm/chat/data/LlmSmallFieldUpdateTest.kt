@@ -1,7 +1,9 @@
 package me.ash.reader.llm.chat.data
 
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
 import me.ash.reader.infrastructure.sync.core.SyncApplyDeferredException
 import me.ash.reader.infrastructure.sync.core.SyncGenesisProjectionEntity
 import me.ash.reader.infrastructure.sync.core.SyncOperationEntity
@@ -11,6 +13,43 @@ import org.junit.Test
 import org.mockito.kotlin.mock
 
 class LlmSmallFieldUpdateTest {
+    /** 即时附件不能借用其他字段或实体写入；历史内联文本没有 blobRefs，仍可直接读。 */
+    @Test fun attachmentOwnershipIsTheSameForSendAndReceive() {
+        val target = LlmSnapshotBodyField.TOOL_RESULT
+        val ref = SyncBlobPayloadCodec.utf8TextReference(target, "报表😀")
+        val json = Json.encodeToString(mapOf("blobRefs" to listOf(ref)))
+        assertEquals(listOf(ref), LlmSnapshotBodyField.references("tool_call", json))
+        assertEquals(10L, ref.manifest.totalBytes)
+        assertThrows(IllegalStateException::class.java) { LlmSnapshotBodyField.references("conversation_article", json) }
+        val moved = Json.encodeToString(mapOf("blobRefs" to listOf(ref.copy(field = "arguments"))))
+        assertThrows(IllegalStateException::class.java) { LlmSnapshotBodyField.references("tool_call", moved) }
+        assertEquals(emptyList<Any>(), LlmSnapshotBodyField.references("tool_call", """{"resultContent":"内联"}"""))
+        assertThrows(IllegalArgumentException::class.java) { SyncBlobPayloadCodec.references("""{"blobRefs":{}}""") }
+        assertThrows(IllegalArgumentException::class.java) { SyncBlobPayloadCodec.references("{") }
+    }
+
+    /** 旧包只保留作者在 fields 声明的候选。低时钟操作不能留下将来可能生效的错列引用。 */
+    @Test fun oldJoinReferencesAreValidatedBeforeChoosingTheWinner() {
+        val ref = SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.TOOL_RESULT, "data")
+        val raw = Json.encodeToString(listOf(ref))
+        val op = SyncOperationEntity(
+            operationId = "incoming", syncSpaceId = "space", authorDeviceId = "peer", actorIncarnationId = "writer",
+            replicationLaneId = "AI_HISTORY", sequence = 1, logicalClock = 1, causalContextJson = "{}",
+            dependencyDotsJson = "[]", entityType = "tool_call", entitySyncId = "call", entityGeneration = 0,
+            operationType = "UPSERT", payloadSchemaVersion = 1, schemaVersion = 1, createdWallClock = 1L,
+            payloadJson = """{"fields":{"name":"job"},"blobRefs":$raw}""",
+            payloadHash = "", signingDigest = "", buildStatus = "SIGNED", createdAt = 1L, updatedAt = 1L,
+        )
+        val fields = LlmPagedOperationMerge.incomingFields(op)
+        assertEquals(setOf("name"), fields.keys)
+        val signed = op.copy(payloadJson = """{"fields":{"name":"job","blobRefs":$raw},"blobRefs":$raw}""")
+        assertEquals(setOf("name", "blobRefs"), LlmPagedOperationMerge.incomingFields(signed).keys)
+        val bad = Json.encodeToString(listOf(ref.copy(field = "argumentsJson")))
+        assertThrows(IllegalStateException::class.java) {
+            LlmPagedOperationMerge.incomingFields(op.copy(payloadJson = """{"blobRefs":$bad}"""))
+        }
+    }
+
     /** 两个投影入口共用同一列映射，只有真实会话和消息小字段可以确认。 */
     @Test fun sharedFieldSelectionAcceptsOnlyWritableChatColumns() {
         val title = Json.parseToJsonElement("""{"field":"title","value":"new"}""").jsonObject

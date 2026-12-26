@@ -24,6 +24,7 @@ import me.ash.reader.infrastructure.sync.core.SyncMutationType
 import me.ash.reader.infrastructure.sync.core.SyncOperationEntity
 import me.ash.reader.infrastructure.sync.core.SyncOperationWireCodec
 import me.ash.reader.infrastructure.sync.core.SyncOutboxAllocator
+import me.ash.reader.infrastructure.sync.core.SyncOutboxDraft
 import me.ash.reader.infrastructure.sync.core.SyncPagedProjectionEntity
 import me.ash.reader.infrastructure.sync.core.SyncProjectionDeletion
 import me.ash.reader.infrastructure.sync.core.SyncProjectionGenesisCutEntity
@@ -67,17 +68,14 @@ class LlmSyncBusinessProjection @Inject internal constructor(
 
     /** AI 入组基线在 Chat 库内原子分配，后续变更沿用同一条作者序列。 */
     override suspend fun captureJoinBaseline(input: SyncJoinBaselineInput) {
-        val (context, drafts, baselineId, observed) = input
+        val (context, history, baselineId, observed) = input
+        val entries = history.map(::joinEntry)
         chatDatabase.withTransaction {
             // 与 AI Outbox 同库提交的完成记录：Reader 回滚/重试不能重复分配已提交的 AI 基线。
             // 使用独立命名空间，不与普通 Genesis 的 crossDbCutId 混用。
             val journalId = "join-baseline:$baselineId"
             val journal = chatDatabase.syncProjectionGenesisCutDao()
             if (journal.listForCut(context.syncSpaceId, journalId).isNotEmpty()) return@withTransaction
-            val entries = drafts.map { draft ->
-                check(owns(draft.entityType)) { "Join baseline entity is outside AI_HISTORY" }
-                SyncOutboxAllocator.Entry(SyncReplicationLane.AI_HISTORY, draft)
-            }
             // 同一基线只持久化一次见证，入组回执仍与 Chat Outbox 同事务。
             joinOutboxAllocator.allocate(chatDatabase.syncOutboxDao(), context, SyncOutboxAllocator.Batch(entries, observed))
             val writer = checkNotNull(chatDatabase.syncOutboxDao().findWriterState(
@@ -86,6 +84,17 @@ class LlmSyncBusinessProjection @Inject internal constructor(
                 crossDbCutId = journalId, replicationLaneId = "AI_HISTORY", actorIncarnationId = context.actorIncarnationId,
                 sequence = writer.lastSequence, capturedAt = System.currentTimeMillis())))
         }
+    }
+
+    /** 与正常 Chat 写入一样发送裸字段，正文在顶层参与传输与裁决；两种关联按关系操作写入。 */
+    private fun joinEntry(entity: SyncGenesisProjectionEntity): SyncOutboxAllocator.Entry {
+        check(owns(entity.entityType)) { "Join baseline entity is outside AI_HISTORY" }
+        LlmSnapshotBodyField.references(entity.entityType, entity.fieldsJson)
+        val draft = SyncOutboxDraft(
+            entityType = entity.entityType, entitySyncId = entity.entitySyncId, entityGeneration = entity.generation,
+            mutationType = LlmProjectionSubject.stateMutation(entity.entityType), payloadJson = entity.fieldsJson,
+        )
+        return SyncOutboxAllocator.Entry(SyncReplicationLane.AI_HISTORY, draft)
     }
 
     override fun canApplyWithoutBlob(entityType: String, referenceKind: String): Boolean =

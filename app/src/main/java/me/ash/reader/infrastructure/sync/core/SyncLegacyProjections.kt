@@ -6,8 +6,8 @@ import kotlinx.serialization.json.jsonObject
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 
-/** 跨库投影按依赖顺序恢复。未知但有扩展负责的类型排在已知父子链之后。 */
-private val CHAT_DEPENDENCIES = listOf(
+/** 跨库投影与入组分配序号共用同一父子顺序，关系必须在两个端点之后。 */
+internal val CHAT_DEPENDENCIES = listOf(
     SyncEntityType.CONVERSATION, SyncEntityType.MESSAGE, SyncEntityType.TOOL_CALL, SyncEntityType.CONTEXT_REF,
     SyncEntityType.EVIDENCE_BLOCK, SyncEntityType.CITATION_REF, SyncEntityType.CITATION_ANNOTATION,
     SyncEntityType.CONVERSATION_ARTICLE, SyncEntityType.CITATION_ANNOTATION_REF,

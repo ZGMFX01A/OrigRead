@@ -1,7 +1,6 @@
 package me.ash.reader.llm.chat.data
 
 import javax.inject.Inject
-import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
 import me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext
 import me.ash.reader.infrastructure.sync.core.SyncGenesisProjectionEntity
 import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
@@ -43,7 +42,7 @@ internal class LlmProjectionGenesis @Inject constructor(
             .findByLocalId(space, seed.type.wireName, seed.localId)
             ?: error("Missing Genesis AI_HISTORY mapping for ${seed.type.wireName}/${seed.localId}")
         val resolved = payloads.resolve(space, seed.payloadJson)
-        for (ref in SyncBlobPayloadCodec.references(resolved)) attachments.capture(mapping, ref, capture)
+        for (ref in LlmSnapshotBodyField.references(seed.type.wireName, resolved)) attachments.capture(mapping, ref, capture)
         return SyncGenesisProjectionEntity(
             entityType = seed.type.wireName, entitySyncId = mapping.syncId, generation = mapping.generation,
             fieldsJson = SyncOperationCanonicalizer.canonicalJson(resolved),

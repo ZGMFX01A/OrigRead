@@ -7,7 +7,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import me.ash.reader.infrastructure.sync.core.SyncBlobDurability
 import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
 import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
 import me.ash.reader.infrastructure.sync.core.SyncPayloadBlobRefWire
@@ -65,7 +64,7 @@ internal fun LlmToolCallEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore? 
             if (blobStore == null) {
                 put("resultContent", result)
             } else {
-                val ref = durableTextRef("resultContent", "tool_result", result)
+                val ref = SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.TOOL_RESULT, result)
                 blobStore.putUtf8Text(ref, result)
                 put("blobRefs", refsJson(listOf(ref)))
             }
@@ -76,7 +75,7 @@ internal fun LlmToolCallEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore? 
     }.toString()
 
 internal fun LlmConversationArticleEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore): String {
-    val original = durableTextRef("originalContent", "conversation_article_original", originalContent)
+    val original = SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.ARTICLE_ORIGINAL, originalContent)
     blobStore.putUtf8Text(original, originalContent)
     return buildJsonObject {
         put("conversationLocalId", conversationId)
@@ -91,10 +90,10 @@ internal fun LlmConversationArticleEntity.toSyncPayloadJson(blobStore: SyncLocal
 }
 
 internal fun LlmContextRefEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore): String {
-    val content = durableTextRef("contentSnapshot", "context_snapshot", contentSnapshot)
+    val content = SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.CONTENT.target, contentSnapshot)
     val prompt =
         promptContentSnapshot?.let {
-            durableTextRef("promptContentSnapshot", "context_prompt_snapshot", it)
+            SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.PROMPT.target, it)
         }
     blobStore.putUtf8Text(content, contentSnapshot)
     if (prompt != null) blobStore.putUtf8Text(prompt, checkNotNull(promptContentSnapshot))
@@ -119,7 +118,7 @@ internal fun LlmContextRefEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore
 }
 
 internal fun LlmEvidenceBlockEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore): String {
-    val text = durableTextRef("textSnapshot", "evidence_text", textSnapshot)
+    val text = SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.EVIDENCE.target, textSnapshot)
     blobStore.putUtf8Text(text, textSnapshot)
     return buildJsonObject {
         put("id", id)
@@ -136,7 +135,7 @@ internal fun LlmEvidenceBlockEntity.toSyncPayloadJson(blobStore: SyncLocalBlobSt
 }
 
 internal fun LlmCitationRefEntity.toSyncPayloadJson(blobStore: SyncLocalBlobStore): String {
-    val quote = durableTextRef("quoteSnapshot", "citation_quote", quoteSnapshot)
+    val quote = SyncBlobPayloadCodec.utf8TextReference(LlmSnapshotBodyField.QUOTE.target, quoteSnapshot)
     blobStore.putUtf8Text(quote, quoteSnapshot)
     return buildJsonObject {
         put("id", id)
@@ -184,18 +183,6 @@ internal fun syncFieldPayloadJson(field: String, value: Boolean): String =
         put("field", field)
         put("value", value)
     }.toString()
-
-private fun durableTextRef(
-    field: String,
-    referenceKind: String,
-    text: String,
-): SyncPayloadBlobRefWire =
-    SyncBlobPayloadCodec.utf8TextReference(
-        field = field,
-        referenceKind = referenceKind,
-        text = text,
-        durability = SyncBlobDurability.SYNC_DURABLE,
-    )
 
 private fun refsJson(refs: List<SyncPayloadBlobRefWire>): JsonArray =
     buildJsonArray { refs.forEach { add(it.toJson()) } }

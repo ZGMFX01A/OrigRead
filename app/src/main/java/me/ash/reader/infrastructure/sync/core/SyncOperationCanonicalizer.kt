@@ -15,9 +15,12 @@ object SyncOperationCanonicalizer {
     private val json = Json
 
     /** 协议摘要固定为小写十六进制；直接编码字节，避免每个摘要创建 32 个格式解析器。 */
-    fun sha256Hex(value: String): String =
+    fun sha256Hex(value: String): String = sha256Hex(value.toByteArray(Charsets.UTF_8))
+
+    /** 正文清单已按 UTF-8 计量，可直接复用这份字节，避免为大文本再次分配缓冲区。 */
+    fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256")
-            .digest(value.toByteArray(Charsets.UTF_8))
+            .digest(bytes)
             .toHexString()
 
     /**

@@ -21,7 +21,7 @@ class SyncBlobDownloadAuthorizationTest {
         val installer = mock<AndroidSnapshotInstallService>()
         val remote = mock<SyncRemoteApplyCoordinator>()
         val ref = SyncBlobPayloadCodec.utf8TextReference(
-            field = "body", referenceKind = "context", text = "data", durability = SyncBlobDurability.SYNC_DURABLE,
+            SyncBlobPayloadCodec.TextTarget("body", "context", SyncBlobDurability.SYNC_DURABLE), "data",
         )
         val manifest = ref.manifest
         val peer = SyncSessionPeer(

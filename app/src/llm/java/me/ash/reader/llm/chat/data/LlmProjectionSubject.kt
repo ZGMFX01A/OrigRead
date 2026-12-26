@@ -17,7 +17,7 @@ internal data class LlmProjectionSubject(val syncSpaceId: String, val entityType
 
     companion object {
         /** 两类关联实体由关系操作写入；普通实体的整行投影使用 UPSERT。 */
-        private fun stateMutation(type: String): SyncMutationType = when (type) {
+        fun stateMutation(type: String): SyncMutationType = when (type) {
             SyncEntityType.CONVERSATION_ARTICLE.wireName,
             SyncEntityType.CITATION_ANNOTATION_REF.wireName -> SyncMutationType.RELATION_SET
             else -> SyncMutationType.UPSERT

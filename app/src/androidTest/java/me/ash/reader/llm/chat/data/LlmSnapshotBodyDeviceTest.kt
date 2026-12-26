@@ -224,7 +224,7 @@ class LlmSnapshotBodyDeviceTest {
 
     /** 快照引用使用生产编码的摘要、UTF-8 长度与持久性。 */
     private fun reference(field: String, kind: String, text: String) = SyncBlobPayloadCodec.utf8TextReference(
-        field = field, referenceKind = kind, text = text, durability = SyncBlobDurability.SYNC_DURABLE,
+        SyncBlobPayloadCodec.TextTarget(field, kind, SyncBlobDurability.SYNC_DURABLE), text,
     )
 
     /** 只接受指定拒绝原因，SQLite 窗口溢出或其他错误必须使测试失败。 */

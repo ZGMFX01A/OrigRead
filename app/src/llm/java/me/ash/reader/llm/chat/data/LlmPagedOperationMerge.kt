@@ -62,9 +62,10 @@ internal class LlmPagedOperationMerge @Inject constructor(
 
     /** 历史真实操作逐条进入候选索引，字段 winner 从完整因果极大集产生。 */
     private suspend fun resolve(operation: SyncOperationEntity): Map<String, SyncFieldCandidate> {
+        val incoming = incomingFields(operation)
         retainJournal(operation)
         retainOutbox(operation)
-        retain(operation)
+        retain(operation, incoming)
         val sql = reader.openHelper.writableDatabase
         val winners = linkedMapOf<String, SyncFieldCandidate>()
         sql.query("SELECT DISTINCT fieldId FROM sync_field_candidate WHERE syncSpaceId=? AND entityType=? AND entitySyncId=? AND entityGeneration=? ORDER BY fieldId",
@@ -108,8 +109,11 @@ internal class LlmPagedOperationMerge @Inject constructor(
     }
 
     /** 一次只展开一条真实 Operation 的字段，候选以原始 token 持久化。 */
-    private suspend fun retain(operation: SyncOperationEntity) {
-        for ((field, candidates) in SyncPayloadMerge.candidates(listOf(operation))) for (candidate in candidates) {
+    private suspend fun retain(
+        operation: SyncOperationEntity,
+        fields: Map<String, List<SyncFieldCandidate>> = SyncPayloadMerge.candidates(listOf(operation)),
+    ) {
+        for ((field, candidates) in fields) for (candidate in candidates) {
             val dot = checkNotNull(SyncVersionToken.parseOperationDot(candidate.token))
             reader.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(SyncFieldVersionEntity(operation.syncSpaceId,
                 operation.entityType, operation.entitySyncId, field, operation.entityGeneration, candidate.token,
@@ -136,6 +140,14 @@ internal class LlmPagedOperationMerge @Inject constructor(
     private fun text(value: JsonObject, field: String): String = value.getValue(field).jsonPrimitive.content
 
     companion object {
+        /** 败选版本也可能在撤销后生效。先验本次引用，再触碰磁盘候选，不重复解码整条消息。 */
+        internal fun incomingFields(operation: SyncOperationEntity): Map<String, List<SyncFieldCandidate>> {
+            val fields = SyncPayloadMerge.candidates(listOf(operation))
+            val refs = fields["blobRefs"]?.single() ?: return fields
+            LlmSnapshotBodyField.references(operation.entityType, """{"blobRefs":${refs.valueJson}}""")
+            return fields
+        }
+
         /** Genesis 候选没有 Operation 时钟，使用既有寄存器起点。 */
         private const val GENESIS_CLOCK = 0L
     }

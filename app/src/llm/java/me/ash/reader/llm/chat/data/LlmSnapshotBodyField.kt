@@ -1,6 +1,8 @@
 package me.ash.reader.llm.chat.data
 
+import me.ash.reader.infrastructure.sync.core.SyncBlobDurability
 import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
+import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec.TextTarget
 import me.ash.reader.infrastructure.sync.core.SyncPayloadBlobRefWire
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 
@@ -15,6 +17,9 @@ internal enum class LlmSnapshotBodyField(val type: SyncEntityType, val kind: Str
     /** 展示给用户的引用摘录。 */
     QUOTE(SyncEntityType.CITATION_REF, "citation_quote", "quoteSnapshot");
 
+    /** 发送、接收与延后物化共用同一字段和用途，避免同一内容被写进另一列。 */
+    val target = TextTarget(field, kind, SyncBlobDurability.SYNC_DURABLE)
+
     /** 旧版可能把相同用途记到另一列；下载和盘点在追加义务前都要核对同代记录。 */
     fun existing(obligations: List<LlmSnapshotBodyObligation>, generation: Long): LlmSnapshotBodyObligation? {
         for (body in obligations) {
@@ -24,6 +29,11 @@ internal enum class LlmSnapshotBodyField(val type: SyncEntityType, val kind: Str
     }
 
     companion object {
+        /** 工具结果和文章原文必须即时拿到文件，不能进入延后回填队列。 */
+        val TOOL_RESULT = TextTarget("resultContent", "tool_result", SyncBlobDurability.SYNC_DURABLE)
+        /** 会话附加的原文与可重新抓取的文章缓存是不同的持久内容。 */
+        val ARTICLE_ORIGINAL = TextTarget("originalContent", "conversation_article_original", SyncBlobDurability.SYNC_DURABLE)
+
         /** Reader 的引用图只保存用途，不保存载荷中的字段名。 */
         val kinds = entries.map { it.kind }
 
@@ -40,11 +50,21 @@ internal enum class LlmSnapshotBodyField(val type: SyncEntityType, val kind: Str
             return target
         }
 
+        /** 即时必需正文和可延期正文共用实体与用途校验，仅后者进入回填队列。 */
+        internal fun target(type: String, kind: String): TextTarget {
+            val target = when (kind) {
+                TOOL_RESULT.kind -> TOOL_RESULT.takeIf { type == SyncEntityType.TOOL_CALL.wireName }
+                ARTICLE_ORIGINAL.kind -> ARTICLE_ORIGINAL.takeIf { type == SyncEntityType.CONVERSATION_ARTICLE.wireName }
+                else -> find(type, kind)?.target
+            }
+            return checkNotNull(target) { "SNAPSHOT_BODY_REFERENCE_MISMATCH: $type/$kind" }
+        }
+
         /** 先检查整组引用再登记 Reader 图；工具结果、会话附件和旧版内联文本沿用原路径。 */
         fun references(type: String, payload: String): List<SyncPayloadBlobRefWire> =
             SyncBlobPayloadCodec.references(payload).onEach { ref ->
-                if (ref.referenceKind in kinds || entries.any { it.field == ref.field }) {
-                    resolve(type, ref.referenceKind, ref.field)
+                check(target(type, ref.referenceKind).field == ref.field) {
+                    "SNAPSHOT_BODY_REFERENCE_MISMATCH: $type/${ref.referenceKind}/${ref.field}"
                 }
             }
     }

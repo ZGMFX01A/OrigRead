@@ -112,17 +112,74 @@ class LlmOutboxCommitDeviceTest {
         assertEquals(operation.operationId, retained.ownerEntitySyncId)
     }
 
+    /** 旧包整域分配也必须让父行先于子行，不按字段字典顺序产生 Dot。 */
+    @Test fun legacyJoinBuildsChatDependenciesAndAttachments(): Unit = fixture { verifyJoin(paged = false) }
+
+    /** 分页切点后的引用图变动不能替换冻结附件；按原记录键重入不重复分配。 */
+    @Test fun pagedJoinKeepsFrozenChatBodiesAndOriginalDots(): Unit = fixture { verifyJoin(paged = true) }
+
+    /** feed 的记录键自然排序早于 group。入组必须使父组先获得序号，重入不再分配。 */
+    @Test fun pagedLibraryJoinAllocatesGroupBeforeItsFeed(): Unit = fixture {
+        val pages = SyncPagedSnapshotStore(context)
+        try {
+            val allocator = SyncOutboxAllocator(AndroidSyncRollbackWitnessStore(context))
+            val join = SyncSpaceJoinBaselineCapture(reader, allocator)
+            val entities = listOf(
+                SyncGenesisProjectionEntity("feed", "f", 1L, """{"groupSyncId":"g","groupGeneration":1,"name":"源"}"""),
+                SyncGenesisProjectionEntity("group", "g", 1L, """{"name":"组"}"""),
+            )
+            JoinHistory(actor, entities, NOW).paged(SyncPagedGenesisPublication(reader, pages, join), pages)
+            val drafts = reader.syncOutboxDao().listPending(SPACE, 10).sortedBy { it.sequence }
+            assertEquals(listOf("group", "feed"), drafts.map { it.entityType })
+            assertEquals(drafts.first().sequence + 1, drafts.last().sequence)
+        } finally {
+            pages.database.close()
+        }
+    }
+
+    /** 由真实 Chat 历史生成入组草稿，经过 Reader 授权建日志、签名及接收端变更类型校验。 */
+    private suspend fun Fixture.verifyJoin(paged: Boolean) {
+        val pages = SyncPagedSnapshotStore(context)
+        try {
+            val owner = projection(pages)
+            val allocator = SyncOutboxAllocator(AndroidSyncRollbackWitnessStore(context))
+            owner.joinOutboxAllocator = allocator
+            val join = SyncSpaceJoinBaselineCapture(reader, allocator, setOf(owner))
+            populateJoinHistory(chat, NOW)
+            val history = owner.prepareGenesis(SPACE, "baseline", NOW)
+            val source = JoinHistory(actor, history, NOW)
+            if (paged) {
+                SyncBlobStateService(reader).clearMaterializedLaneReferences(SPACE, SyncReplicationLane.AI_HISTORY.wireName)
+                source.paged(SyncPagedGenesisPublication(reader, pages, join), pages)
+            } else source.legacy(join)
+            val drafts = pending()
+            assertEquals(listOf(
+                "conversation", "message", "tool_call", "context_ref", "evidence_block", "citation_ref",
+                "citation_annotation", "conversation_article", "citation_annotation_ref",
+            ), drafts.sortedBy { it.sequence }.map { it.entityType })
+            assertEquals(history.size, builder.buildPending(SPACE))
+            assertEquals(history.size, SyncOperationSigner(reader, SyncDeviceSigningKeyStore()).signPending(SPACE))
+            val operations = drafts.map { checkNotNull(committed(it)) }
+            for (op in operations) {
+                val entity = history.single { it.entitySyncId == op.entitySyncId && it.entityType == op.entityType }
+                assertEquals(entity.fieldsJson, op.payloadJson)
+                assertEquals(entity.generation, op.entityGeneration)
+                owner.requireSnapshotOperation(op)
+            }
+            val kinds = operations.flatMap { SyncBlobPayloadCodec.references(it.payloadJson) }.map { it.referenceKind }
+            assertEquals(listOf(
+                "citation_quote", "context_prompt_snapshot", "context_snapshot",
+                "conversation_article_original", "evidence_text", "tool_result",
+            ), kinds.sorted())
+        } finally {
+            pages.database.close()
+        }
+    }
+
     /** 九种正式实体跨格式往返；不稳定消息与工具调用不能漏进历史，分页重放不能覆盖新编辑。 */
     @Test fun stableHistoryRoundTripsAcrossGenesisFormats(): Unit = projectionFixture { projection ->
         val dao = chat.rawChatDao()
-        val conversation = LlmConversationEntity(
-            id = "c", title = "对话", providerId = null, model = null, createdAt = NOW, updatedAt = NOW,
-        )
-        dao.insertConversation(conversation)
-        dao.insertConversationArticles(listOf(LlmConversationArticleEntity(
-            conversationId = "c", articleId = "a", title = "附件", originalContent = "文章正文", position = 0, createdAt = NOW,
-        )))
-        insertCitationHistory(dao, NOW)
+        val conversation = populateJoinHistory(chat, NOW)
         val expected = projection.prepareGenesis(SPACE, "baseline", NOW)
         val streamed = mutableListOf<SyncGenesisProjectionEntity>()
         projection.streamGenesis(SyncProjectionGenesisStream(SPACE, "baseline", NOW) { streamed += it })
@@ -477,5 +534,80 @@ class LlmOutboxCommitDeviceTest {
         const val SPACE = "chat-recovery"
         /** 生成初始 actor 和账本的固定时钟。 */
         const val NOW = 1_000L
+    }
+}
+
+/** 以正常业务表构造九类实体，保留同一套字段和正文作为最终操作的比对基线。 */
+private suspend fun populateJoinHistory(chat: LlmChatDatabase, now: Long): LlmConversationEntity {
+    val dao = chat.rawChatDao()
+    val conversation = LlmConversationEntity(
+        id = "c", title = "对话", providerId = null, model = null, createdAt = now, updatedAt = now,
+    )
+    dao.insertConversation(conversation)
+    dao.insertConversationArticles(listOf(LlmConversationArticleEntity(
+        conversationId = "c", articleId = "a", title = "附件", originalContent = "文章正文", position = 0, createdAt = now,
+    )))
+    insertCitationHistory(dao, now)
+    return conversation
+}
+
+/** 两种发布入口分别消费整域胜者和按键存放的实体；均使用相同的已授权作者。 */
+private class JoinHistory(
+    private val actor: SyncActorIncarnationEntity,
+    private val history: List<SyncGenesisProjectionEntity>,
+    private val now: Long,
+) {
+    private val space = actor.syncSpaceId
+    private val lane = SyncReplicationLane.entries.single {
+        it.wireName == SyncSnapshotRecordLane.entityLane(history.first().entityType)
+    }
+    private val cut = SyncGenesisCut(
+        syncSpaceId = space, genesisSessionId = "join-${actor.actorIncarnationId}", genesisBaselineId = "baseline",
+        crossDbCutId = "cut", capturedAt = now, laneFrontiers = emptyMap(),
+    )
+
+    /** 用旧包字段编码器还原胜者，重复捕获同一入组会话。 */
+    suspend fun legacy(join: SyncSpaceJoinBaselineCapture) {
+        val context = SyncWritableActorContext(
+            localAccountId = 1, syncSpaceId = space, deviceId = actor.deviceId,
+            actorIncarnationId = actor.actorIncarnationId, lifecycleState = SyncSpaceLifecycleState.GENESIS_CAPTURING,
+        )
+        val fields = LegacySnapshotFields(cut, emptyList(), emptyList())
+        val winners = fields.projection(lane.wireName, history.map(::LegacyEntity))
+        val input = SyncSpaceJoinBaselineCapture.JoinBaselineLane(
+            context = context, lane = lane, baselineId = cut.genesisSessionId, winners = winners,
+        )
+        join.capture(input)
+        join.capture(input)
+    }
+
+    /** 真实索引按记录键而非插入顺序读取，第二遍调用验证原始断点。 */
+    suspend fun paged(publication: SyncPagedGenesisPublication, pages: SyncPagedSnapshotStore) {
+        val bundle = cut.genesisSessionId
+        pages.beginCapture(SyncPagedSnapshotStore.Capture(bundle, space, now))
+        try {
+            for (row in history) {
+                val value = LegacyEntity(row).record()
+                val record = SyncSnapshotRecord("ENTITY", SyncSnapshotRecordCodec.key("ENTITY", value), value)
+                pages.writeRecord(bundle, lane.wireName, record)
+            }
+            val session = SyncGenesisSessionEntity(
+                genesisSessionId = bundle, syncSpaceId = space, genesisBaselineId = cut.genesisBaselineId,
+                state = SyncGenesisStage.CUT_CAPTURED.name, createdAt = now, updatedAt = now,
+            )
+            val manifest = SyncPagedSnapshotManifest(
+                formatVersion = PAGED_SNAPSHOT_FORMAT, snapshotBundleId = bundle, sourceSnapshotBundleId = bundle,
+                syncSpaceId = space, snapshotClass = "WORKING", genesisBaselineId = cut.genesisBaselineId,
+                crossDbCutId = cut.crossDbCutId, policyHash = "policy", capturedAt = now,
+                lanes = listOf(SyncSnapshotLanePages(lane.wireName, "{}", emptyList(), history.size.toLong())),
+                coverage = emptyMap(), requiredCoreShardIds = emptyList(), authStabilityCheckpoint = null,
+                coverageCommitment = null, authorDeviceId = actor.deviceId, rootHash = "root", authorSignature = "signature",
+            )
+            val options = SyncPagedGenesisPublication.Options(accountId = 1, session = session, cut = cut, manifest = manifest)
+            publication.captureJoin(options)
+            publication.captureJoin(options)
+        } finally {
+            pages.discardCapture(bundle)
+        }
     }
 }

@@ -39,13 +39,13 @@ class SyncPagedGenesisPublication @Inject constructor(
     }
 
     /** 按实体生成新空间操作；AI 完成 journal 使用稳定实体 key，Reader 回滚不会重复分配 Chat dot。 */
-    private suspend fun captureJoin(options: Options) {
+    internal suspend fun captureJoin(options: Options) {
         val manifest = options.manifest
         val actor = requireNotNull(database.syncRuntimeDao().findActiveActor(manifest.syncSpaceId))
         val context = SyncWritableActorContext(localAccountId = options.accountId, syncSpaceId = manifest.syncSpaceId,
             deviceId = manifest.authorDeviceId, actorIncarnationId = actor.actorIncarnationId,
             lifecycleState = SyncSpaceLifecycleState.GENESIS_CAPTURING)
-        for (record in store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, kind = "ENTITY"))) {
+        for (record in joinRecords(manifest)) {
             val type = record.value.getValue("entityType").jsonPrimitive.content
             if (type == "sync_core") continue
             val lane = SyncReplicationLane.entries.single { it.wireName == SyncSnapshotRecordLane.entityLane(type) }
@@ -60,6 +60,20 @@ class SyncPagedGenesisPublication @Inject constructor(
             }
             join.capture(SyncSpaceJoinBaselineCapture.JoinBaselineLane(context = context, lane = lane,
                 baselineId = "${options.session.genesisSessionId}:${SyncOperationCanonicalizer.sha256Hex(record.key)}", winners = versions))
+        }
+    }
+
+    /** 同一写者按连续前缀入站。分组须先于订阅，会话须先于消息；断点仍按原记录键识别。 */
+    private fun joinRecords(manifest: SyncPagedSnapshotManifest): Sequence<SyncSnapshotRecord> = sequence {
+        for (lane in manifest.lanes.map { it.replicationLaneId }.sorted()) {
+            val filter = SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, lane, kind = "ENTITY")
+            val types = when (lane) {
+                SyncReplicationLane.AI_HISTORY.wireName -> CHAT_DEPENDENCIES.keys
+                SyncReplicationLane.LIBRARY.wireName -> listOf("group", "feed")
+                else -> null
+            }
+            if (types == null) yieldAll(store.records(filter))
+            else for (type in types) yieldAll(store.records(filter.copy(entityType = type)))
         }
     }
 
