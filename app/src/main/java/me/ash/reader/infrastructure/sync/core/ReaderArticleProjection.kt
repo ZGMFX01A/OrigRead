@@ -19,7 +19,11 @@ internal class ReaderArticleProjection(
     private val identities: ReaderIdentityRows,
 ) {
     /** 新建前先裁决父关系，避免用败选的 Feed 或链接生成永久身份。 */
-    suspend fun apply(operation: SyncOperationEntity, target: ReaderIdentityRows.Target, changes: Map<String, JsonElement>) {
+    suspend fun apply(
+        operation: SyncOperationEntity,
+        target: ReaderIdentityRows.Target,
+        changes: Map<String, JsonElement>,
+    ): ReaderIdentityRows.Target? {
         val existing = article(target)
         if (existing == null && operation.operationType != SyncMutationType.UPSERT.name) {
             throw SyncApplyDeferredException("Missing article row for update")
@@ -29,7 +33,7 @@ internal class ReaderArticleProjection(
             database.syncIdentityMappingDao().findByLocalId(operation.syncSpaceId, "feed", it.feedId)
         }
         val patch = registers.merge(operation, changes) { field -> existing?.let { baseline(it, field, parent) } }
-        project(target, existing, patch)
+        return project(target, existing, patch)
     }
 
     /** 撤销不得凭单字段重建文章。父代次只作关系证据，不能独立移动文章。 */
@@ -48,26 +52,29 @@ internal class ReaderArticleProjection(
     }
 
     /** 当前行没有父字段时保留原关系；过期父引用不能导致新文章挂到本机其他订阅。 */
-    private suspend fun project(target: ReaderIdentityRows.Target, existing: Article?, patch: ReaderPatch) {
+    private suspend fun project(
+        target: ReaderIdentityRows.Target,
+        existing: Article?,
+        patch: ReaderPatch,
+    ): ReaderIdentityRows.Target? {
         val feed = if ("feedSyncId" in patch.values) {
             identities.feed(patch.entity.space, registers.parent(patch, "feed"), target.account)
         } else null
         if (existing != null) {
             val updated = update(existing, patch, feed?.feed?.id ?: existing.feedId)
             if (updated != existing) database.articleDao().update(updated)
-            return
+            return target
         }
         if ("feedSyncId" !in patch.values) throw SyncApplyDeferredException("New Article UPSERT requires feedSyncId")
-        if (feed == null) return
+        if (feed == null) return null
         val id = target.mapping?.localId ?: UUID.randomUUID().toString()
         val initial = Article(id = id, date = Date(), title = "Article", rawDescription = "", shortDescription = "",
             link = "", feedId = feed.feed.id, accountId = target.account)
         val created = update(initial, patch, feed.feed.id)
         database.articleDao().insertList(listOf(created))
-        if (target.mapping == null) {
-            val key = SyncCanonicalIdentity.articleCandidateKey(feed.mapping.canonicalKey, created.link)
-            identities.insert(patch.entity, id, key)
-        }
+        if (target.mapping != null) return target
+        val key = SyncCanonicalIdentity.articleCandidateKey(feed.mapping.canonicalKey, created.link)
+        return target.copy(mapping = identities.insert(patch.entity, id, key))
     }
 
     /** 保留本地 fullContent、updateAt 等非协议字段；nullable 字段只有显式 null 才清空。 */

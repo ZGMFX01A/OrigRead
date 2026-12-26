@@ -3,8 +3,10 @@ package me.ash.reader.infrastructure.sync.core
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** 文章正文的逻辑字段，传输时以附件引用表示。 */
 const val SYNC_ARTICLE_FULL_CONTENT_FIELD = "fullContentHtml"
@@ -23,6 +25,16 @@ object SyncBlobPayloadCodec {
         if (refs == JsonNull) return emptyList()
         require(refs is JsonArray) { "Operation blobRefs must be an array" }
         return json.decodeFromJsonElement(ListSerializer(SyncPayloadBlobRefWire.serializer()), refs)
+    }
+
+    /** 核对协议字段和值指向同一篇正文，缺失依赖仍按原操作语义等待。 */
+    internal fun articleBodyReference(payloadJson: String, value: JsonElement): SyncPayloadBlobRefWire {
+        val hash = value.jsonPrimitive.content
+        val reference = references(payloadJson).singleOrNull {
+            it.field == SYNC_ARTICLE_FULL_CONTENT_FIELD && it.referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
+        } ?: throw SyncApplyDeferredException("Article full-content operation has no Blob reference")
+        require(reference.manifest.hash == hash) { "Article full-content field hash does not match Blob manifest" }
+        return reference
     }
 
     /** 摘要和字节数取同一份 UTF-8 内容；用途及持久级别来自发送方的字段契约。 */

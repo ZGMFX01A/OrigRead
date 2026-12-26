@@ -4,7 +4,6 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 import me.ash.reader.infrastructure.db.AndroidDatabase
@@ -198,15 +197,28 @@ class AndroidSyncBusinessApplier @Inject constructor(
         when (operation.entityType) {
             "group" -> subscriptions.group(operation, target)
             "feed" -> subscriptions.feed(operation, target)
-            "article" -> {
-                val payload = ReaderFieldPayload.parse(operation.payloadJson)
-                if (operation.operationType == SyncMutationType.FIELD_SET.name &&
-                    payload["field"]?.jsonPrimitive?.content == SYNC_ARTICLE_FULL_CONTENT_FIELD) {
-                    return applyArticleFullContent(operation, payload, target)
-                }
-                articles.apply(operation, target, ReaderFieldPayload.fields(ReaderEntityKey(operation), operation.operationType, payload))
-            }
+            "article" -> applyArticle(operation, target)
         }
+    }
+
+    /** 入组 UPSERT 与普通 FIELD_SET 共用原始签名和 Dot。元数据按别名联合裁决，正文保留自身引用。 */
+    private suspend fun applyArticle(operation: SyncOperationEntity, target: ReaderIdentityRows.Target) {
+        val changes = operation.readerFields()
+        val body = changes[SYNC_ARTICLE_FULL_CONTENT_FIELD]
+        if (body == null) {
+            articles.apply(operation, target, changes)
+            return
+        }
+        val reference = SyncBlobPayloadCodec.articleBodyReference(operation.payloadJson, body)
+        val metadata = changes - SYNC_ARTICLE_FULL_CONTENT_FIELD
+        val owner = if (metadata.isEmpty()) {
+            articles.article(target) ?: throw SyncApplyDeferredException("Missing article row")
+            target
+        } else {
+            // 由同一事务内的实际创建结果提供映射；父代次已过期时不向其他文章写正文。
+            articles.apply(operation, target, metadata) ?: return
+        }
+        applyArticleFullContent(operation, reference, owner)
     }
 
     /** 授权撤销重裁所有受影响字段，包括被拒操作败选但曾淘汰其他候选的情况。 */
@@ -235,12 +247,10 @@ class AndroidSyncBusinessApplier @Inject constructor(
     /** 先登记候选并裁决，只有胜者可替换当前引用，避免晚到败者破坏下次恢复。 */
     private suspend fun applyArticleFullContent(
         operation: SyncOperationEntity,
-        payload: JsonObject,
+        reference: SyncPayloadBlobRefWire,
         owner: ReaderIdentityRows.Target,
     ) {
-        val reference = articleBodyReference(operation, payload)
         val mapping = owner.mapping ?: throw SyncApplyDeferredException("Missing article identity mapping")
-        articles.article(owner) ?: throw SyncApplyDeferredException("Missing article row")
         if (!winsArticleBody(operation, reference.manifest.hash)) return
 
         val hash = reference.manifest.hash
@@ -262,17 +272,6 @@ class AndroidSyncBusinessApplier @Inject constructor(
         if (!readerCacheHelper.writeContentToCacheFromSync(owner.account, bytes.toString(Charsets.UTF_8), target)) {
             throw SyncApplyDeferredException("Unable to materialize synced article full content")
         }
-    }
-
-    /** 核对协议字段和值指向同一篇正文，缺失依赖仍按原操作语义等待。 */
-    private fun articleBodyReference(operation: SyncOperationEntity, payload: JsonObject): SyncPayloadBlobRefWire {
-        val hash = payload["value"]?.jsonPrimitive?.content
-            ?: throw SyncApplyDeferredException("Article full-content operation has no Blob hash")
-        val reference = SyncBlobPayloadCodec.references(operation.payloadJson).singleOrNull {
-            it.field == SYNC_ARTICLE_FULL_CONTENT_FIELD && it.referenceKind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-        } ?: throw SyncApplyDeferredException("Article full-content operation has no Blob reference")
-        require(reference.manifest.hash == hash) { "Article full-content field hash does not match Blob manifest" }
-        return reference
     }
 
     /** 正文也经过同一历史裁决，但物化前仍须核对当前别名组件胜者。 */

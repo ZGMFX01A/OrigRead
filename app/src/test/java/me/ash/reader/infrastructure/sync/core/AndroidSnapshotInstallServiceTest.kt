@@ -1797,6 +1797,68 @@ class AndroidSnapshotInstallServiceTest {
         }
     }
 
+    /** 单包始终携带 A 的完整字段和附件；只有原作者也声明相同正文引用才可核销。 */
+    @Test fun pendingArticleBodyRequiresSignedReference(): Unit = runBlocking {
+        val body = SyncBlobPayloadCodec.articleFullContentReference("正文 A")
+        val other = SyncBlobPayloadCodec.articleFullContentReference("正文 B")
+        for (mutation in listOf("FIELD_SET", "UPSERT")) {
+            for (ref in listOf(null, other, body.copy(referenceKind = "other"), body.copy(field = "other"), body)) {
+                verifyArticleProof(mutation, body, ref)
+            }
+        }
+    }
+
+    /** 每组输入重新签名并安装稳定检查点，避免在权限或签名层提前失败。 */
+    private suspend fun verifyArticleProof(mutation: String, body: SyncPayloadBlobRefWire, ref: SyncPayloadBlobRefWire?) {
+        val f = DatabaseFixture(1, "space-1")
+        val keys = SyncDeviceSigningKeyStore()
+        val hash = body.manifest.hash
+        val refs = ref?.let { ""","blobRefs":${json.encodeToString(listOf(it))}""" }.orEmpty()
+        val payload = if (mutation == "UPSERT") {
+            """{"fields":{"title":"Cool News","fullContentHtml":"$hash"}$refs}"""
+        } else {
+            """{"field":"fullContentHtml","value":"$hash"$refs}"""
+        }
+        val op = f.memberOperation(keys).copy(replicationLaneId = "ARTICLE_STATE", entityType = "article",
+            entitySyncId = "article-sync-1", operationType = mutation, payloadJson = payload).resign(keys)
+        f.stablePending(op, keys)
+        val (bundle, shards) = articleBodySnapshot(op, body)
+        val scope = LegacyInstallScope(LegacySnapshotInput.memory(bundle, shards), SnapshotInstallTarget(1), f.binding)
+        val projection = f.createInstaller(keys).projections
+        val history = LegacyLocalHistory(listOf(SyncRecoveryOperation(op, "PENDING")), false)
+        val result = runCatching { projection.prepare(scope, history, projection.evidence(scope)) }
+        if (ref == body) {
+            result.getOrThrow().evidence.complete(f.syncInboxDao, scope.lanes)
+            verify(f.syncInboxDao).markApplied(op.operationId, scope.now)
+            return
+        }
+        val failure = result.exceptionOrNull()
+        val expected = if (ref != null && ref.manifest.hash != hash)
+            "Article full-content field hash does not match Blob manifest"
+        else "Article full-content operation has no Blob reference"
+        assertEquals(expected, failure?.message)
+        org.mockito.kotlin.verify(f.syncInboxDao, org.mockito.kotlin.never()).markApplied(op.operationId, scope.now)
+    }
+
+    /** 重算分片及根摘要，候选与原签名完全一致，唯一变量是原操作的外层引用。 */
+    private fun articleBodySnapshot(op: SyncOperationEntity, body: SyncPayloadBlobRefWire) = adjusted { row ->
+        if (row.replicationLaneId != op.replicationLaneId) return@adjusted row
+        val state = json.decodeFromString<GenesisArticleState>(row.entityStateJson)
+        val article = state.articles.single().copy(fullContentHash = body.manifest.hash)
+        val reference = SyncBlobReferenceWire(op.replicationLaneId, op.entityType, op.entitySyncId,
+            op.entityGeneration, body.referenceKind, body.manifest.hash)
+        val versions = op.readerFields().map { (field, value) ->
+            GenesisFieldVersionSnapshot(entityType = op.entityType, entitySyncId = op.entitySyncId,
+                entityGeneration = op.entityGeneration, fieldId = field, valueJson = value.toString(),
+                logicalClock = op.logicalClock, causalContextJson = op.causalContextJson,
+                versionToken = SyncVersionToken.operation(op.actorIncarnationId, op.replicationLaneId, op.sequence))
+        }
+        row.copy(entityStateJson = json.encodeToString(state.copy(articles = listOf(article))),
+            fieldVersionStateJson = json.encodeToString(versions),
+            blobManifestIndexJson = json.encodeToString(listOf(body.manifest)),
+            blobReferenceIndexJson = json.encodeToString(listOf(reference)))
+    }
+
     /** 支持的协议版本和稳定授权无法替代产品字段支持。未知字段不得推进回执，也不能写断点。 */
     @Test fun stableUnknownArticleFieldRemainsPending(): Unit = runBlocking {
         val f = DatabaseFixture(1, "space-1")

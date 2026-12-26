@@ -9,7 +9,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonPrimitive
 import me.ash.reader.domain.model.account.Account
 import me.ash.reader.domain.model.account.AccountType
@@ -64,6 +69,7 @@ class ReaderBodyInstallDeviceTest {
                     }
                 }
                 certifyOperations(space, setOf(mapping.syncId, other.syncId))
+                replayMixedJoin(mapping, article)
                 replayLoser(mapping)
                 replayAlias(mapping, article)
                 val manifest = historicalSnapshot(mapping)
@@ -171,6 +177,81 @@ class ReaderBodyInstallDeviceTest {
                 .getValue(operation.actorIncarnationId).jsonPrimitive.content.toLong()
             assertTrue(prefix >= operation.sequence)
         }
+    }
+
+    /** 真实签名的入组操作同时创建文章和正文。缺件必须回滚整条操作，补件后仍使用原 Dot。 */
+    private suspend fun replayMixedJoin(mapping: SyncIdentityMappingEntity, article: Article) {
+        val space = mapping.syncSpaceId
+        val content = "入组正文:$space"
+        val reference = SyncBlobPayloadCodec.articleFullContentReference(content)
+        val feed = checkNotNull(db.syncIdentityMappingDao().findByLocalId(space, "feed", article.feedId))
+        val base = db.syncOperationDao().listAllForRecovery(space).first {
+            it.entitySyncId == mapping.syncId && it.operationType == "FIELD_SET"
+        }
+        val operation = mixedOperation(base, feed, reference)
+        val id = operation.entitySyncId
+        val signer = graph.signing()
+        val key = signer.publicKeySpkiBase64(operation.authorDeviceId)
+        assertTrue(signer.verify(key, operation))
+        val failure = runCatching {
+            db.syncProjectionMutex.withLock { db.withTransaction { graph.applier().apply(operation) } }
+        }.exceptionOrNull()
+        assertTrue(failure.toString(), failure is SyncApplyDeferredException && failure.message == "BLOB_MISSING:${reference.manifest.hash}")
+        assertEquals(null, db.syncIdentityMappingDao().findBySyncId(space, "article", id))
+        assertTrue(db.syncInboxDao().listFieldCandidates(space).none { it.entitySyncId == id })
+        assertTrue(db.syncBlobDao().listReferencesForBlob(space, reference.manifest.hash).isEmpty())
+        graph.localBlobs().putUtf8Text(reference, content)
+        try {
+            db.syncProjectionMutex.withLock {
+                db.withTransaction { verifyMixedProjection(operation, article, content) }
+            }
+            assertTrue(signer.verify(key, operation))
+        } finally {
+            check(graph.localBlobs().remove(reference.manifest.hash))
+        }
+    }
+
+    /** 新文章与候选只在用例保存点内可见，避免影响后续快照的真实签名来源。 */
+    private suspend fun verifyMixedProjection(op: SyncOperationEntity, seed: Article, content: String) {
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("SAVEPOINT mixed_join")
+        graph.applier().apply(op)
+        val id = checkNotNull(db.syncIdentityMappingDao().findBySyncId(op.syncSpaceId, "article", op.entitySyncId)).localId
+        val article = checkNotNull(db.articleDao().queryById(id)).article
+        assertEquals(seed.feedId, article.feedId)
+        assertEquals("入组文章", article.title)
+        assertEquals(content, graph.files().read(article))
+        val versions = db.syncInboxDao().listFieldVersions(op.syncSpaceId).filter { it.entitySyncId == op.entitySyncId }
+        assertEquals(setOf("feedSyncId", "feedGeneration", "title", SYNC_ARTICLE_FULL_CONTENT_FIELD), versions.map { it.fieldId }.toSet())
+        val token = SyncVersionToken.operation(op.actorIncarnationId, op.replicationLaneId, op.sequence)
+        assertTrue(versions.all { it.sourceOperationId == op.operationId && it.versionToken == token })
+        assertEquals(op.entitySyncId, db.syncBlobDao().listReferencesForBlob(op.syncSpaceId, hash(content)).single().ownerEntitySyncId)
+        assertTrue(graph.files().delete(id, article.accountId))
+        sql.execSQL("ROLLBACK TO mixed_join")
+        sql.execSQL("RELEASE mixed_join")
+    }
+
+    /** 按入组发送格式签署完整 fields 和外层 blobRefs；使用独立写者，避免和原操作争用 Dot。 */
+    private fun mixedOperation(
+        base: SyncOperationEntity,
+        feed: SyncIdentityMappingEntity,
+        reference: SyncPayloadBlobRefWire,
+    ): SyncOperationEntity {
+        val payload = buildJsonObject {
+            put("fields", buildJsonObject {
+                put("feedSyncId", feed.syncId); put("feedGeneration", feed.generation); put("title", "入组文章")
+                put(SYNC_ARTICLE_FULL_CONTENT_FIELD, reference.manifest.hash)
+            })
+            put("blobRefs", buildJsonArray { add(Json.encodeToJsonElement(SyncPayloadBlobRefWire.serializer(), reference)) })
+        }
+        val raw = SyncOperationCanonicalizer.canonicalValue(payload)
+        val actor = java.util.UUID.randomUUID().toString()
+        val op = base.copy(operationId = SyncOperationCanonicalizer.operationId(base.syncSpaceId, actor, base.replicationLaneId, base.sequence),
+            actorIncarnationId = actor, entitySyncId = "join:$actor", operationType = "UPSERT",
+            payloadJson = raw, payloadHash = SyncOperationCanonicalizer.sha256Hex(raw))
+        val keys = EntryPointAccessors.fromApplication(app, SyncDeviceTestGraph::class.java).keys()
+        return op.copy(signingDigest = SyncOperationCanonicalizer.signingDigest(op),
+            authorSignature = keys.signBase64(op.authorDeviceId, SyncOperationCanonicalizer.signingMaterial(op).toByteArray()))
     }
 
     /** 模拟乱序重放已签名的旧操作，检查引用与缓存仍由当前胜者拥有。 */

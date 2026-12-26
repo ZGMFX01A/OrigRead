@@ -157,8 +157,9 @@ internal class LegacyFieldEvidence(
         when (op.entityType) {
             "group" -> ReaderProjectionFields.group(fields)
             "article" -> {
-                if (op.operationType == SyncMutationType.FIELD_SET.name && SYNC_ARTICLE_FULL_CONTENT_FIELD in fields) return
-                ReaderProjectionFields.article(fields)
+                // 单包附件不能替原作者补签引用；正文与增量投影使用同一用途和哈希校验。
+                fields[SYNC_ARTICLE_FULL_CONTENT_FIELD]?.let { SyncBlobPayloadCodec.articleBodyReference(op.payloadJson, it) }
+                ReaderProjectionFields.article(fields - SYNC_ARTICLE_FULL_CONTENT_FIELD)
             }
             "filter_rule" -> ReaderProjectionFields.filter(fields)
             in legacyConfigTypes -> {
