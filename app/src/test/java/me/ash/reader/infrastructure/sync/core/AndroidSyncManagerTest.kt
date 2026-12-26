@@ -49,6 +49,7 @@ class AndroidSyncManagerTest {
         whenever(editor.putBoolean(any(), any())).thenReturn(editor)
         val accountService = mock(AccountService::class.java).also {
             whenever(it.getCurrentAccountId()).thenReturn(1)
+            whenever(it.currentAccountIdFlow).thenReturn(MutableStateFlow<Int?>(1))
         }
         syncManager = AndroidSyncManager(context, database, lanListener, registry, keyStore, accountService)
     }
@@ -68,7 +69,7 @@ class AndroidSyncManagerTest {
                 SyncLocalSpaceBindingEntity(
                     localAccountId = 1,
                     syncSpaceId = "space-test-456",
-                    lifecycleState = "ACTIVE",
+                    lifecycleState = "GENESIS_CAPTURING",
                     createdAt = 1000L,
                     updatedAt = 1000L,
                 )
@@ -79,7 +80,25 @@ class AndroidSyncManagerTest {
             val state = syncManager.syncState.value
             assertEquals("dev-test-123", state.deviceId)
             assertEquals("space-test-456", state.syncSpaceId)
+            assertEquals("GENESIS_CAPTURING", state.syncSpaceLifecycleState)
         }
+    }
+
+    /** 接收端 STAGING 与本机 Genesis 捕获续跑必须由设置页区分。 */
+    @Test fun `loadDeviceIdentity publishes staging lifecycle`() = runBlocking {
+        whenever(runtimeDao.findBinding(1)).thenReturn(
+            SyncLocalSpaceBindingEntity(
+                localAccountId = 1,
+                syncSpaceId = "space-staging",
+                lifecycleState = "STAGING",
+                createdAt = 1L,
+                updatedAt = 1L,
+            )
+        )
+
+        syncManager.loadDeviceIdentity()
+
+        assertEquals("STAGING", syncManager.syncState.value.syncSpaceLifecycleState)
     }
 
     @Test

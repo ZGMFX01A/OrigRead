@@ -91,11 +91,15 @@ data class SyncManagerState(
     val lastError: String? = null,
     val deviceId: String? = null,
     val syncSpaceId: String? = null,
+    val syncSpaceLifecycleState: String? = null,
     val phase: SyncStatusPhase = SyncStatusPhase.IDLE,
     val networkDiagnostics: LanNetworkDiagnostics? = null,
     val trustedDevices: List<SyncTrustedDeviceEntity> = emptyList(),
     val activePairingSession: ActivePairingSession? = null,
 )
+
+/** 设置操作固定使用发起时的本机账户与绑定空间。 */
+internal data class AndroidSyncSettingsScope(val localAccountId: Int?, val syncSpaceId: String?)
 
 /**
  * Android 多端同步生命周期与前台操作管理器。
@@ -175,6 +179,17 @@ class AndroidSyncManager @Inject constructor(
             refreshTrustedDevices()
         }
 
+        if (pairingCoordinator == null) {
+            scope.launch {
+                accountService.currentAccountIdFlow.distinctUntilChanged().collect { accountId ->
+                    if (accountId != null) {
+                        loadDeviceIdentity()
+                        refreshTrustedDevices()
+                    }
+                }
+            }
+        }
+
         // 监听网络环境变化
         networkMonitor?.let { monitor ->
             scope.launch {
@@ -235,6 +250,7 @@ class AndroidSyncManager @Inject constructor(
                 localAccountId = accountId,
                 deviceId = device?.deviceId,
                 syncSpaceId = binding?.syncSpaceId,
+                syncSpaceLifecycleState = binding?.lifecycleState,
                 trustedDevices = if (it.localAccountId == accountId && it.syncSpaceId == binding?.syncSpaceId) it.trustedDevices else emptyList(),
                 activePairingSession = if (it.localAccountId == accountId && it.syncSpaceId == binding?.syncSpaceId) it.activePairingSession else null,
                 lastError = if (it.localAccountId == accountId && it.syncSpaceId == binding?.syncSpaceId) it.lastError else null,
@@ -835,6 +851,49 @@ class AndroidSyncManager @Inject constructor(
      * 获取所有已配置的端点。
      */
     suspend fun listEndpoints(): List<AndroidSyncEndpointConfig> = registry.list()
+
+    /** 账户和绑定任一变化时先发空作用域，再查询新空间，旧列表不能跨账户留屏。 */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun observeSettingsScope(): Flow<AndroidSyncSettingsScope> =
+        accountService.currentAccountIdFlow.flatMapLatest { accountId ->
+            if (accountId == null) flowOf(AndroidSyncSettingsScope(null, null))
+            else flow {
+                emit(AndroidSyncSettingsScope(accountId, null))
+                emitAll(
+                    database.syncRuntimeDao().observeBinding(accountId)
+                        .map { binding -> AndroidSyncSettingsScope(accountId, binding?.syncSpaceId) }
+                        .distinctUntilChanged(),
+                )
+            }
+        }
+
+    /** 设置页端点查询同时复核账户和绑定，避免旧查询在账户切换后重新发布。 */
+    internal suspend fun listEndpointsForSettings(scope: AndroidSyncSettingsScope): List<AndroidSyncEndpointConfig> {
+        val accountId = scope.localAccountId ?: return emptyList()
+        val space = scope.syncSpaceId ?: return emptyList()
+        if (accountService.getCurrentAccountId() != accountId) return emptyList()
+        if (database.syncRuntimeDao().findBinding(accountId)?.syncSpaceId != space) return emptyList()
+        val endpoints = registry.listForSpace(space)
+        if (accountService.getCurrentAccountId() != accountId) return emptyList()
+        if (database.syncRuntimeDao().findBinding(accountId)?.syncSpaceId != space) return emptyList()
+        return endpoints
+    }
+
+    /** 端点写入只能使用页面持有的同一账户绑定，注册表事务再验证端点空间归属。 */
+    internal suspend fun saveEndpointForSettings(config: AndroidSyncEndpointConfig, scope: AndroidSyncSettingsScope) {
+        val accountId = requireNotNull(scope.localAccountId) { "No active local account" }
+        require(scope.syncSpaceId == config.syncSpaceId) { "Sync endpoint space changed while editing" }
+        check(accountService.getCurrentAccountId() == accountId) { "Local account changed while editing the endpoint" }
+        registry.saveForAccount(config, accountId)
+    }
+
+    /** 设置页移除时由账户绑定限定目标，不能只凭其他空间的端点 ID 操作。 */
+    internal suspend fun removeEndpointForSettings(endpointId: String, scope: AndroidSyncSettingsScope) {
+        val accountId = requireNotNull(scope.localAccountId) { "No active local account" }
+        check(scope.syncSpaceId != null) { "No Sync Space is bound to the local account" }
+        check(accountService.getCurrentAccountId() == accountId) { "Local account changed while removing the endpoint" }
+        check(registry.removeForAccount(endpointId, accountId)) { "Sync endpoint no longer belongs to the bound space" }
+    }
 
     /** 跟随当前账户和持久绑定观察历史；切换时先清除旧账户显示，再接收新空间查询。 */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

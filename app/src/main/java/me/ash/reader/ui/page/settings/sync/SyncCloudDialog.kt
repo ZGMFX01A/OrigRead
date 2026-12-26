@@ -18,15 +18,21 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import me.ash.reader.R
 import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointConfig
+import me.ash.reader.infrastructure.sync.core.AndroidSyncSettingsScope
 import me.ash.reader.infrastructure.sync.core.SyncCloudAddress
 
-internal data class SyncCloudForm(val endpoint: AndroidSyncEndpointConfig?, val hasSpace: Boolean)
+internal data class SyncCloudForm(
+    val endpoint: AndroidSyncEndpointConfig?,
+    val hasSpace: Boolean,
+    val scope: AndroidSyncSettingsScope? = null,
+)
 
 /** 地址由用户选择协议，提示明文传输的影响，不要求自建 NAS 配置域名或证书。 */
 @Composable
 internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Unit, onDismiss: () -> Unit) {
-    var url by remember(form.endpoint?.endpointId) { mutableStateOf(form.endpoint?.baseUrl.orEmpty()) }
-    var token by remember(form.endpoint?.endpointId) { mutableStateOf(form.endpoint?.accessToken.orEmpty()) }
+    val formKey = form.scope to form.endpoint?.endpointId
+    var url by remember(formKey, form.endpoint?.baseUrl) { mutableStateOf(form.endpoint?.baseUrl.orEmpty()) }
+    var token by remember(formKey, form.endpoint?.baseUrl) { mutableStateOf(form.endpoint?.accessToken.orEmpty()) }
     val address = remember(url) {
         try {
             SyncCloudAddress.normalize(url)
@@ -41,7 +47,12 @@ internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Un
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
-                    value = url, onValueChange = { url = it }, label = { Text("服务器地址") },
+                    value = url,
+                    onValueChange = { updated ->
+                        if (normalizedAddress(updated) != normalizedAddress(url)) token = ""
+                        url = updated
+                    },
+                    label = { Text("服务器地址") },
                     placeholder = { Text("http://192.168.1.10:18787") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(),
                 )
@@ -67,3 +78,11 @@ internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Un
         },
     )
 }
+
+/** 地址被编辑到另一规范化目标时，让令牌随新输入明确归属。 */
+private fun normalizedAddress(value: String): String? =
+    try {
+        SyncCloudAddress.normalize(value)
+    } catch (_: IllegalArgumentException) {
+        null
+    }

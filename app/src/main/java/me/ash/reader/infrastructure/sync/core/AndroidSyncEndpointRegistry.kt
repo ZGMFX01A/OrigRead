@@ -53,6 +53,10 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     suspend fun list(): List<AndroidSyncEndpointConfig> =
         database.syncEndpointDao().listAll().map { it.toConfig() }
 
+    /** 设置页只显示绑定空间的端点，后台调度仍使用全库列表。 */
+    suspend fun listForSpace(syncSpaceId: String): List<AndroidSyncEndpointConfig> =
+        database.syncEndpointDao().listAll().filter { it.syncSpaceId == syncSpaceId }.map { it.toConfig() }
+
     suspend fun listRunHistory(syncSpaceId: String, limit: Int = 100): List<SyncRunHistoryEntity> {
         runHistoryRecovery.ensureRecovered()
         return database.syncRunHistoryDao().listForSpace(syncSpaceId, limit.coerceIn(1, HISTORY_RETENTION))
@@ -65,19 +69,36 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     }
 
     /** 端点键分配与写入同一事务，跨空间配对不得清除原端点的游标。 */
-    suspend fun save(config: AndroidSyncEndpointConfig, now: Long = System.currentTimeMillis()) {
+    suspend fun save(config: AndroidSyncEndpointConfig, now: Long = System.currentTimeMillis()) =
+        save(config, now, localAccountId = null)
+
+    /** 设置写入同时复核账户绑定；旧页面不能借新空间重用原端点主键。 */
+    suspend fun saveForAccount(
+        config: AndroidSyncEndpointConfig,
+        localAccountId: Int,
+        now: Long = System.currentTimeMillis(),
+    ) = save(config, now, localAccountId)
+
+    private suspend fun save(config: AndroidSyncEndpointConfig, now: Long, localAccountId: Int?) {
         require(config.syncSpaceId.isNotBlank()) { "syncSpaceId must not be blank" }
         val transport = config.transport.trim().ifBlank { "CLOUD" }.uppercase()
         val normalizedUrl = normalizeBaseUrl(config.baseUrl, transport)
         database.withTransaction {
+            if (localAccountId != null) {
+                check(database.syncRuntimeDao().findBinding(localAccountId)?.syncSpaceId == config.syncSpaceId) {
+                    "Sync endpoint does not belong to the account's bound space"
+                }
+            }
             val records = database.syncEndpointDao().listAll()
             val device = if (transport == "LAN") lanDeviceId(config.syncSpaceId, config.endpointId) else null
             val id = if (device == null) config.endpointId else SyncLanEndpointKey(config.syncSpaceId, device).resolve(records)
             val existing = records.firstOrNull { it.endpointId == id }
+            check(existing == null || existing.syncSpaceId == config.syncSpaceId) {
+                "Sync endpoint belongs to another space"
+            }
             if (
                 existing != null &&
-                (existing.syncSpaceId != config.syncSpaceId ||
-                    existing.baseUrl != normalizedUrl ||
+                (existing.baseUrl != normalizedUrl ||
                     existing.transport != transport)
             ) {
                 database.syncPeerCursorDao().deleteCursor(id)
@@ -99,6 +120,16 @@ class AndroidSyncEndpointRegistry @Inject constructor(
 
     suspend fun remove(endpointId: String): Boolean =
         database.withTransaction {
+            database.syncPeerCursorDao().deleteCursor(endpointId)
+            database.syncEndpointDao().delete(endpointId) > 0
+        }
+
+    /** 仅允许设置页移除当前账户绑定空间中的端点及其游标。 */
+    suspend fun removeForAccount(endpointId: String, localAccountId: Int): Boolean =
+        database.withTransaction {
+            val space = database.syncRuntimeDao().findBinding(localAccountId)?.syncSpaceId ?: return@withTransaction false
+            val endpoint = database.syncEndpointDao().listAll().firstOrNull { it.endpointId == endpointId }
+            if (endpoint?.syncSpaceId != space) return@withTransaction false
             database.syncPeerCursorDao().deleteCursor(endpointId)
             database.syncEndpointDao().delete(endpointId) > 0
         }

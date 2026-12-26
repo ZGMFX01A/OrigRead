@@ -10,6 +10,7 @@ import me.ash.reader.infrastructure.android.AndroidApp
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -50,6 +51,34 @@ class SyncPairingEndpointsDeviceTest {
         }
     }
 
+    /** 设置读取、编辑和删除都以账户绑定为空间边界，旧端点 ID 不能改写另一空间。 */
+    @Test fun settingsOperationsStayWithinTheBoundSpace(): Unit = runBlocking(Dispatchers.IO) {
+        val db = Room.inMemoryDatabaseBuilder(app, AndroidDatabase::class.java).build()
+        try {
+            db.syncRuntimeDao().upsertBinding(binding(1, "space-a"))
+            db.syncRuntimeDao().upsertBinding(binding(2, "space-b"))
+            db.syncEndpointDao().upsert(endpoint("endpoint-a", "space-a"))
+            db.syncEndpointDao().upsert(endpoint("endpoint-b", "space-b"))
+            db.syncPeerCursorDao().saveCursor(SyncPeerCursorEntity("endpoint-a", "space-a", "cursor-a", 3L))
+            val registry = registry(db)
+
+            assertEquals(listOf("endpoint-a"), registry.listForSpace("space-a").map { it.endpointId })
+            var rejected = false
+            try {
+                registry.saveForAccount(endpoint("endpoint-a", "space-b", "https://other.example"), 2)
+            } catch (_: IllegalArgumentException) {
+                rejected = true
+            }
+            assertTrue(rejected)
+            assertFalse(registry.removeForAccount("endpoint-a", 2, "space-b"))
+            assertEquals("https://space-a.example", db.syncEndpointDao().listAll().single { it.endpointId == "endpoint-a" }.baseUrl)
+            assertEquals("cursor-a", db.syncPeerCursorDao().findCursor("endpoint-a")?.cursorJson)
+            assertTrue(registry.removeForAccount("endpoint-a", 1, "space-a"))
+        } finally {
+            db.close()
+        }
+    }
+
     /** 使用实际注册表与持久化映射，两次按历史习惯传入相同 LAN 键。 */
     private suspend fun saveBoth(db: AndroidDatabase) {
         val monitor = checkNotNull(app.syncManager.networkMonitor)
@@ -73,4 +102,27 @@ class SyncPairingEndpointsDeviceTest {
         db.syncTrustedDeviceDao().upsert(PairingCommit(3L, 3L).trustedDevice(session))
         registry.save(config.copy(syncSpaceId = session.syncSpaceId, baseUrl = "https://127.0.0.1:9798"), 3L)
     }
+
+    private fun registry(db: AndroidDatabase): AndroidSyncEndpointRegistry {
+        val monitor = checkNotNull(app.syncManager.networkMonitor)
+        val connector = SyncLanPeerConnector(db, monitor)
+        val connections = SyncOutboundConnections(OkHttpClient(), SyncDeviceSigningKeyStore(), connector)
+        return AndroidSyncEndpointRegistry(db, connections, app)
+    }
+
+    private fun binding(accountId: Int, space: String) = SyncLocalSpaceBindingEntity(
+        localAccountId = accountId,
+        syncSpaceId = space,
+        lifecycleState = "ACTIVE",
+        createdAt = 1L,
+        updatedAt = 1L,
+    )
+
+    private fun endpoint(id: String, space: String, url: String = "https://$space.example") = SyncEndpointEntity(
+        endpointId = id,
+        syncSpaceId = space,
+        baseUrl = url,
+        createdAt = 1L,
+        updatedAt = 1L,
+    )
 }
