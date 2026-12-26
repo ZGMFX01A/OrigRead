@@ -87,9 +87,13 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     }
 
     /** 捕获和接收共用页面落盘边界，已有页只允许相同字节摘要。 */
-    override fun writePage(input: SyncSnapshotPageWrite): String {
+    override fun writePage(input: SyncSnapshotPageWrite): String = persistPage(input, null)
+
+    /** 变体页与新生成的页共用额度和不可变写入。复用旧字节时须先匹配新清单的签名承诺。 */
+    internal fun persistPage(input: SyncSnapshotPageWrite, expected: String?): String {
         lifecycle.budget.requireRemaining(input.snapshotBundleId, input.bytes.size.toLong())
         val hash = SyncPagedSnapshotWire.hashBytes(input.bytes)
+        check(expected == null || hash == expected) { "SNAPSHOT_CORRUPTED: promoted page differs from signed digest" }
         val args = arrayOf(input.snapshotBundleId, input.lane, input.index.toString())
         database.rawQuery("SELECT content_hash FROM sync_paged_snapshot_page WHERE snapshot_bundle_id=? AND replication_lane_id=? AND page_index=?", args).use {
             require(!it.moveToFirst() || it.getString(0) == hash) { "SNAPSHOT_CONFLICT: immutable page content changed" }
@@ -205,12 +209,13 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     }
 
     /** 续传响应只携带页号，逐页验证实际字节后才承认该页面已接收。 */
-    fun pageStatus(manifest: SyncPagedSnapshotManifest): SyncSnapshotPageStatus = SyncSnapshotPageStatus(
-        manifest.rootHash, manifest.lanes.associate { lane ->
-            lane.replicationLaneId to if (reusable(manifest)) lane.pageHashes.indices.toList()
+    fun pageStatus(manifest: SyncPagedSnapshotManifest): SyncSnapshotPageStatus {
+        val published = reusable(manifest)
+        return SyncSnapshotPageStatus(manifest.rootHash, manifest.lanes.associate { lane ->
+            lane.replicationLaneId to if (published) lane.pageHashes.indices.toList()
                 else lane.pageHashes.indices.filter { hasVerifiedPage(manifest, lane.replicationLaneId, it) }
-        },
-    )
+        })
+    }
 
     /** 所有字节摘要与关联验证成功后发布，业务安装仍受独立 durable journal 控制。 */
     fun publish(manifest: SyncPagedSnapshotManifest, now: Long) {

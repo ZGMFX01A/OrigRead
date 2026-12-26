@@ -534,6 +534,42 @@ class AndroidSyncSessionCoordinatorTest {
         verify(f.paged, never()).mergeLocal(any(), any())
     }
 
+    /** CORE 已激活且同一完整视图正在传输：只有真实进展能让出本轮，不能谎报一次成功安装。 */
+    @Test fun receivingFullAfterCoreActivationDoesNotRecapture(): Unit = runBlocking {
+        val f = Fixture()
+        f.lan()
+        val target: SyncPagedSnapshotManifest = mock()
+        whenever(f.paged.latest(any(), any())).thenReturn(target)
+        whenever(f.paged.observe(any(), eq(1), eq(target))).thenReturn(
+            SyncPagedSessionSnapshots.Observation(mergeRequired = true, arriving = true),
+            SyncPagedSessionSnapshots.Observation(mergeRequired = false, staged = "full"),
+        )
+        assertEquals("MORE_WORK", f.coordinator.run("space", f.session).status)
+        verify(f.installer, never()).activateAfterTail(any(), any(), any(), any())
+        assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
+        verify(f.installer).activateAfterTail(eq(1), eq("full"), any(), eq(emptyList()))
+        verify(f.paged, never()).mergeLocal(any(), any())
+    }
+
+    /** 只见滞留的接收记录或仍缺依赖时不能无限让步。 */
+    @Test fun stalledDeliveryStillMerges(): Unit = runBlocking {
+        val f = Fixture()
+        f.lan()
+        val target: SyncPagedSnapshotManifest = mock()
+        val merged: SyncPagedSnapshotManifest = mock()
+        whenever(merged.snapshotBundleId).thenReturn("merged")
+        whenever(f.paged.latest(any(), any())).thenReturn(target)
+        whenever(f.paged.observe(any(), eq(1), eq(target))).thenReturn(
+            SyncPagedSessionSnapshots.Observation(mergeRequired = true),
+        )
+        whenever(f.paged.mergeLocal(any(), any())).thenReturn(merged)
+        whenever(f.paged.install(any(), any(), eq(merged))).thenReturn("merged")
+        whenever(f.paged.push(any(), any())).thenReturn("merged")
+        assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
+        verify(f.paged).mergeLocal(any(), any())
+        verify(f.installer).activateAfterTail(eq(1), eq("merged"), any(), eq(emptyList()))
+    }
+
     /** 没有原 STAGING 记录、远端缺少目标时，本轮恢复产生的 preview 必须激活。 */
     @Test fun missingPagedTargetActivatesLocalPreview(): Unit = runBlocking {
         val f = Fixture()

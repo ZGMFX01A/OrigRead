@@ -19,6 +19,7 @@ import org.junit.Test
 class SyncSnapshotReceivedIndexDeviceTest {
     private val store = SyncPagedSnapshotStore(InstrumentationRegistry.getInstrumentation().targetContext)
     private val bundle = UUID.randomUUID().toString()
+    private val promoted = "variant:$bundle"
     private val lane = "LIBRARY"
     private val filter = SyncPagedSnapshotStore.RecordFilter(bundle, lane)
 
@@ -55,6 +56,69 @@ class SyncSnapshotReceivedIndexDeviceTest {
         assertEquals(manifest.lanes.single().recordCount.toString(), cursor(manifest))
         assertEquals(fields.toSet(), store.records(filter.copy(kind = "FIELD_VERSION")).toSet())
         assertEquals(fields.map { it.key }.toSet(), store.derived.fields(filter).map { it.key }.toSet())
+    }
+
+    /** 核心范围或另一个作者的清单不能替代本次完整范围；只认真实新增页，不认重复请求。 */
+    @Test fun promotedViewSharesOnlyVerifiedBytes() {
+        val now = System.currentTimeMillis()
+        val working = receive(listOf(entity(0), field(0)))
+        store.verifyAndPublish(working, now)
+        val draft = working.copy(snapshotBundleId = promoted, snapshotClass = "GC_BASELINE", authStabilityCheckpoint = "proof")
+        val target = draft.copy(rootHash = SyncPagedSnapshotWire.rootHash(draft))
+        val journal = SyncPagedSnapshotJournal(store)
+        journal.begin(SyncPagedSnapshotJournal.Receive(target, bundle, now))
+        val start = checkNotNull(journal.promotion(working, promoted))
+        assertEquals(0L, start.pages)
+        assertNull(journal.promotion(working.copy(authorDeviceId = "other"), promoted))
+        assertNull(journal.promotion(working.copy(lanes = emptyList()), promoted))
+        SyncSnapshotVariantPages(store).populate(target)
+        val copied = checkNotNull(journal.promotion(working, promoted))
+        // 即使握手前已经收到全部页，真实入站信号也只允许消费一次。
+        assertEquals(true, journal.advanced(copied, copied))
+        assertEquals(true, journal.advanced(start, copied))
+        assertEquals(listOf(0), store.pageStatus(target).receivedPages.getValue(lane))
+        assertEquals("RECEIVING", store.find(promoted)?.state)
+        assertEquals(0, store.records(filter.copy(bundleId = promoted)).count())
+        SyncSnapshotVariantPages(store).populate(target)
+        journal.begin(SyncPagedSnapshotJournal.Receive(target, bundle, now + 1L))
+        assertEquals(false, journal.advanced(copied, checkNotNull(journal.promotion(working, promoted))))
+        store.verifyAndPublish(target, now)
+        assertEquals(store.records(filter).toList(), store.records(filter.copy(bundleId = promoted)).toList())
+    }
+
+    /** 设备只协商了 CORE，本机没有原始 FULL 的页面，晋升仍可复用带策略后缀的真实视图。 */
+    @Test fun scopedSourceUsesItsActualWorkingPages() {
+        val now = System.currentTimeMillis()
+        val incoming = receive(listOf(entity(0), field(0)))
+        val base = incoming.copy(snapshotBundleId = SyncSnapshotWireCodec.scopedSnapshotBundleId(bundle, incoming.policyHash))
+        val scope = base.copy(rootHash = SyncPagedSnapshotWire.rootHash(base))
+        store.beginReceive(scope, now)
+        store.lifecycle.reserve(scope, bundle, now)
+        store.writePage(SyncSnapshotPageWrite(snapshotBundleId = scope.snapshotBundleId, lane = lane,
+            index = 0, bytes = store.readPage(bundle, lane, 0)))
+        try {
+            store.verifyAndPublish(scope, now)
+            val draft = scope.copy(snapshotBundleId = promoted, snapshotClass = "GC_BASELINE", authStabilityCheckpoint = "proof")
+            val target = draft.copy(rootHash = SyncPagedSnapshotWire.rootHash(draft))
+            SyncPagedSnapshotJournal(store).begin(SyncPagedSnapshotJournal.Receive(target, bundle, now))
+            SyncSnapshotVariantPages(store).populate(target)
+            assertEquals(listOf(0), store.pageStatus(target).receivedPages.getValue(lane))
+        } finally {
+            cleanupBundle(scope.snapshotBundleId)
+        }
+    }
+
+    /** 字节已损坏时，不能只凭来源元数据中的摘要给新清单补页。 */
+    @Test fun damagedSourceNeverAcknowledgesVariantPage() {
+        val now = System.currentTimeMillis()
+        val working = receive(listOf(entity(0), field(0)))
+        store.verifyAndPublish(working, now)
+        store.database.execSQL("UPDATE sync_paged_snapshot_page SET bytes=? WHERE snapshot_bundle_id=?",
+            arrayOf(byteArrayOf(0), bundle))
+        val target = working.copy(snapshotBundleId = promoted)
+        SyncPagedSnapshotJournal(store).begin(SyncPagedSnapshotJournal.Receive(target, bundle, now))
+        assertThrows(IllegalStateException::class.java) { SyncSnapshotVariantPages(store).populate(target) }
+        assertEquals(emptyList<Int>(), store.pageStatus(target).receivedPages.getValue(lane))
     }
 
     /** 单页仅用于索引测试；页摘要、业务身份、字段证据和持久化入口均使用正式实现。 */
@@ -108,19 +172,26 @@ class SyncSnapshotReceivedIndexDeviceTest {
 
     /** 只回收本次独立的接收数据，包括故意制造的派生冲突。 */
     @After fun cleanup() {
-        val database = store.database
         try {
-            SyncSnapshotContentCleanup.content(database, bundle)
-            database.delete("sync_snapshot_field_index", "snapshot_bundle_id=?", arrayOf(bundle))
-            database.delete("sync_snapshot_batch_progress", "job_id=?", arrayOf(bundle))
-            database.delete("sync_paged_snapshot", "snapshot_bundle_id=?", arrayOf(bundle))
-            database.delete("sync_snapshot_revision", "bundle_id=?", arrayOf(bundle))
-            store.lifecycle.completed(bundle)
-            database.delete("sync_snapshot_resource_usage", "bundle=?", arrayOf(bundle))
-            database.delete("sync_snapshot_resource_usage_version", "bundle=?", arrayOf(bundle))
+            for (id in listOf(bundle, promoted)) cleanupBundle(id)
         } finally {
-            database.close()
+            store.database.close()
         }
+    }
+
+    /** 同时清理接收身份、变体预约及测试租约。 */
+    private fun cleanupBundle(bundle: String) {
+        val database = store.database
+        database.delete("sync_paged_snapshot_receive_journal", "snapshot_bundle_id=?", arrayOf(bundle))
+        database.delete("sync_snapshot_lease", "bundle_id=?", arrayOf(bundle))
+        SyncSnapshotContentCleanup.content(database, bundle)
+        database.delete("sync_snapshot_field_index", "snapshot_bundle_id=?", arrayOf(bundle))
+        database.delete("sync_snapshot_batch_progress", "job_id=?", arrayOf(bundle))
+        database.delete("sync_paged_snapshot", "snapshot_bundle_id=?", arrayOf(bundle))
+        database.delete("sync_snapshot_revision", "bundle_id=?", arrayOf(bundle))
+        store.lifecycle.completed(bundle)
+        database.delete("sync_snapshot_resource_usage", "bundle=?", arrayOf(bundle))
+        database.delete("sync_snapshot_resource_usage_version", "bundle=?", arrayOf(bundle))
     }
 
     private companion object {

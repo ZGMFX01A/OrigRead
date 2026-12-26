@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -35,6 +36,7 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
     }
 
     /** 原子受理同一固定输入，重复 POST 返回同一代次，不启动第二个写入者。 */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     internal fun submit(input: SyncSnapshotJobInput, action: suspend () -> Unit): SyncSnapshotJobStatus = admission.withLock {
         val current = matching(input)
         val owner = owners[input.space]
@@ -45,9 +47,9 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
         if (current?.state == "COMPLETED") return@withLock current
         val generation = (current?.generation ?: latestGeneration(input.space)) + 1L
         saveRunning(input, generation)
-        val executor = scope.launch(start = CoroutineStart.LAZY) { execute(input, generation, action) }
+        // 首次调度前被取消也必须进入 runClaimed 的 finally；终态持同一准入锁提交。
+        val executor = scope.launch(start = CoroutineStart.ATOMIC) { execute(input, generation, action) }
         owners[input.space] = executor
-        executor.start()
         checkNotNull(matching(input))
     }
 
@@ -57,6 +59,21 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
             check(it.moveToFirst() && it.getString(0) == peer && it.getString(1) == bundle) { "SNAPSHOT_CONFLICT: job has another transport source" }
             SyncSnapshotJobStatus(it.getString(1), it.getString(2), it.getLong(3), it.getString(4), it.getString(5), it.getString(6))
         }
+
+    /** 同端点主动观察时，等待已经受理的同根提交。不能在持有空间锁时等待安装执行器。 */
+    internal suspend fun awaitCommit(input: SyncSnapshotJobInput) {
+        val active = admission.withLock {
+            val owner = owners[input.space] ?: return
+            val target = input.manifest
+            val ownsTarget = database.rawQuery(
+                """SELECT 1 FROM snapshot_job WHERE space=? AND peer=? AND bundle=? AND root=?""",
+                arrayOf(input.space, input.peer, target.snapshotBundleId, target.rootHash),
+            ).use { it.moveToFirst() }
+            if (ownsTarget) owner else null
+        }
+        // join 只同步执行器退出，不把它当作成功回执；调用者仍必须重读正式绑定与每个域的观察。
+        active?.join()
+    }
 
     /** 持久化取消请求后通知真实执行器，状态仍为 CANCELLING 直到事务及 finally 已退出。 */
     internal fun cancel(space: String, peer: String, bundle: String): SyncSnapshotJobStatus = admission.withLock {
@@ -132,6 +149,7 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
         var state = "COMPLETED"
         var failure: String? = null
         try {
+            currentCoroutineContext().ensureActive()
             return action()
         } catch (error: Exception) {
             // 暂停、预算不足可重入，其他失败保留堆栈，均不可冒充完成。

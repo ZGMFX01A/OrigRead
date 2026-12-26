@@ -54,6 +54,8 @@ class SyncPagedSessionSnapshots @Inject constructor(
         internal val leases = linkedMapOf<String, String>()
         internal val mergeDeliveries = linkedMapOf<String, SyncPagedMergeDelivery.Pending>()
         internal var recoveryPrepared = false
+        // 只表示本轮传输取得真实进展，绝不推进收件或已应用回执。
+        internal var arriving: String? = null
     }
     data class Baseline(val accountId: Int, val space: String, val lanes: Set<String>, val target: SyncPagedSnapshotManifest? = null)
     data class Recovery(val baseline: Baseline, val pushOperations: suspend () -> Unit,
@@ -113,12 +115,24 @@ class SyncPagedSessionSnapshots @Inject constructor(
             }
             store.lifecycle.supersedeDownloads(manifest, protected)
         }
+        val variant = if (manifest.snapshotClass == SyncSnapshotClass.WORKING.name)
+            promotion.variantId(manifest, SyncSnapshotClass.GC_BASELINE.name) else null
+        val before = variant?.let { receiveJournal.promotion(manifest, it) }
         transfer.receive(SyncPagedSnapshotTransfer.Options(manifest, context.session, context.authorize, context.now))
         verifyForSession(manifest)
         context.lazyDownloads[manifest.snapshotBundleId] = manifest
         for (index in blobIndexes(manifest, articles = false)) {
             context.authorize()
             context.fetchBlobs(index)
+        }
+        context.arriving = null
+        val inbound = variant?.let { receiveJournal.promotion(manifest, it) }
+        if (inbound != null) {
+            // 不能在持有空间锁时等提交。作业尚未受理时，只有新清单或新增页能让出一次合并机会。
+            jobs.awaitCommit(inbound.input)
+            if (receiveJournal.advanced(before, inbound)) {
+                context.arriving = manifest.snapshotBundleId
+            }
         }
         return manifest
     }
@@ -325,7 +339,7 @@ class SyncPagedSessionSnapshots @Inject constructor(
         return null
     }
 
-    internal data class Observation(val mergeRequired: Boolean, val staged: String? = null)
+    internal data class Observation(val mergeRequired: Boolean, val staged: String? = null, val arriving: Boolean = false)
 
     /** 接收页期间可能已有同空间安装在建索引。等其退出再判断，不能拿旧 CORE 观察触发一次全库合并。 */
     internal suspend fun observe(context: Context, account: Int, target: SyncPagedSnapshotManifest): Observation =
@@ -343,7 +357,8 @@ class SyncPagedSessionSnapshots @Inject constructor(
                 SyncSnapshotInstallJournal.read(database, target.syncSpaceId)?.targetSnapshotBundleId
             } else null
             // CORE 已到而 FULL 尚未入队时，忠实保留未见域，不能用 CORE 回执推断已观察全部域。
-            Observation(mergeRequired = hasUnobservedGenesis(target), staged = staged)
+            Observation(mergeRequired = hasUnobservedGenesis(target), staged = staged,
+                arriving = context.arriving == target.snapshotBundleId)
         }
 
     /** Genesis 可以具有零前缀，是否已经观察必须读取轻量基线身份。 */

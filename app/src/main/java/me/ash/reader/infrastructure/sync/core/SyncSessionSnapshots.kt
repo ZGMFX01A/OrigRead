@@ -214,7 +214,7 @@ internal class SyncPagedExchange(
         val result = paged.observe(context, input.peer.account, initial)
         if (!result.mergeRequired) return result
         // 未见基线可能正是待应用聊天日志所缺的父实体。有缺口时立刻合并，不依赖后续 FULL 投递。
-        if (result.staged != null && canFinishTail()) return result
+        if ((result.staged != null || result.arriving) && canFinishTail()) return result
         return SyncPagedSessionSnapshots.Observation(mergeRequired = false, staged = merge(initial))
     }
 

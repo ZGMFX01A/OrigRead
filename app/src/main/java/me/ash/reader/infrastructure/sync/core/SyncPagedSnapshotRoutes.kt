@@ -3,7 +3,6 @@ package me.ash.reader.infrastructure.sync.core
 import java.net.URLDecoder
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -22,7 +21,8 @@ class SyncPagedSnapshotRoutes @Inject constructor(
     @Inject lateinit var installer: SyncPagedSnapshotInstaller
     @Inject lateinit var policy: SyncLocalLanePolicy
     @Inject lateinit var jobs: SyncSnapshotJobs
-    private val mutex = Mutex()
+    // 不同空间的补页互不阻塞；同一空间的清单、续传与提交仍串行转换。
+    private val requests = SyncPeerSessions()
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     data class Request(val space: String, val peer: String, val method: String, val segments: List<String>, val query: String?, val body: String)
     data class Response(val status: Int, val body: String)
@@ -30,7 +30,7 @@ class SyncPagedSnapshotRoutes @Inject constructor(
     /** 串行保护 receive/commit 的状态转换，重复清单不得重置正在安装的真实进度。 */
     suspend fun handle(request: Request): Response {
         control(request)?.let { return it }
-        return mutex.withLock { handleLocked(request) }
+        return requests.run(request.space) { handleLocked(request) }
     }
 
     /** 控制入口不等待重型安装的路由锁，也不读取 Reader/Chat 数据。 */
@@ -105,7 +105,9 @@ class SyncPagedSnapshotRoutes @Inject constructor(
         }
         validation.verifyAuthor(manifest)
         requirePolicy(manifest)
-        journal.begin(SyncPagedSnapshotJournal.Receive(manifest, request.peer, System.currentTimeMillis()))
+        val stage = journal.begin(SyncPagedSnapshotJournal.Receive(manifest, request.peer, System.currentTimeMillis()))
+        // 主动拉取已取得同一工作视图时，晋升变体只需补齐缺少的字节，不再走第二次全量 HTTP。
+        if (stage.state == "RECEIVING") SyncSnapshotVariantPages(store).populate(manifest)
         return Response(200, "{\"accepted\":true}")
     }
 

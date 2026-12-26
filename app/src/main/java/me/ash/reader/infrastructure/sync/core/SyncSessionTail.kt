@@ -30,7 +30,8 @@ internal class SyncSessionTail(
             logs.push.refresh()
             inbox.tailProblem(peer, logs.view) == null
         } ?: return
-        installed = result.staged ?: return
+        if (result.staged == null && !result.arriving) return
+        installed = result.staged ?: installed
         observationPending = result.mergeRequired
         if (!observationPending) logs.push.refresh()
     }
@@ -51,8 +52,13 @@ internal class SyncSessionTail(
 
     /** 只有全部尾部已接收、已应用且未用尽预算，才能将 STAGING 绑定切回 ACTIVE。 */
     suspend fun activate(view: SyncRemoteWindow, progress: SyncSessionProgressLog) {
-        val id = installed ?: return
         if (progress.moreWork) return
+        val id = installed
+        if (id == null) {
+            // 刚接收同根 FULL 但尚未安装，没有本机 ID 可激活；本轮也不能提前宣称完成。
+            if (observationPending) progress.deferRemainder()
+            return
+        }
         inbox.tailProblem(peer, view)?.let { error(it) }
         snapshots.activate(peer, view, id)
         // 本机尾部已落地，不代表未见域完成。使用现有续跑信号，不延时猜测下一次安装。

@@ -231,6 +231,31 @@ class SyncSnapshotSpaceOwnerTest {
         }
     }
 
+    /** 受理后立即取消，包括首次 IO 调度前的窗口。重提同一任务必须真正执行并提交终态。 */
+    @Test fun cancelAtAdmissionReleasesExecutor() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val space = UUID.randomUUID().toString()
+        val owner = SyncSnapshotSpaceOwner(context)
+        val jobs = SyncSnapshotJobs(context).also { it.spaceOwners = owner }
+        val input = SyncSnapshotJobInput(space, space, manifest(space))
+        val id = input.manifest.snapshotBundleId
+        SyncSnapshotJobsDatabase(context).use { control ->
+            try {
+                val first = jobs.submit(input) { kotlinx.coroutines.awaitCancellation() }
+                jobs.cancel(space, space, id)
+                jobs.awaitCommit(input)
+                assertEquals("PAUSED", jobs.status(space, space, id).state)
+                val resumed = jobs.submit(input) { }
+                jobs.awaitCommit(input)
+                assertTrue(resumed.generation > first.generation)
+                assertEquals("COMPLETED", jobs.status(space, space, id).state)
+            } finally {
+                control.writableDatabase.delete("snapshot_job", "space=?", arrayOf(space))
+                control.writableDatabase.delete("snapshot_space_owner", "space=?", arrayOf(space))
+            }
+        }
+    }
+
     /** 在真实专用 SQLite 上按隔离空间写入，不改动 Reader 或保留测试数据。 */
     private fun withPageStore(check: (SyncPagedSnapshotStore, String) -> Unit) {
         val store = SyncPagedSnapshotStore(InstrumentationRegistry.getInstrumentation().targetContext)
