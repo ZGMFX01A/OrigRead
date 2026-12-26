@@ -28,10 +28,22 @@ class SyncGenesisExecution @Inject constructor(
 
     /** 同一持久会话仅捕获一次，失败明确记录并传播；完成前保持 Genesis mutation barrier。 */
     suspend fun run(options: Options): SyncGenesisCutoverResult {
-        val binding = coordinator.prepareSpace(options.accountId, options.space, options.now)
-        val session = database.syncRuntimeDao().findBinding(options.accountId)?.genesisSessionId ?: options.sessionId
-        return owners.run(SyncSnapshotSpaceOwner.Input(binding.syncSpaceId, "capture:$session", "CAPTURE")) {
+        val prepared = coordinator.prepareSpace(options.accountId, options.space, options.now)
+        val binding = checkNotNull(database.syncRuntimeDao().findBinding(options.accountId))
+        check(binding.syncSpaceId == prepared.syncSpaceId) { "Sync account or binding changed" }
+        val previous = interruptedClaim(binding)
+        val session = binding.genesisSessionId ?: previous?.identity?.removePrefix(CAPTURE_PREFIX) ?: options.sessionId
+        val input = SyncSnapshotSpaceOwner.Input(binding.syncSpaceId, CAPTURE_PREFIX + session, "CAPTURE", expected = previous)
+        return owners.run(input) {
             generation.run(options.accountId.toString()) { execute(options.copy(sessionId = session)) }
+        }
+    }
+
+    /** 领取控制库作业到写入 Reader 会话之间可能中断；重领时连同原代次一起核验，不能覆盖排队期间的新作业。 */
+    private fun interruptedClaim(binding: SyncLocalSpaceBindingEntity): SyncSnapshotSpaceOwner.Record? {
+        if (binding.genesisSessionId != null || binding.lifecycleState != SyncSpaceLifecycleState.PREPARING.name) return null
+        return owners.current(binding.syncSpaceId)?.takeIf {
+            it.phase == "CAPTURE" && it.state in setOf("PAUSED", "FAILED") && it.identity.startsWith(CAPTURE_PREFIX)
         }
     }
 
@@ -160,6 +172,8 @@ class SyncGenesisExecution @Inject constructor(
     }
 
     companion object {
+        /** 控制库捕获身份由前缀和原 Genesis 会话 ID 组成。 */
+        private const val CAPTURE_PREFIX = "capture:"
         /** 只限制一次构建批次，Tail 总量不设上限。 */
         private const val TAIL_BATCH_SIZE = 500
         /** 存在性检查只需读取一个轻量 Outbox 条目。 */

@@ -15,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 
 /** 真实执行器持有空间所有权；请求断开不取消作业，取消也必须等 finally 执行完才释放。 */
@@ -81,27 +82,68 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
             arrayOf(phase, System.currentTimeMillis(), space, generation))
     }
 
-    /** 同步取消检查传播到同步 SQLite 循环，终态在实际执行完成以后写入。 */
+    /** 在空间作业已经退出、控制库还来不及写 COMPLETED 时，按原作业识别待收口的接收记录。 */
+    internal fun interruptedBundle(space: String): String? = admission.withLock {
+        database.rawQuery("SELECT bundle FROM snapshot_job WHERE space=? AND state IN ('PAUSED','FAILED')",
+            arrayOf(space)).use { if (it.moveToFirst()) it.getString(0) else null }
+    }
+
+    /** 由主动会话恢复被动提交时，沿用原传输身份、流水线、代次管理和取消入口。 */
+    internal suspend fun <T> resume(
+        input: SyncSnapshotJobInput,
+        expected: SyncSnapshotSpaceOwner.Record,
+        action: suspend () -> T,
+    ): T {
+        val executor = checkNotNull(currentCoroutineContext()[Job])
+        val generation = admission.withLock {
+            val previous = matching(input) ?: return@withLock null
+            check(previous.state in setOf("PAUSED", "FAILED") && input.space !in owners) {
+                "SNAPSHOT_JOB_CONFLICT: original receive job already resumed or completed"
+            }
+            val next = previous.generation + 1L
+            saveRunning(input, next)
+            owners[input.space] = executor
+            next
+        }
+        val owner = SyncSnapshotSpaceOwner.Input(space = input.space, identity = expected.identity,
+            phase = expected.phase, expected = expected)
+        if (generation == null) return spaceOwners.run(owner, action)
+        return runClaimed(input.space, generation) { spaceOwners.run(owner, action) }
+    }
+
+    /** 后台提交向状态轮询方报告错误；主动恢复则将同一个错误交还会话。 */
     private suspend fun execute(input: SyncSnapshotJobInput, generation: Long, action: suspend () -> Unit) {
+        try {
+            runClaimed(input.space, generation) {
+                spaceOwners.run(SyncSnapshotSpaceOwner.Input(input.space,
+                    "install:${input.manifest.rootHash}:${lanes(input)}", "VERIFY_AND_INSTALL")) { action() }
+            }
+        } catch (cancelled: CancellationException) {
+            // 暂停已持久化，继续传播结构化取消。
+            throw cancelled
+        } catch (error: Exception) {
+            // 异步请求已返回受理状态，完整错误还保留在独立作业库。
+            Log.e(TAG, "Snapshot job ${input.space}/$generation failed", error)
+        }
+    }
+
+    /** 两种执行器都必须等安装、接收回执与空间 owner 真正退出后才能写终态。 */
+    private suspend fun <T> runClaimed(space: String, generation: Long, action: suspend () -> T): T {
         var state = "COMPLETED"
         var failure: String? = null
         try {
-            spaceOwners.run(SyncSnapshotSpaceOwner.Input(input.space,
-                "install:${input.manifest.rootHash}:${lanes(input)}", "VERIFY_AND_INSTALL")) { action() }
-        } catch (cancelled: CancellationException) {
-            // 取消保持已提交批次，明确暂停，不伪装成完成或丢弃原固定输入。
-            state = "PAUSED"
-            failure = cancelled.message
+            return action()
         } catch (error: Exception) {
-            // 后台失败必须保留原始错误并暴露给轮询端，Supervisor 只隔离其他空间。
-            state = if (error.message?.let { it.startsWith("INSUFFICIENT_SPACE:") || it.startsWith("MORE_WORK:") } == true) "PAUSED" else "FAILED"
+            // 暂停、预算不足可重入，其他失败保留堆栈，均不可冒充完成。
+            state = if (error is CancellationException ||
+                error.message?.let { it.startsWith("INSUFFICIENT_SPACE:") || it.startsWith("MORE_WORK:") } == true) "PAUSED" else "FAILED"
             failure = error.stackTraceToString()
-            Log.e(TAG, "Snapshot job ${input.space}/$generation failed", error)
+            throw error
         } finally {
             withContext(NonCancellable) {
                 admission.withLock {
-                    update(Transition(input.space, generation, state, "EXECUTOR_EXITED", failure))
-                    owners.remove(input.space)
+                    update(Transition(space, generation, state, "EXECUTOR_EXITED", failure))
+                    owners.remove(space)
                 }
             }
         }
@@ -140,7 +182,7 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
 
     companion object {
         /** 原始输入、派生来源池和恢复状态的处理版本。 */
-        private const val PIPELINE_VERSION = 2
+        internal const val PIPELINE_VERSION = 2
         /** 活动状态只在真正执行器退出后解除。 */
         private val ACTIVE_STATES = setOf("RUNNING", "CANCELLING")
         /** 后台错误的诊断标签。 */

@@ -1,7 +1,6 @@
 package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
-import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -25,7 +24,10 @@ class SyncPagedSnapshotJournal @Inject constructor(private val store: SyncPagedS
                 "SNAPSHOT_CONFLICT: paged Snapshot has another signed view or transport source"
             }
             store.beginReceive(manifest, options.now)
-            store.lifecycle.reserve(manifest, options.peer, options.now)
+            // 已安装的重复清单可能直接取得作业完成回执，不会再经过安装器释放预约。
+            if (previous?.state != "READY" || store.find(source.bundleId)?.state != "VERIFIED") {
+                store.lifecycle.reserve(manifest, options.peer, options.now)
+            }
             store.lifecycle.pin(manifest.snapshotBundleId, options.peer, options.now)
             store.database.execSQL("INSERT OR IGNORE INTO sync_paged_snapshot_receive_journal VALUES(?,?,?,?,?,?,?)",
                 arrayOf(source.bundleId, source.space, source.peer, encoded, "RECEIVING", options.now, options.now))
@@ -48,9 +50,6 @@ class SyncPagedSnapshotJournal @Inject constructor(private val store: SyncPagedS
         store.lifecycle.pin(source.bundleId, source.peer)
         return stage
     }
-
-    /** 清单来自已绑定的规范正文，每页仍由路由重新检查作者授权和当前 lane 策略。 */
-    fun manifest(source: Source): SyncPagedSnapshotManifest = json.decodeFromString(requireSource(source).manifestJson)
 
     /** 仅更新真实安装进度，调用方在账户安装 barrier 内串行执行状态转换。 */
     fun save(stage: Stage) {

@@ -188,21 +188,3 @@ class SyncPairingTrust @Inject constructor(
         database.syncRuntimeDao().insertActor(actor)
     }
 }
-
-/** 撤销只能基于刚读取的 OWNER 账本头，截点取各 actor / lane 仍保留的连续前缀。 */
-internal data class PairingRevocation(val head: SyncAuthProtocolObject, val deviceId: String) {
-    /** 摘要和签名由正式 AUTH 编码器生成，撤销不引入独立的签名格式。 */
-    fun signed(coverage: List<SyncCoverageEntity>, keys: SyncDeviceSigningKeyStore): SyncAuthProtocolObject {
-        val cutoff = coverage.groupBy { it.replicationLaneId }.mapValues { (_, rows) ->
-            rows.associate { it.actorIncarnationId to it.retainedPrefix }.filterValues { it > 0L }
-        }.filterValues { it.isNotEmpty() }
-        val unsigned = SyncAuthProtocolObject(
-            authObjectId = "pending", syncSpaceId = head.syncSpaceId, authEpoch = head.authEpoch,
-            authSequence = head.authSequence + 1L, objectType = SyncAuthObjectType.MEMBER_REVOKE,
-            authorDeviceId = head.ownerDeviceId, ownerDeviceId = head.ownerDeviceId, targetDeviceId = deviceId,
-            revokeCutoffByActorLane = cutoff, payloadJson = buildJsonObject { put("targetDeviceId", deviceId) }.toString(),
-            payloadHash = "pending", signingDigest = "pending", authorSignature = "pending",
-        )
-        return SyncAuthWireCodec.sign(unsigned, keys)
-    }
-}

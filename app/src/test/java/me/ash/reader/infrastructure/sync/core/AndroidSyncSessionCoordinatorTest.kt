@@ -1,5 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
+import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -38,10 +40,12 @@ class AndroidSyncSessionCoordinatorTest {
         private val capture = SyncLocalCapture(builder, applier, signer)
         private val projection = SyncSessionInbox(db, remote, externalConfig)
         private val endpoints = SyncLogEndpoints(db, capture, projection).also { it.remote = remote }
-        private val snapshots = SyncSessionSnapshots(db, installer, paged).also {
+        val snapshots = SyncSessionSnapshots(db, installer, paged).also {
             it.remote = remote
             it.genesis = exporter
             it.owners = mock()
+            it.auth = auth
+            it.policy = SyncLocalLanePolicy(db)
         }
         private val handshake = SyncSessionHandshake(db, SyncLocalLanePolicy(db), auth)
         val coordinator = AndroidSyncSessionCoordinator(handshake, endpoints, snapshots).also {
@@ -114,6 +118,29 @@ class AndroidSyncSessionCoordinatorTest {
             whenever(session.negotiateProtocolAndCapabilities()).thenReturn(SyncSessionNegotiation("space", "local", "peer", caps))
         }
 
+        /** 单包作者独立于自建服务；新回执持久化连接，旧回执必须另有流式凭据。 */
+        suspend fun legacy(
+            ready: Boolean,
+            source: SyncInstallSource? = SyncInstallSource(1, "peer", null, paged = false, inbound = false),
+            lanes: List<String> = listOf("CORE_META", "AUTH"),
+        ): SyncSnapshotBundleEntity {
+            val bundle = SyncSnapshotBundleEntity("bundle", "space", "WORKING", 1, 1, "cut", "policy", "[]", "[]",
+                rootHash = "root", createdByDeviceId = "writer", createdAt = 1)
+            val scope = SyncSnapshotInstalledScope(bundle.rootHash, lanes, source)
+            val state = if (ready) "STAGING" else "REBASE_PREPARE"
+            val reason = if (ready) "SNAPSHOT_INSTALL_READY" else "SNAPSHOT_INSTALL_STARTED"
+            whenever(runtime.findBindingBySpace("space")).thenReturn(
+                SyncLocalSpaceBindingEntity(1, "space", state, createdAt = 1, updatedAt = 1),
+            )
+            whenever(genesis.findBundle("bundle")).thenReturn(bundle)
+            whenever(genesis.listShards("bundle")).thenReturn(emptyList())
+            whenever(genesis.listRecoveryCapsules("space")).thenReturn(listOf(SyncRecoveryCapsuleEntity(
+                "snapshot-install:space", "space", "bundle", "{}", "[]", "[]", Json.encodeToString(scope), reason, 1)))
+            whenever(remote.trustedPeer("space", "writer")).thenReturn(SyncPeerKey("writer-key"))
+            whenever(auth.findActiveGrant("space", "writer")).thenReturn(ActiveAuthGrant("writer-grant", 1, false))
+            return bundle
+        }
+
         /** 使维护走到真实发布边界，发布或压缩的失败由各测试独立指定。 */
         suspend fun owner() {
             whenever(auth.findActiveGrant("space", "local")).thenReturn(ActiveAuthGrant("grant", 1, true))
@@ -175,13 +202,10 @@ class AndroidSyncSessionCoordinatorTest {
 
     @Test fun newSessionActivatesPersistedStagingBaseline(): Unit = runBlocking {
         val f = Fixture()
-        whenever(f.runtime.findBindingBySpace("space")).thenReturn(SyncLocalSpaceBindingEntity(
-            1, "space", "STAGING", createdAt = 1, updatedAt = 1))
-        whenever(f.genesis.listRecoveryCapsules("space")).thenReturn(listOf(SyncRecoveryCapsuleEntity(
-            "snapshot-install:space", "space", "bundle", "{}", "[]", "[]",
-            "{\"rootHash\":\"root\",\"installedLanes\":[\"CORE_META\",\"AUTH\"]}", "SNAPSHOT_INSTALL_READY", 1)))
+        f.legacy(ready = true)
         f.coordinator.run("space", f.session)
         verify(f.installer).activateAfterTail(eq(1), eq("bundle"), any(), eq(emptyList()))
+        verify(f.auth, never()).findActiveGrant("space", "peer")
     }
 
     @Test fun snapshotOnlyCoverageEntersBaselineRecovery(): Unit = runBlocking {
@@ -197,15 +221,7 @@ class AndroidSyncSessionCoordinatorTest {
 
     @Test fun newSessionResumesUnfinishedInstallBeforeTrustingCoverage(): Unit = runBlocking {
         val f = Fixture()
-        val binding = SyncLocalSpaceBindingEntity(1, "space", "REBASE_PREPARE", createdAt = 1, updatedAt = 1)
-        whenever(f.runtime.findBindingBySpace("space")).thenReturn(binding)
-        val bundle = SyncSnapshotBundleEntity("bundle", "space", "WORKING", 1, 1, "cut", "policy", "[]", "[]",
-            rootHash = "root", createdByDeviceId = "peer", createdAt = 1)
-        whenever(f.genesis.findBundle("bundle")).thenReturn(bundle)
-        whenever(f.genesis.listShards("bundle")).thenReturn(emptyList())
-        whenever(f.genesis.listRecoveryCapsules("space")).thenReturn(listOf(SyncRecoveryCapsuleEntity(
-            "snapshot-install:space", "space", "bundle", "{}", "[]", "[]",
-            "{\"rootHash\":\"root\",\"installedLanes\":[\"CORE_META\",\"AUTH\"]}", "SNAPSHOT_INSTALL_STARTED", 1)))
+        val bundle = f.legacy(ready = false)
         whenever(f.installer.install(eq(1), eq(bundle), any(), any(), anyOrNull()))
             .thenThrow(IllegalStateException("unfinished projection resumed"))
         val error = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
@@ -213,9 +229,169 @@ class AndroidSyncSessionCoordinatorTest {
         verify(f.installer).install(eq(1), eq(bundle), any(), any(), eq(setOf("CORE_META", "AUTH")))
         verify(f.session, never()).reportAppliedCoverage(any())
         whenever(f.installer.install(eq(1), eq(bundle), any(), any(), anyOrNull()))
-            .thenReturn(AndroidSnapshotInstallResult("bundle", "space", 0, listOf("CORE_META", "AUTH")))
+            .doSuspendableAnswer {
+                // 真实安装提交会同时完成 journal 与绑定转换，只有后续尾部激活才进入 ACTIVE。
+                f.legacy(ready = true)
+                AndroidSnapshotInstallResult("bundle", "space", 0, listOf("CORE_META", "AUTH"))
+            }
         f.coordinator.run("space", f.session)
         verify(f.installer).activateAfterTail(eq(1), eq("bundle"), any(), eq(emptyList()))
+    }
+
+    /** 原云端已移除后，当前唯一端点不能凭数量认领旧 STARTED 或 READY。 */
+    @Test fun replacementCloudCannotClaimUnattributedLegacyInstall(): Unit = runBlocking {
+        for (ready in listOf(false, true)) {
+            val f = Fixture()
+            f.legacy(ready, source = null)
+            val endpoints = mock<SyncEndpointDao>()
+            whenever(f.db.syncEndpointDao()).thenReturn(endpoints)
+            val next = SyncEndpointEntity("cloud-b", "space", "https://b", createdAt = 2, updatedAt = 2)
+            whenever(endpoints.listAll()).thenReturn(listOf(next))
+            val failure = runCatching {
+                f.coordinator.run("space", f.session, SyncSessionOptions(endpointId = next.endpointId))
+            }.exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().startsWith("SNAPSHOT_JOB_CONFLICT"))
+            verifyNoInteractions(f.installer, f.builder)
+        }
+    }
+
+    /** 历史流式回执可凭原服务、同根清单恢复；作者与云服务是不同设备。 */
+    @Test fun legacyStreamCanProveOriginalSourceWithoutEndpointCount(): Unit = runBlocking {
+        val f = Fixture()
+        f.legacy(ready = true, source = null)
+        val manifest = SyncSnapshotStreamManifestWire(
+            sourceSnapshotBundleId = "source", snapshotBundleId = "bundle", syncSpaceId = "space", snapshotClass = "WORKING",
+            rootHash = "root", policyHash = "policy", capturedAt = 1, shardDescriptors = emptyList(),
+            crossDbCutId = "cut", authorDeviceId = "writer",
+        )
+        val stage = SyncSnapshotStreamStageEntity("space", "bundle", "source", "peer", Json.encodeToString(manifest), "READY", 1, 1)
+        whenever(f.genesis.findStreamStage("space", "bundle")).thenReturn(stage)
+        f.coordinator.run("space", f.session, SyncSessionOptions(endpointId = "cloud-a"))
+        verify(f.installer).activateAfterTail(eq(1), eq("bundle"), any(), eq(emptyList()))
+    }
+
+    /** 新会话即使重新取得相同云端身份，也不能使用已撤销作者的安装或激活回执。 */
+    @Test fun revokedLegacyWriterCannotResumeOrActivate(): Unit = runBlocking {
+        for (ready in listOf(false, true)) {
+            val f = Fixture()
+            f.legacy(ready)
+            whenever(f.auth.findActiveGrant("space", "writer")).thenReturn(null)
+            val failure = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().startsWith("AUTH_REVOKED"))
+            verifyNoInteractions(f.installer, f.builder)
+        }
+    }
+
+    /** 远端暂停时在保全前拒绝；重装排队中本机暂停时，写事务钩子必须重新读取。 */
+    @Test fun legacyInstallRechecksRemoteAndTransactionalLanePolicy(): Unit = runBlocking {
+        val f = Fixture()
+        val lanes = listOf("CORE_META", "AUTH", "CONFIG")
+        val bundle = f.legacy(ready = false, lanes = lanes)
+        val paused = SyncStateVectorResponse(policyByLane = mapOf("CONFIG" to "PAUSED"))
+        whenever(f.session.getRemoteStateVector()).thenReturn(paused, SyncStateVectorResponse())
+        val remoteError = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
+        assertTrue(remoteError?.message.orEmpty().startsWith("LANE_POLICY_BLOCKED"))
+        verifyNoInteractions(f.installer, f.builder)
+        whenever(f.installer.install(eq(1), eq(bundle), any(), any(), eq(lanes.toSet()))).doSuspendableAnswer {
+            whenever(f.localConfig.read("sync.lane-policy:space")).thenReturn("""{"CONFIG":"PAUSED"}""")
+            SyncSnapshotInstallJournal.requireAdmission(bundle, lanes.toSet())
+            error("changed policy accepted")
+        }
+        val localError = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
+        assertTrue(localError?.message.orEmpty().startsWith("LANE_POLICY_BLOCKED"))
+        verify(f.installer, never()).activateAfterTail(any(), any(), any(), any())
+    }
+
+    /** 通过正式注册表与会话恢复 ACTIVE + fence、尚无 STARTED 的冷启动断点。 */
+    @Test fun registryResumesFenceBeforeMaintenanceAndFeedReconciliation(): Unit = runBlocking {
+        val f = Fixture()
+        f.lan()
+        val endpoint = SyncEndpointEntity("lan:peer", "space", "https://peer", transport = "LAN", createdAt = 1, updatedAt = 1)
+        val registry = f.registry(endpoint)
+        var fenced = true
+        val fence = SyncSnapshotSpaceOwner.InstallFence(1, "root", "AUTH,CORE_META", 1)
+        whenever(f.snapshots.owners.installFence("space")).thenAnswer { if (fenced) fence else null }
+        whenever(f.paged.resume(any())).thenAnswer {
+            check(fenced)
+            fenced = false
+            AndroidSnapshotInstallResult("preview", "space", 0, listOf("AUTH", "CORE_META"))
+        }
+        whenever(f.localConfig.read("sync-maintenance:local:space")).thenAnswer {
+            check(!fenced) { "maintenance read before recovery" }
+            null
+        }
+        whenever(registry.feedScopedConfigReconciler.reconcile("space")).thenAnswer {
+            check(!fenced) { "Feed lookup before recovery" }
+            0
+        }
+        val summary = registry.syncAll()
+        assertEquals(1, summary.succeeded)
+        verify(registry.feedScopedConfigReconciler).reconcile("space")
+        verify(f.installer).activateAfterTail(eq(1), eq("preview"), any(), eq(emptyList()))
+    }
+
+    /** A 暂停 LAN 留有安装围栏；B 的云会话仍接收独立日志，围栏解除后按原设置补做 CONFIG 和正文。 */
+    @Test fun otherAccountsPausedLanDoesNotBlockCloudLogSync(): Unit = runBlocking {
+        val f = Fixture()
+        val lan = SyncEndpointEntity("lan:paused", "space-a", "https://paused", transport = "LAN", createdAt = 1, updatedAt = 1)
+        val cloud = SyncEndpointEntity("cloud-b", "space", "https://cloud", createdAt = 1, updatedAt = 1)
+        val registry = f.registry(cloud, lan)
+        val owners = f.snapshots.owners
+        whenever(f.runtime.findBindingBySpace("space-a")).thenReturn(SyncLocalSpaceBindingEntity(
+            2, "space-a", "ACTIVE", createdAt = 1, updatedAt = 1,
+        ))
+        whenever(owners.installFence("space-a")).thenReturn(SyncSnapshotSpaceOwner.InstallFence(2, "root-a", "CONFIG", 1))
+        whenever(owners.hasOtherFence("space")).thenAnswer { owners.installFence("space-a") != null }
+        val library = mapOf("LIBRARY" to mapOf("actor" to 1L))
+        val offered = library + ("CONFIG" to mapOf("config-actor" to 1L))
+        val received = SyncCoverageVector(received = library, retained = library)
+        f.offer(f.envelope())
+        whenever(f.session.getRemoteStateVector()).thenReturn(SyncStateVectorResponse(SyncCoverageVector(retained = offered)))
+        whenever(f.remote.coverage("space")).thenReturn(SyncCoverageVector(), received)
+        whenever(f.remote.ingest(any(), any())).thenReturn(SyncIngestResult(listOf("op"), emptyList(), emptyList(), received))
+        whenever(f.inbox.admittedIds(listOf("op"))).thenReturn(listOf("op"))
+        val partial = registry.syncAll()
+        assertEquals(1, partial.attempted)
+        assertEquals(1, partial.succeeded)
+        assertTrue(partial.moreWork)
+        verify(f.session).requestOperations(listOf(SyncRangeWire("actor", "LIBRARY", 1, 1)), null)
+        verify(f.session).acknowledgeReceived(library, emptyList())
+        verify(f.localConfig).read("sync-maintenance:local:space")
+        verify(f.localConfig, never()).write(argThat { key == "sync.lane-policy:space" })
+        verifyNoInteractions(f.externalConfig, registry.feedScopedConfigReconciler)
+        verify(f.blobs, never()).listRetryableReferencedManifests(any(), any())
+        whenever(owners.installFence("space-a")).thenReturn(null)
+        whenever(f.session.getRemoteStateVector()).thenReturn(SyncStateVectorResponse(received))
+        val resumed = registry.syncAll()
+        assertEquals(1, resumed.succeeded)
+        assertFalse(resumed.moreWork)
+        verify(f.externalConfig).reconcile("space")
+        verify(registry.feedScopedConfigReconciler).reconcile("space")
+        verify(f.blobs).listRetryableReferencedManifests(eq("space"), any())
+    }
+
+    /** 复用真实准入、历史、协商和预检；在传输边界提供已协商的测试对端。 */
+    private suspend fun Fixture.registry(endpoint: SyncEndpointEntity, pausedLan: SyncEndpointEntity? = null): AndroidSyncEndpointRegistry {
+        val context = mock<Context>()
+        val preferences = mock<SharedPreferences>()
+        val endpoints = mock<SyncEndpointDao>()
+        val history = mock<SyncRunHistoryDao>()
+        val connections = mock<SyncOutboundConnections>()
+        whenever(context.getSharedPreferences(any(), any())).thenReturn(preferences)
+        whenever(preferences.getBoolean(any(), any())).thenReturn(pausedLan == null)
+        whenever(db.syncEndpointDao()).thenReturn(endpoints)
+        whenever(db.syncRunHistoryDao()).thenReturn(history)
+        whenever(endpoints.listEnabled()).thenReturn(listOfNotNull(pausedLan, endpoint))
+        whenever(endpoints.findEnabled(endpoint.endpointId)).thenReturn(endpoint)
+        whenever(connections.run<AndroidSyncSessionRunResult>(any(), any(), any())).doSuspendableAnswer {
+            it.getArgument<suspend (SyncEndpointSession) -> AndroidSyncSessionRunResult>(2).invoke(session)
+        }
+        return AndroidSyncEndpointRegistry(db, connections, context).also {
+            it.coordinator = coordinator
+            it.runHistoryRecovery = SyncRunHistoryRecovery(db)
+            it.snapshotOwners = snapshots.owners
+            it.feedScopedConfigReconciler = mock()
+        }
     }
 
     @Test fun wrongSpaceNegotiationDoesNotImportAuthorization(): Unit = runBlocking {
@@ -462,7 +638,10 @@ class AndroidSyncSessionCoordinatorTest {
             .thenReturn(SyncOperationPage(page))
         val after = SyncCoverageVector(received = current, applied = current, retained = current)
         whenever(f.remote.coverage("space")).thenReturn(SyncCoverageVector(), SyncCoverageVector(), after)
-        whenever(f.remote.ingest(eq(page), any())).thenReturn(SyncIngestResult(listOf("op", "op2"), emptyList(), emptyList(), after))
+        val accepted = page.map { it.operationId }
+        whenever(f.remote.ingest(eq(page), any())).thenReturn(SyncIngestResult(accepted, emptyList(), emptyList(), after))
+        // 真实接收会在返回 ACK 前提交 Inbox；当前夹具的接收边界已被替换，需提供同一批的持久状态。
+        whenever(f.inbox.admittedIds(accepted)).thenReturn(accepted)
         val result = f.coordinator.run("space", f.session)
         assertEquals(listOf("op", "op2"), result.pulledOperationIds)
         verify(f.session).requestOperations(listOf(SyncRangeWire("actor", "LIBRARY", 1L, 2L)), null)

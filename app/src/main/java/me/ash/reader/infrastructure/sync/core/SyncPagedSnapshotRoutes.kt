@@ -53,9 +53,19 @@ class SyncPagedSnapshotRoutes @Inject constructor(
         val source = SyncPagedSnapshotJournal.Source(request.space, request.segments[BUNDLE_SEGMENT], request.peer)
         if (request.method == "GET" && request.segments.size == PAGE_SEGMENTS) return exportPage(request)
         val stage = journal.requireSource(source)
-        val manifest = journal.manifest(source)
+        val manifest = json.decodeFromString<SyncPagedSnapshotManifest>(stage.manifestJson)
         validation.verifyAuthor(manifest)
         requirePolicy(manifest)
+        return handleStaged(request, stage, manifest)
+    }
+
+    /** 同一份验签后的接收清单用于取状态、收页及提交；异步提交不提前报告安装完成。 */
+    private suspend fun handleStaged(
+        request: Request,
+        stage: SyncPagedSnapshotJournal.Stage,
+        manifest: SyncPagedSnapshotManifest,
+    ): Response {
+        val action = request.segments.getOrNull(ACTION_SEGMENT)
         return when {
             request.method == "GET" && action == "status" -> Response(200, json.encodeToString(store.pageStatus(manifest)))
             request.method == "PUT" && request.segments.size == PAGE_SEGMENTS -> receivePage(request, manifest)
@@ -128,7 +138,8 @@ class SyncPagedSnapshotRoutes @Inject constructor(
         journal.save(stage.copy(state = "COMMITTING", updatedAt = now))
         val binding = checkNotNull(database.syncRuntimeDao().findBindingBySpace(stage.space))
         // 安装错误继续暴露；COMMITTING 和完整页均保留，下一次重入恢复 Reader/Chat 的真实 journal。
-        installer.install(SyncPagedSnapshotInstaller.Options(binding.localAccountId, manifest, now))
+        val source = SyncInstallSource(account = binding.localAccountId, peer = stage.peer, endpoint = null, paged = true, inbound = true)
+        installer.install(SyncPagedSnapshotInstaller.Options(accountId = binding.localAccountId, manifest = manifest, now = now, source = source))
         journal.save(stage.copy(state = "READY", updatedAt = System.currentTimeMillis()))
         return Response(200, "{\"accepted\":true}")
     }

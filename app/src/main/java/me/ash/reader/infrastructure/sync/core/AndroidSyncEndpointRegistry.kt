@@ -10,6 +10,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
 /** 前台、手动及 WorkManager 共用端点配置、准入和批次汇总。 */
@@ -53,9 +55,11 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     suspend fun list(): List<AndroidSyncEndpointConfig> =
         database.syncEndpointDao().listAll().map { it.toConfig() }
 
-    /** 设置页只显示绑定空间的端点，后台调度仍使用全库列表。 */
-    suspend fun listForSpace(syncSpaceId: String): List<AndroidSyncEndpointConfig> =
-        database.syncEndpointDao().listAll().filter { it.syncSpaceId == syncSpaceId }.map { it.toConfig() }
+    /** 账户、空间与传输类型在 Room 查询中限定，后台启停或变更端点时自动刷新。 */
+    internal fun observeCloudEndpoints(accountId: Int, space: String): Flow<List<AndroidSyncEndpointConfig>> =
+        database.syncEndpointDao().observeCloudEndpoints(accountId, space)
+            .distinctUntilChanged()
+            .map { rows -> rows.map { it.toConfig() } }
 
     suspend fun listRunHistory(syncSpaceId: String, limit: Int = 100): List<SyncRunHistoryEntity> {
         runHistoryRecovery.ensureRecovered()
@@ -79,6 +83,7 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         now: Long = System.currentTimeMillis(),
     ) = save(config, now, localAccountId)
 
+    /** 在同一事务分配 LAN 身份及校验设置端点归属，换址后再重置原连接游标。 */
     private suspend fun save(config: AndroidSyncEndpointConfig, now: Long, localAccountId: Int?) {
         require(config.syncSpaceId.isNotBlank()) { "syncSpaceId must not be blank" }
         val transport = config.transport.trim().ifBlank { "CLOUD" }.uppercase()
@@ -124,14 +129,14 @@ class AndroidSyncEndpointRegistry @Inject constructor(
             database.syncEndpointDao().delete(endpointId) > 0
         }
 
-    /** 仅允许设置页移除当前账户绑定空间中的端点及其游标。 */
-    suspend fun removeForAccount(endpointId: String, localAccountId: Int): Boolean =
+    /** 事务内复核页面原绑定；只有实际删除了该空间的云端点才清理对应游标。 */
+    internal suspend fun removeForAccount(endpointId: String, scope: AndroidSyncSettingsScope): Boolean =
         database.withTransaction {
-            val space = database.syncRuntimeDao().findBinding(localAccountId)?.syncSpaceId ?: return@withTransaction false
-            val endpoint = database.syncEndpointDao().listAll().firstOrNull { it.endpointId == endpointId }
-            if (endpoint?.syncSpaceId != space) return@withTransaction false
+            val space = requireNotNull(scope.syncSpaceId) { "No Sync Space is bound to the local account" }
+            if (database.syncRuntimeDao().findBinding(scope.localAccountId)?.syncSpaceId != space) return@withTransaction false
+            if (database.syncEndpointDao().deleteCloudEndpoint(endpointId, space) == 0) return@withTransaction false
             database.syncPeerCursorDao().deleteCursor(endpointId)
-            database.syncEndpointDao().delete(endpointId) > 0
+            true
         }
 
     /** 手动请求和可能携带新写入的 WorkManager 轮次必须取得自己的固定目标。 */
@@ -144,19 +149,28 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     suspend fun syncLan(): AndroidSyncRunSummary = syncMatching(Round(DEFAULT_OPERATIONS, {}, periodicLan = true))
 
     /** 一轮顺序遍历时同空间只捕获一次；不同调用之间不能共享旧的准备结果。 */
-    private class Round(
+    private inner class Round(
         val maxOperations: Int,
         val onProgress: suspend (SyncSessionProgress) -> Unit,
         val periodicLan: Boolean,
     ) {
-        val prepared = mutableMapOf<String, Result<Unit>>()
+        private val prepared = mutableMapOf<String, Result<Unit>>()
+        private val configDeferred = mutableMapOf<String, Boolean>()
+
+        /** 同轮准备和后续日志使用同一决定；解除围栏后下一轮重新读取，不修改本机政策。 */
+        fun deferSharedConfig(space: String): Boolean =
+            configDeferred.getOrPut(space) { snapshotOwners.hasOtherFence(space) }
+
+        /** 围栏解除前不能缓存失败；同一轮后续端点只复用真正执行过的准备。 */
+        suspend fun prepare(space: String) {
+            prepared.getOrPut(space) { prepareSpace(space, deferSharedConfig(space)) }.getOrThrow()
+        }
     }
 
     /** 恢复先于新历史；逐端点汇总，避免保留所有会话的操作 ID 列表。 */
     private suspend fun syncMatching(round: Round): AndroidSyncRunSummary {
         runHistoryRecovery.ensureRecovered()
         val endpoints = selectedTargets(round)
-        maintainOfflineSpaces(endpoints.map { it.endpoint.syncSpaceId }.toSet())
         val failed = mutableListOf<String>()
         var moreWork = false
         var pending = false
@@ -166,6 +180,8 @@ class AndroidSyncEndpointRegistry @Inject constructor(
             moreWork = moreWork || result?.status == "MORE_WORK"
             pending = pending || result?.maintenanceStatus == "AUTH_STABILITY_PENDING"
         }
+        // 先让本轮可连接的空间恢复未完成安装。
+        maintainOfflineSpaces(endpoints.map { it.endpoint.syncSpaceId }.toSet())
         if (endpoints.isNotEmpty()) database.syncRunHistoryDao().pruneKeepingNewest(HISTORY_RETENTION)
         return AndroidSyncRunSummary(
             attempted = endpoints.size,
@@ -194,7 +210,10 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         val spaces = sql.query("SELECT syncSpaceId FROM sync_local_space_binding", emptyArray()).use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
-        for (space in spaces - scheduled) coordinator.maintainLocal(space)
+        // 仅暂停仍受安装围栏保护的空间，不能因离线账户未恢复而冻结其他账户的维护。
+        for (space in spaces - scheduled) {
+            if (snapshotOwners.installFence(space) == null) coordinator.maintainLocal(space)
+        }
     }
 
     /** 获准执行后才读取当前端点、准备空间、建连；终态和释放都在同一准入区间。 */
@@ -212,7 +231,9 @@ class AndroidSyncEndpointRegistry @Inject constructor(
                 "Sync Device Identity is not initialized"
             }
             target.lan?.checkCurrent()
-            round.prepared.getOrPut(current.syncSpaceId) { prepareSpace(current.syncSpaceId) }.getOrThrow()
+            // 正常入组须在建连前捕获本地基线；中断的安装则必须先由原连接接管。
+            val fenced = snapshotOwners.installFence(current.syncSpaceId) != null
+            if (!fenced) round.prepare(current.syncSpaceId)
             journal.connecting()
             // 长时间捕获期间可能换址或停用；不把变更后的配置结果发布给原配置等待者。
             check(database.syncEndpointDao().findEnabled(current.endpointId)?.connectionConfig() == target.key.config) {
@@ -227,6 +248,8 @@ class AndroidSyncEndpointRegistry @Inject constructor(
                         maxOperations = round.maxOperations,
                         endpointId = current.endpointId,
                         automaticMaintenance = true,
+                        prepareAfterRecovery = if (fenced) round::prepare else null,
+                        sharedConfigDeferred = round.deferSharedConfig(current.syncSpaceId),
                         onProgress = { journal.report(it, round.onProgress) },
                     ),
                 )
@@ -248,7 +271,7 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     }
 
     /** 不发送旧空间 Operation；全域固定视图捕获后才允许目标空间反熵。 */
-    private suspend fun prepareSpace(space: String): Result<Unit> = try {
+    private suspend fun prepareSpace(space: String, sharedConfigDeferred: Boolean): Result<Unit> = try {
         coordinator.maintainLocal(space)
         val binding = database.syncRuntimeDao().findBindingBySpace(space)
         if (binding?.genesisSessionId?.startsWith("join-") == true) {
@@ -256,7 +279,8 @@ class AndroidSyncEndpointRegistry @Inject constructor(
                 SyncGenesisSnapshotService.PagedRunOptions(binding.localAccountId, space, binding.genesisSessionId),
             )
         }
-        feedScopedConfigReconciler.reconcile(space)
+        // Feed 孤儿清理会读写共享规则；其他空间的安装未完成时，留到下一轮连同外部 CONFIG 对账。
+        if (!sharedConfigDeferred) feedScopedConfigReconciler.reconcile(space)
         Result.success(Unit)
     } catch (failure: Exception) {
         // 同空间端点共享本轮准备失败的原始原因，但取消必须终止整轮。

@@ -10,6 +10,14 @@ internal class SyncSessionTail(
     // 已有待激活回执时，未见的 Genesis 留给下一轮按当时的签名视图判断。
     private var observationPending = false
 
+    /** 正文结束后对端前缀可能又推进；未收口时保留持久交付承诺，下一轮仍按原端点追尾。 */
+    suspend fun canFinishDelivery(view: SyncRemoteWindow, progress: SyncSessionProgressLog): Boolean {
+        if (progress.moreWork) return false
+        if (inbox.tailProblem(peer, view) == null) return true
+        progress.deferRemainder()
+        return false
+    }
+
     /** 其他业务处理前先恢复上轮投影断点。 */
     suspend fun resume(capture: SyncLocalCapture) {
         installed = snapshots.resume(peer, capture)

@@ -25,7 +25,7 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     private val persistence = SyncSnapshotRecordPersistence(SyncSnapshotRecordPersistence.Dependencies(
         database = database, sources = sources, readRecord = ::readRecordJson, derived = derived))
     private val validation = SyncSnapshotValidationCache(database)
-    internal val lifecycle = SyncSnapshotLifecycle(database)
+    internal val lifecycle = SyncSnapshotLifecycle(database, validation)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     init { SyncPagedSnapshotIndexes.create(database) }
     data class State(val manifestJson: String, val state: String, val syncSpaceId: String)
@@ -65,6 +65,7 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     fun beginReceive(manifest: SyncPagedSnapshotManifest, now: Long) {
         val encoded = canonicalManifest(manifest)
         find(manifest.snapshotBundleId)?.let {
+            check(it.state != "RETIRING") { "SNAPSHOT_JOB_BUSY: Snapshot is being retired" }
             require(it.manifestJson == encoded) { "SNAPSHOT_CONFLICT: Snapshot ID names another manifest" }
             return
         }
@@ -74,9 +75,15 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
 
     /** 页面必须符合固定清单摘要，重复传输不能改变已持久化页面。 */
     fun receivePage(manifest: SyncPagedSnapshotManifest, page: SyncSnapshotBytePage) {
-        require(find(manifest.snapshotBundleId)?.manifestJson == canonicalManifest(manifest)) { "SNAPSHOT_CONFLICT: page has no staged manifest" }
-        writePage(SyncSnapshotPageWrite(manifest.snapshotBundleId, page.replicationLaneId, page.pageIndex,
-            SyncPagedSnapshotWire.verifyPage(manifest, page)))
+        val stored = find(manifest.snapshotBundleId)
+        require(stored?.manifestJson == canonicalManifest(manifest)) { "SNAPSHOT_CONFLICT: page has no staged manifest" }
+        val bytes = SyncPagedSnapshotWire.verifyPage(manifest, page)
+        if (stored.state == "VERIFIED") {
+            // READY 重放也验证实际字节；完整页不重写，确有缺页才为补齐内容预约。
+            if (hasVerifiedPage(manifest, page.replicationLaneId, page.pageIndex)) return
+            lifecycle.budget.reserve(manifest.snapshotBundleId, bytes.size.toLong())
+        }
+        writePage(SyncSnapshotPageWrite(manifest.snapshotBundleId, page.replicationLaneId, page.pageIndex, bytes))
     }
 
     /** 捕获和接收共用页面落盘边界，已有页只允许相同字节摘要。 */
@@ -112,10 +119,15 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     /** 派生批次先完整落盘，再验证并发布；INDEXING 从不具备业务安装权限。 */
     fun verifyAndPublish(manifest: SyncPagedSnapshotManifest, now: Long) {
         if (reusable(manifest)) return
-        if (find(manifest.snapshotBundleId)?.state != "VERIFIED" || !validation.indexed(manifest.snapshotBundleId, manifest.rootHash)) {
+        val bundle = manifest.snapshotBundleId
+        val verified = find(bundle)?.state == "VERIFIED"
+        val recheck = verified && !lifecycle.hasUnreleasedWork(bundle)
+        if (!verified || !validation.indexed(bundle, manifest.rootHash)) {
             indexReceived(manifest)
         }
         publish(manifest, now)
+        // 已交付根重启后仍要复核字节，但复验不新开接收或安装义务。
+        if (recheck) lifecycle.finishDownload(bundle)
     }
 
     /** 私有合并保留同 token 的真实来源；冲突承诺仍拒绝。 */
@@ -233,17 +245,31 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
             if (it.moveToFirst()) Triple(it.getLong(0), it.getString(1), it.getString(2)) else null
         }?.let { State(SyncPagedSnapshotText.read(database, SyncPagedSnapshotText.Source.MANIFEST, it.first), it.second, it.third) }
 
+    /** 恢复只信任同空间的完整固定清单；签名和当前授权仍由安装器或合并器重新验证。 */
+    internal fun verifiedInput(space: String, bundle: String): SyncPagedSnapshotManifest {
+        val row = checkNotNull(find(bundle)) { "REBASE_UNSAFE: fixed Snapshot input is missing" }
+        check(row.state == "VERIFIED" && row.syncSpaceId == space) {
+            "SNAPSHOT_JOB_CONFLICT: fixed Snapshot input is not verified in this space"
+        }
+        val manifest = json.decodeFromString<SyncPagedSnapshotManifest>(row.manifestJson)
+        check(manifest.snapshotBundleId == bundle && manifest.syncSpaceId == space &&
+            SyncPagedSnapshotWire.rootHash(manifest) == manifest.rootHash) {
+            "SNAPSHOT_JOB_CONFLICT: fixed Snapshot identity or root changed"
+        }
+        return manifest
+    }
+
     /** Fence-only 安装崩溃时没有 Reader journal，只能按已验证的原 root 恢复。 */
     fun findVerifiedByRoot(space: String, rootHash: String): SyncPagedSnapshotManifest? {
         val bundles = database.rawQuery(
             "SELECT snapshot_bundle_id FROM sync_paged_snapshot WHERE sync_space_id=? AND state='VERIFIED'", arrayOf(space),
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
-        val matches = bundles.mapNotNull { bundle -> find(bundle)?.let { state ->
-            if (state.syncSpaceId != space || state.state != "VERIFIED") return@let null
-            json.decodeFromString<SyncPagedSnapshotManifest>(state.manifestJson).takeIf { it.rootHash == rootHash }
-        } }
-        check(matches.size <= 1) { "SNAPSHOT_JOB_CONFLICT: install root maps to multiple local bundles" }
-        return matches.singleOrNull()
+        for (bundle in bundles) {
+            val row = find(bundle) ?: continue
+            val manifest = json.decodeFromString<SyncPagedSnapshotManifest>(row.manifestJson)
+            if (manifest.rootHash == rootHash) return verifiedInput(space, bundle)
+        }
+        return null
     }
 
     /** 私有索引的首次创建时间固定输出承诺，恢复不随本轮 now 重新生成 root。 */

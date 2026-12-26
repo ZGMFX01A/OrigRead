@@ -10,6 +10,7 @@ import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import java.util.concurrent.ConcurrentHashMap
 
 /** capture/merge/install 共用持久空间所有权，嵌套步骤继承当前真实执行器，不另开写入者。 */
@@ -19,8 +20,9 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     private val current = SyncSnapshotAccess.ownedSpace
     // 本机维护与远端提交走同一条按空间排队的入口，等待时不持有 SQLite 或业务锁。
     private val admissions = SyncPeerSessions()
-    private val executors = ConcurrentHashMap<String, Job>()
-    data class Input(val space: String, val identity: String, val phase: String)
+    private data class Executor(val generation: Long, val job: Job)
+    private val executors = ConcurrentHashMap<String, Executor>()
+    data class Input(val space: String, val identity: String, val phase: String, val expected: Record? = null)
     data class Record(val space: String, val identity: String, val phase: String, val generation: Long, val state: String)
     data class InstallFence(val accountId: Int, val rootHash: String, val scope: String, val generation: Long)
 
@@ -31,21 +33,17 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
         if (cursor.moveToFirst()) Record(space, cursor.getString(0), cursor.getString(1), cursor.getLong(2), cursor.getString(3)) else null
     }
 
-    /** GC 也要看见控制库中的暂停 owner，避免分页库单独回收其原始输入。 */
-    fun pending(): List<Record> = database.rawQuery(
-        "SELECT space,identity,phase,generation,state FROM snapshot_space_owner WHERE state<>'COMPLETED'", null,
-    ).use { cursor ->
-        buildList {
-            while (cursor.moveToNext()) add(Record(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3), cursor.getString(4)))
-        }
-    }
-
     /** 安装 fence 早于 Reader STARTED journal 写入，崩溃后必须保留可恢复的原根。 */
     fun installFence(space: String): InstallFence? = database.rawQuery(
         "SELECT account,root,scope,generation FROM snapshot_install_fence WHERE space=?", arrayOf(space),
     ).use { cursor ->
         if (cursor.moveToFirst()) InstallFence(cursor.getInt(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3)) else null
     }
+
+    /** 其他账户尚未完成的安装会保护全局配置，不能据此冻结本空间独立的日志传输。 */
+    internal fun hasOtherFence(space: String): Boolean = database.rawQuery(
+        "SELECT 1 FROM snapshot_install_fence WHERE space<>? LIMIT 1", arrayOf(space),
+    ).use { it.moveToFirst() }
 
     init {
         database.execSQL("UPDATE snapshot_space_owner SET state='PAUSED' WHERE state IN ('RUNNING','CANCELLING')")
@@ -54,7 +52,8 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     /** 异步调用者返回或取消不能提前释放拥有权；finally 等事务及子工作实际退出。 */
     suspend fun <T> run(input: Input, action: suspend () -> T): T {
         if (current.get() == input.space) return action()
-        return admissions.run(input.space) { execute(input, action) }
+        // 每一代使用独立的协程 Job；上一代迟到的取消不能传递给复用同一会话的下一次安装。
+        return admissions.run(input.space) { coroutineScope { execute(input, action) } }
     }
 
     /** 与已排队的安装共享准入顺序，仅读取发布结果或提交尾部状态，不占用作业代次和安装权限。 */
@@ -64,7 +63,8 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     /** 真正取得执行权后再检查持久恢复身份，上一代写完终态才会唤醒下一位。 */
     private suspend fun <T> execute(input: Input, action: suspend () -> T): T {
         val generation = claim(input)
-        executors[input.space] = checkNotNull(currentCoroutineContext()[Job]) { "SNAPSHOT_JOB_OWNER_MISSING" }
+        val job = checkNotNull(currentCoroutineContext()[Job]) { "SNAPSHOT_JOB_OWNER_MISSING" }
+        executors[input.space] = Executor(generation, job)
         var state = "COMPLETED"
         try {
             val digest = SyncOperationCanonicalizer.sha256Hex(input.identity)
@@ -93,14 +93,25 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     private fun claim(input: Input): Long {
         database.beginTransaction()
         try {
-            val previous = database.rawQuery("SELECT identity,generation,state FROM snapshot_space_owner WHERE space=?", arrayOf(input.space)).use {
-                if (!it.moveToFirst()) null else Triple(it.getString(0), it.getLong(1), it.getString(2))
+            val previous = current(input.space)
+            check(input.expected == null || input.expected == previous) {
+                "SNAPSHOT_JOB_CONFLICT: another installation has superseded the selected recovery"
             }
-            check(previous?.third !in setOf("RUNNING", "CANCELLING")) { "SNAPSHOT_JOB_BUSY: Space has a live capture/merge/install executor" }
-            check(previous == null || previous.third == "COMPLETED" || previous.first == input.identity) {
+            check(previous?.state !in setOf("RUNNING", "CANCELLING")) { "SNAPSHOT_JOB_BUSY: Space has a live capture/merge/install executor" }
+            check(previous == null || previous.state == "COMPLETED" || previous.identity == input.identity) {
                 "SNAPSHOT_JOB_CONFLICT: resume the original fixed input before replacing the Space job"
             }
-            val generation = (previous?.second ?: 0L) + 1L
+            if (previous != null && previous.state != "COMPLETED" && previous.phase.startsWith("INSTALL:")) {
+                check(previous.phase == input.phase) { "SNAPSHOT_JOB_CONFLICT: original installation source changed" }
+            }
+            val generation = (previous?.generation ?: 0L) + 1L
+            // 同一安装重领后可能在进入 installer 前再次被取消，fence 和 owner 必须同时换代。
+            installFence(input.space)?.let { fence ->
+                check(input.identity == "install:${fence.rootHash}:${fence.scope}" && previous?.generation == fence.generation) {
+                    "SNAPSHOT_JOB_CONFLICT: install fence does not belong to the previous owner"
+                }
+                database.execSQL("UPDATE snapshot_install_fence SET generation=? WHERE space=?", arrayOf(generation, input.space))
+            }
             database.execSQL("INSERT OR REPLACE INTO snapshot_space_owner VALUES(?,?,?,?,'RUNNING')",
                 arrayOf(input.space, input.identity, input.phase, generation))
             database.setTransactionSuccessful()
@@ -114,8 +125,20 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     /** 显式暂停通知真正拥有者；等待者退出与取消请求都不立即释放空间。 */
     fun requestCancel(space: String) {
         val executor = executors[space] ?: return
-        database.execSQL("UPDATE snapshot_space_owner SET state='CANCELLING',phase='CANCEL_REQUESTED' WHERE space=? AND state='RUNNING'", arrayOf(space))
-        executor.cancel(CancellationException("Snapshot paused by user"))
+        // 迟到的请求只能通知自己读到的那一代；暂停后仍须按原业务阶段恢复。
+        if (markCancelling(space, executor.generation)) {
+            executor.job.cancel(CancellationException("Snapshot paused by user"))
+        }
+    }
+
+    /** SQL 同时约束代次和运行态，避免取消已退出作业或误伤下一代。 */
+    internal fun markCancelling(space: String, generation: Long): Boolean {
+        val sql = "UPDATE snapshot_space_owner SET state='CANCELLING' WHERE space=? AND generation=? AND state='RUNNING'"
+        return database.compileStatement(sql).use {
+            it.bindString(1, space)
+            it.bindLong(2, generation)
+            it.executeUpdateDelete() == 1
+        }
     }
 
     /** 开始破坏性安装之前持久化围栏，重试只能使用相同 root 与 scope。 */
@@ -124,8 +147,10 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
         val scope = manifest.lanes.map { it.replicationLaneId }.sorted().joinToString(",")
         val generation = database.rawQuery("SELECT generation FROM snapshot_space_owner WHERE space=? AND state='RUNNING'", arrayOf(manifest.syncSpaceId))
             .use { check(it.moveToFirst()); it.getLong(0) }
-        database.rawQuery("SELECT root,scope FROM snapshot_install_fence WHERE space=?", arrayOf(manifest.syncSpaceId)).use {
-            check(!it.moveToFirst() || (it.getString(0) == manifest.rootHash && it.getString(1) == scope)) { "SNAPSHOT_JOB_CONFLICT: unfinished install fence differs" }
+        installFence(manifest.syncSpaceId)?.let { previous ->
+            check(previous.accountId == account && previous.rootHash == manifest.rootHash && previous.scope == scope) {
+                "SNAPSHOT_JOB_CONFLICT: unfinished install fence differs"
+            }
         }
         database.execSQL("INSERT OR REPLACE INTO snapshot_install_fence VALUES(?,?,?,?,?)",
             arrayOf(manifest.syncSpaceId, account, manifest.rootHash, scope, generation))

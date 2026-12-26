@@ -94,6 +94,8 @@ internal class SyncLogPull(
             if (reply is SyncPullCursor.Reply.Page) {
                 receive(reply.page, ranges, before)
             } else {
+                // 共享配置尚受保护时保留原游标和原根，不能用临时日志域发起新基线。
+                if (peer.options.sharedConfigDeferred) return
                 input.cursor.rewind()
                 // 仅在明确更换历史后替换固定目标，普通日志页不能让本轮追逐移动中的头。
                 target = recover(reply == SyncPullCursor.Reply.Baseline)

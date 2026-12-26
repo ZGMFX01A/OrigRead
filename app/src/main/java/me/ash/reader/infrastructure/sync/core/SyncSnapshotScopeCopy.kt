@@ -27,6 +27,7 @@ internal class SyncSnapshotScopeCopy(private val store: SyncPagedSnapshotStore) 
             require(existing.manifestJson == SyncOperationCanonicalizer.canonicalJson(json.encodeToString(manifest))) {
                 "SNAPSHOT_CONFLICT: scope ID names another manifest"
             }
+            store.lifecycle.finishCopy(target, input.sourceBundleId)
             return
         }
         check(store.find(input.sourceBundleId)?.state == "VERIFIED") { "SNAPSHOT_CORRUPTED: scope source is not verified" }
@@ -40,6 +41,7 @@ internal class SyncSnapshotScopeCopy(private val store: SyncPagedSnapshotStore) 
             copyRecords(scope)
         }
         store.publish(manifest, input.now)
+        store.lifecycle.finishCopy(target, input.sourceBundleId)
     }
 
     /** 原始页面与完整页边界同事务提交，不将半页作为续传断点。 */

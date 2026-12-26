@@ -14,6 +14,7 @@ internal class SyncLegacyBaselineRecovery(
         val staging: SyncStreamStaging,
         val blobs: SyncSnapshotBlobs,
         val progress: SyncSessionProgressLog,
+        val admission: SyncSnapshotInstallJournal.Admission,
     )
 
     /** 按协商能力读取对应格式；没有远端目标时直接走本机历史补齐。 */
@@ -37,7 +38,9 @@ internal class SyncLegacyBaselineRecovery(
         input.progress.report("SYNCING_SNAPSHOT")
         val result = try {
             val loader = input.staging.stage(manifest, lanes)
-            input.installer.installStream(peer.account, manifest, author, loader, peer.now, lanes)
+            SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), input.admission) {
+                input.installer.installStream(peer.account, manifest, author, loader, peer.now, lanes)
+            }
         } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
             // 不能用移动中的新远端头替代已经暂存的目标。
             val target = peer.session.getLatestSnapshot(manifest.snapshotClass, lanes.toList())
@@ -65,7 +68,9 @@ internal class SyncLegacyBaselineRecovery(
             for (shard in snapshot.shards) {
                 if (shard.replicationLaneId in lanes) input.blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard))
             }
-            input.installer.installWire(peer.account, snapshot, author, peer.now, lanes)
+            SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), input.admission) {
+                input.installer.installWire(peer.account, snapshot, author, peer.now, lanes)
+            }
         } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
             // 旧协议只发布本地恢复视图，未发生本机安装，不产生待激活 ID。
             publication.recover(lanes, snapshot)

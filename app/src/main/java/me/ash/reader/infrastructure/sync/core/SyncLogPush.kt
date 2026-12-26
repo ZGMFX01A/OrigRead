@@ -17,11 +17,11 @@ class SyncLocalCapture @Inject constructor(
         return reader + extension + signed > 0
     }
 
-    /** 旧格式安装覆盖投影前必须保全尚未捕获的全部本机修改。 */
-    internal suspend fun preserve(peer: SyncSessionPeer) {
-        while (builder.buildPending(peer.space, peer.limit, peer.now) > 0) { /* 捕获主库 */ }
-        while (business.buildExtensionPendingOperations(peer.space, peer.limit, peer.now) > 0) { /* 捕获扩展库 */ }
-        while (signer.signPending(peer.space, peer.limit, peer.now) > 0) { /* 签名完整尾部 */ }
+    /** 覆盖投影前完整构建并签名 Reader 和扩展库的草稿，主动与被动安装共用此流水线。 */
+    internal suspend fun preserve(space: String, limit: Int, now: Long) {
+        while (builder.buildPending(space, limit, now) > 0) { /* 捕获主库 */ }
+        while (business.buildExtensionPendingOperations(space, limit, now) > 0) { /* 捕获扩展库 */ }
+        while (signer.signPending(space, limit, now) > 0) { /* 签名完整尾部 */ }
     }
 }
 

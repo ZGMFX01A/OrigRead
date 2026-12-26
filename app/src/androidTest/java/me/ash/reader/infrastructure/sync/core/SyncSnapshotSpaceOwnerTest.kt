@@ -2,13 +2,17 @@ package me.ash.reader.infrastructure.sync.core
 
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 固定并发交错：本机维护未结束时，远端安装应排队而不是永久失败。 */
@@ -59,5 +63,220 @@ class SyncSnapshotSpaceOwnerTest {
         active.await()
         next.await()
         assertEquals(listOf("capture", "independent", "nested", "install"), events)
+    }
+
+    /** STARTED journal 尚未写入时，持久 fence 仍绑定原 root，并阻止另一 capture 覆盖 owner。 */
+    @Test fun fenceWithoutStartedJournalKeepsOriginalOwner() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val owner = SyncSnapshotSpaceOwner(context)
+        val space = UUID.randomUUID().toString()
+        val manifest = manifest(space)
+        val install = SyncSnapshotSpaceOwner.Input(space, "install:${manifest.rootHash}:AUTH,CORE_META", "INSTALL")
+        val stopped = runCatching {
+            owner.run(install) {
+                owner.fence(ACCOUNT_ID, manifest)
+                throw CancellationException("stop after fence")
+            }
+        }.exceptionOrNull()
+        assertTrue(stopped is CancellationException)
+        assertEquals(manifest.rootHash, owner.installFence(space)?.rootHash)
+
+        val restarted = SyncSnapshotSpaceOwner(context)
+        assertEquals(install.identity, restarted.current(space)?.identity)
+        val replacement = runCatching {
+            restarted.run(SyncSnapshotSpaceOwner.Input(space, "capture:new-root", "CAPTURE")) { error("capture ran") }
+        }.exceptionOrNull()
+        assertTrue(replacement?.message.orEmpty().startsWith("SNAPSHOT_JOB_CONFLICT"))
+
+        val oldGeneration = checkNotNull(restarted.installFence(space)).generation
+        restarted.run(install) {
+            assertEquals(oldGeneration + 1L, restarted.installFence(space)?.generation)
+            val refused = runCatching { restarted.fence(ACCOUNT_ID + 1, manifest) }.exceptionOrNull()
+            assertTrue(refused?.message.orEmpty().startsWith("SNAPSHOT_JOB_CONFLICT"))
+            restarted.fence(ACCOUNT_ID, manifest)
+            restarted.releaseFence(manifest)
+        }
+        assertEquals(null, restarted.installFence(space))
+    }
+
+    /** 验证真实页库的接收预算、暂停输入和保留期；测试事务回滚所有临时页面。 */
+    @Test fun consumedDownloadsAndPausedMergeInputsHaveDifferentLifetimes() = withPageStore { store, space ->
+        val roots = List(MORE_THAN_PEER_LIMIT) { index ->
+            val root = published(store, space, index.toLong() + NOW)
+            store.lifecycle.reserve(root, space, NOW)
+            store.lifecycle.finishDownload(root.snapshotBundleId)
+            assertFalse(store.lifecycle.hasUnreleasedWork(root.snapshotBundleId))
+            root.snapshotBundleId
+        }
+        val job = "merge:$space"
+        val original = roots.take(MERGE_INPUTS).toSet()
+        store.lifecycle.protectInputs(job, original)
+        val changed = runCatching { store.lifecycle.protectInputs(job, setOf(roots.last())) }.exceptionOrNull()
+        assertTrue(changed?.message.orEmpty().startsWith("SNAPSHOT_JOB_CONFLICT"))
+        assertEquals(0, store.lifecycle.collect(space, roots.size.toLong(), emptySet()))
+        val protected = setOf(roots.last())
+        assertEquals(roots.size - original.size - protected.size, store.lifecycle.collect(space, Long.MAX_VALUE, protected))
+        for (bundle in original) assertEquals("VERIFIED", store.find(bundle)?.state)
+        store.lifecycle.completed(job)
+        assertEquals(original.size, store.lifecycle.collect(space, Long.MAX_VALUE, protected))
+        for (bundle in original) assertEquals(null, store.find(bundle))
+        assertTrue(store.hasVerifiedPage(store.verifiedInput(space, roots.last()), "CORE_META", 0))
+    }
+
+    /** 断线不手工结清下载；下一份签名头取代旧头，只有实际的暂停输入继续占用原预约。 */
+    @Test fun seventeenInterruptedHeadsDoNotExhaustPeerSlots() = withPageStore { store, space ->
+        val paused = published(store, space, NOW)
+        store.lifecycle.reserve(paused, paused.authorDeviceId, NOW)
+        store.lifecycle.protectInputs("merge:$space", setOf(paused.snapshotBundleId))
+        var previous: String? = null
+        repeat(MORE_THAN_PEER_LIMIT) { index ->
+            val id = "interrupted:$space:$index"
+            val unsigned = paused.copy(snapshotBundleId = id)
+            val current = unsigned.copy(rootHash = SyncPagedSnapshotWire.rootHash(unsigned))
+            store.lifecycle.supersedeDownloads(current, emptySet())
+            previous?.let { assertFalse(store.lifecycle.hasUnreleasedWork(it)) }
+            store.beginReceive(current, NOW)
+            store.lifecycle.reserve(current, current.authorDeviceId, NOW)
+            // 已经写下一页，随后连接断开；没有 READY 和安装回执。
+            val bytes = store.readPage(paused.snapshotBundleId, "CORE_META", 0)
+            store.writePage(SyncSnapshotPageWrite(id, "CORE_META", 0, bytes))
+            previous = id
+        }
+        assertTrue(store.lifecycle.hasUnreleasedWork(paused.snapshotBundleId))
+        assertTrue(store.lifecycle.hasUnreleasedWork(checkNotNull(previous)))
+    }
+
+    /** 已验签根的后继在保留期内丢了一页，旧索引回执不能授权回收唯一完整根。 */
+    @Test fun staleVerifiedSuccessorCannotRetireOldPages() = withPageStore { store, space ->
+        val older = published(store, space, NOW)
+        val newer = published(store, space, NOW + 1L)
+        store.lifecycle.completed(older.snapshotBundleId)
+        store.lifecycle.completed(newer.snapshotBundleId)
+        store.database.delete("sync_paged_snapshot_page", "snapshot_bundle_id=? AND replication_lane_id=?",
+            arrayOf(newer.snapshotBundleId, "CORE_META"))
+        assertEquals(0, store.lifecycle.collect(space, Long.MAX_VALUE, emptySet()))
+        assertTrue(store.hasVerifiedPage(older, "CORE_META", 0))
+    }
+
+    /** 原子代次检查同时防止等待期间新安装被替换，以及迟到的取消误伤新执行器。 */
+    @Test fun staleSelectionAndCancelCannotTouchNewGeneration() = runBlocking {
+        val owner = SyncSnapshotSpaceOwner(InstrumentationRegistry.getInstrumentation().targetContext)
+        val space = UUID.randomUUID().toString()
+        val old = SyncSnapshotSpaceOwner.Input(space, "install:old:AUTH", "INSTALL")
+        owner.run(old) { Unit }
+        val selected = checkNotNull(owner.current(space))
+        owner.run(old.copy(identity = "install:new:AUTH")) {
+            assertFalse(owner.markCancelling(space, selected.generation))
+            assertEquals("RUNNING", owner.current(space)?.state)
+        }
+        val failure = runCatching { owner.run(old.copy(expected = selected)) { error("stale install executed") } }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().startsWith("SNAPSHOT_JOB_CONFLICT"))
+        assertEquals("install:new:AUTH", owner.current(space)?.identity)
+    }
+
+    /** 已安装的重复 MANIFEST 不再消耗 staging 名额，变更传输来源仍须拒绝。 */
+    @Test fun readyReplayRetainsReceiptWithoutReservingAgain() = withPageStore { store, space ->
+        val journal = SyncPagedSnapshotJournal(store)
+        val manifest = published(store, space, NOW)
+        val input = SyncPagedSnapshotJournal.Receive(manifest, space, NOW)
+        val stage = journal.begin(input)
+        store.lifecycle.finishDownload(stage.bundleId)
+        assertTrue(store.lifecycle.hasUnreleasedWork(stage.bundleId))
+        store.lifecycle.completed(stage.bundleId)
+        journal.save(stage.copy(state = "READY"))
+        assertEquals("READY", journal.begin(input).state)
+        assertFalse(store.lifecycle.hasUnreleasedWork(stage.bundleId))
+        val rejected = runCatching { journal.begin(input.copy(peer = "other")) }.exceptionOrNull()
+        assertTrue(rejected?.message.orEmpty().startsWith("SNAPSHOT_CONFLICT"))
+    }
+
+    /** 模拟 fence 后进程中断，恢复必须同时完成空间 owner、原接收 journal 和 jobs=v1 回执。 */
+    @Test fun pausedInboundJobFinishesOriginalCommit() = withPageStore { store, space ->
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val owner = SyncSnapshotSpaceOwner(context)
+        val jobs = SyncSnapshotJobs(context).also { it.spaceOwners = owner }
+        val manifest = published(store, space, NOW)
+        val id = manifest.snapshotBundleId
+        val journal = SyncPagedSnapshotJournal(store)
+        val stage = journal.begin(SyncPagedSnapshotJournal.Receive(manifest, space, NOW)).copy(state = "COMMITTING")
+        journal.save(stage)
+        val scope = "AUTH,CORE_META"
+        val input = SyncSnapshotSpaceOwner.Input(space, "install:${manifest.rootHash}:$scope", "VERIFY_AND_INSTALL")
+        runBlocking {
+            val stopped = runCatching {
+                owner.run(input) {
+                    owner.fence(ACCOUNT_ID, manifest)
+                    throw CancellationException("stop after fence")
+                }
+            }.exceptionOrNull()
+            assertTrue(stopped is CancellationException)
+            SyncSnapshotJobsDatabase(context).use { control ->
+                control.writableDatabase.execSQL(
+                    "INSERT INTO snapshot_job VALUES(?,?,?,?,?,?,?,'PAUSED','PROCESS_RESTARTED',NULL,?)",
+                    arrayOf(space, space, id, manifest.rootHash, scope, SyncSnapshotJobs.PIPELINE_VERSION, 1L, NOW),
+                )
+                try {
+                    jobs.resume(SyncSnapshotJobInput(space, space, manifest), checkNotNull(owner.current(space))) {
+                        owner.fence(ACCOUNT_ID, manifest)
+                        owner.releaseFence(manifest)
+                        journal.save(stage.copy(state = "READY"))
+                    }
+                    assertEquals("COMPLETED", owner.current(space)?.state)
+                    assertEquals("COMPLETED", jobs.status(space, space, id).state)
+                    assertEquals("READY", journal.find(id)?.state)
+                } finally {
+                    control.writableDatabase.delete("snapshot_job", "space=?", arrayOf(space))
+                }
+            }
+        }
+    }
+
+    /** 在真实专用 SQLite 上按隔离空间写入，不改动 Reader 或保留测试数据。 */
+    private fun withPageStore(check: (SyncPagedSnapshotStore, String) -> Unit) {
+        val store = SyncPagedSnapshotStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        store.database.beginTransaction()
+        try {
+            check(store, UUID.randomUUID().toString())
+        } finally {
+            store.database.endTransaction()
+            store.database.close()
+        }
+    }
+
+    /** 由正式页写入器生成相同 Genesis、不同固定根的真实索引和字节页。 */
+    private fun published(store: SyncPagedSnapshotStore, space: String, now: Long): SyncPagedSnapshotManifest {
+        val id = "bundle:$space:$now"
+        store.beginCapture(SyncPagedSnapshotStore.Capture(id, space, now))
+        val writer = SyncSnapshotPageWriter(SyncSnapshotPageWriter.Options(id, store))
+        writer.append("CORE_META", "GENESIS", buildJsonObject { put("genesisBaselineId", space) })
+        val lanes = writer.finish(mapOf("CORE_META" to "{}", "AUTH" to "{}"))
+        val unsigned = manifest(space).copy(snapshotBundleId = id, lanes = lanes, capturedAt = now)
+        val rooted = unsigned.copy(rootHash = SyncPagedSnapshotWire.rootHash(unsigned))
+        store.publish(rooted, now)
+        return rooted
+    }
+
+    /** 验证控制库的固定身份，域顺序刻意与 owner 文本不同。 */
+    private fun manifest(space: String) = SyncPagedSnapshotManifest(
+        formatVersion = PAGED_SNAPSHOT_FORMAT, snapshotBundleId = "bundle:$space", sourceSnapshotBundleId = "source:$space",
+        syncSpaceId = space, snapshotClass = "WORKING", genesisBaselineId = "genesis", crossDbCutId = "cut",
+        policyHash = "policy", capturedAt = NOW, lanes = listOf(
+            SyncSnapshotLanePages("CORE_META", "{}", emptyList(), EMPTY_RECORDS),
+            SyncSnapshotLanePages("AUTH", "{}", emptyList(), EMPTY_RECORDS),
+        ), coverage = emptyMap(), requiredCoreShardIds = emptyList(), authStabilityCheckpoint = null,
+        coverageCommitment = null, authorDeviceId = "author", rootHash = "root:$space", authorSignature = "signature",
+    )
+
+    private companion object {
+        /** 测试账户与快照时间只用于验证 fence 身份，不访问用户库。 */
+        const val ACCOUNT_ID = 1
+        /** 首份测试根的逻辑时间。 */
+        const val NOW = 1L
+        /** 空域没有业务记录。 */
+        const val EMPTY_RECORDS = 0L
+        /** 比每个设备同时允许的暂存名额多一份。 */
+        const val MORE_THAN_PEER_LIMIT = 17
+        /** 固定输入包含本机与目标两份清单。 */
+        const val MERGE_INPUTS = 2
     }
 }

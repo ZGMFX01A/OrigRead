@@ -3,6 +3,7 @@ package me.ash.reader.infrastructure.sync.core
 import android.content.Context
 import androidx.room.withTransaction
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +64,9 @@ enum class SyncStatusPhase {
     FAILED,
 }
 
+/** 首次捕获可能先于页面订阅失败，错误归属预分配的空间和发起账户的选择代次。 */
+class SyncGenesisFailure internal constructor(internal val scope: AndroidSyncSettingsScope, val message: String)
+
 /**
  * 同步管理器整体状态数据载体。
  *
@@ -72,8 +77,11 @@ enum class SyncStatusPhase {
  * @property isSyncing 当前是否正在进行反熵同步
  * @property lastSyncSummary 最近一次同步运行摘要结果
  * @property lastError 最近一次运行异常错误描述
+ * @property genesisFailure 初始化失败的原始目标和原因，重试时清除
  * @property deviceId 本机设备身份 ID
  * @property syncSpaceId 本机当前绑定的同步空间 ID
+ * @property syncSpaceLifecycleState 本机首次捕获与接收安装的持久阶段
+ * @property selectionGeneration 已加载的账户选择代次，同账号切回也不沿用旧结果
  * @property phase 当前所处的细化同步阶段
  * @property networkDiagnostics 当前局域网诊断信息
  * @property trustedDevices 当前同步空间下已受信任的设备列表
@@ -92,14 +100,13 @@ data class SyncManagerState(
     val deviceId: String? = null,
     val syncSpaceId: String? = null,
     val syncSpaceLifecycleState: String? = null,
+    val selectionGeneration: Long? = null,
     val phase: SyncStatusPhase = SyncStatusPhase.IDLE,
     val networkDiagnostics: LanNetworkDiagnostics? = null,
     val trustedDevices: List<SyncTrustedDeviceEntity> = emptyList(),
     val activePairingSession: ActivePairingSession? = null,
+    val genesisFailure: SyncGenesisFailure? = null,
 )
-
-/** 设置操作固定使用发起时的本机账户与绑定空间。 */
-internal data class AndroidSyncSettingsScope(val localAccountId: Int?, val syncSpaceId: String?)
 
 /**
  * Android 多端同步生命周期与前台操作管理器。
@@ -124,6 +131,7 @@ class AndroidSyncManager @Inject constructor(
     private val authLedgerService: AndroidSyncAuthLedgerService? = null,
     private val httpClient: OkHttpClient? = null,
 ) {
+    @Inject lateinit var settingsTrust: SyncSettingsTrust
     @Inject lateinit var manualPairingProbe: SyncManualPairingProbe
     @Inject lateinit var genesisSnapshotService: SyncGenesisSnapshotService
 
@@ -179,17 +187,6 @@ class AndroidSyncManager @Inject constructor(
             refreshTrustedDevices()
         }
 
-        if (pairingCoordinator == null) {
-            scope.launch {
-                accountService.currentAccountIdFlow.distinctUntilChanged().collect { accountId ->
-                    if (accountId != null) {
-                        loadDeviceIdentity()
-                        refreshTrustedDevices()
-                    }
-                }
-            }
-        }
-
         // 监听网络环境变化
         networkMonitor?.let { monitor ->
             scope.launch {
@@ -239,54 +236,90 @@ class AndroidSyncManager @Inject constructor(
      * 刷新本机设备与空间绑定信息。
      */
     suspend fun loadDeviceIdentity() {
-        val device = database.syncRuntimeDao().findDeviceIdentity()
-        // 首次安装后的 STAGING 仍是当前账户的真实绑定，必须展示以便继续 tail 恢复。
+        val generation = accountService.committedSelection.value.generation
         val accountId = accountService.getCurrentAccountId()
+        val device = database.syncRuntimeDao().findDeviceIdentity()
         val binding = database.syncRuntimeDao().findBinding(accountId)
+        val scope = AndroidSyncSettingsScope(accountId, binding?.syncSpaceId, generation)
         _syncState.update {
-            // 查询期间可能已切换账户，迟到结果不能回退当前空间。
-            if (accountService.getCurrentAccountId() != accountId) return@update it
+            // 即使切回相同 ID，上一代的授权、错误和捕获进度也不能成为新页面的状态。
+            if (!scope.isCurrent(accountService)) return@update it
+            val sameAccount = it.localAccountId == accountId && it.selectionGeneration == generation
+            val sameSpace = sameAccount && it.syncSpaceId == scope.syncSpaceId
+            // 失败时页面可能仍停留在空绑定；只有实际创建的目标空间能接收这次失败。
+            val failure = it.genesisFailure?.takeIf { error -> sameSpace || error.scope == scope }
             it.copy(
                 localAccountId = accountId,
+                selectionGeneration = generation,
                 deviceId = device?.deviceId,
-                syncSpaceId = binding?.syncSpaceId,
+                syncSpaceId = scope.syncSpaceId,
                 syncSpaceLifecycleState = binding?.lifecycleState,
-                trustedDevices = if (it.localAccountId == accountId && it.syncSpaceId == binding?.syncSpaceId) it.trustedDevices else emptyList(),
-                activePairingSession = if (it.localAccountId == accountId && it.syncSpaceId == binding?.syncSpaceId) it.activePairingSession else null,
-                lastError = if (it.localAccountId == accountId && it.syncSpaceId == binding?.syncSpaceId) it.lastError else null,
+                trustedDevices = if (sameSpace) it.trustedDevices else emptyList(),
+                activePairingSession = if (sameSpace) it.activePairingSession else null,
+                genesisFailure = failure,
+                lastError = if (sameSpace) it.lastError else failure?.message,
+                phase = it.phaseAfterBinding(sameAccount, failure),
             )
         }
     }
 
-    /**
-     * Explicitly activates Sync for the current Local Account through the full Genesis cutover.
-     * This mirrors Desktop activateGenesis() and deliberately stays separate from LAN/pairing.
-     */
-    suspend fun activateGenesis(): SyncGenesisCutoverResult = withContext(Dispatchers.IO) {
-        _syncState.update { it.copy(phase = SyncStatusPhase.SYNCING_SNAPSHOT, lastError = null) }
+    /** 切换绑定时丢弃不属于新目标的失败阶段，仍在运行的同步保持原进度。 */
+    private fun SyncManagerState.phaseAfterBinding(sameAccount: Boolean, failure: SyncGenesisFailure?): SyncStatusPhase =
+        if (isSyncing || (sameAccount && genesisFailure == failure)) phase else SyncStatusPhase.IDLE
+
+    /** 非设置入口沿用当前账户初始化，在首次挂起前固定账户及其选择代次。 */
+    suspend fun activateGenesis(): SyncGenesisCutoverResult {
+        val generation = accountService.committedSelection.value.generation
+        val account = accountService.getCurrentAccountId()
+        val space = database.syncRuntimeDao().findBinding(account)?.syncSpaceId
+        return activateGenesis(GenesisTarget(AndroidSyncSettingsScope(account, space, generation)))
+    }
+
+    /** 首次创建预先确定目标 ID，prepareSpace 在实际写入事务内拒绝并发换绑的空间。 */
+    internal suspend fun activateGenesis(target: GenesisTarget): SyncGenesisCutoverResult = withContext(Dispatchers.IO) {
+        val origin = target.origin
+        val account = requireNotNull(database.accountDao().queryById(origin.localAccountId)) {
+            "Current account does not exist"
+        }
+        require(account.type.id == AccountType.Local.id) { "Multi-device Sync can only be activated for a Local Account" }
+        origin.requireBinding(database, accountService)
+        publishGenesis(target, SyncStatusPhase.SYNCING_SNAPSHOT)
         try {
-            val accountId = accountService.getCurrentAccountId()
-            val account = requireNotNull(database.accountDao().queryById(accountId)) {
-                "Current account does not exist"
+            val result = genesisSnapshotService.runPaged(
+                SyncGenesisSnapshotService.PagedRunOptions(localAccountId = origin.localAccountId, syncSpaceId = target.space),
+            )
+            if (origin.isCurrent(accountService)) {
+                loadDeviceIdentity()
+                refreshTrustedDevices()
+                publishGenesis(target, SyncStatusPhase.COMPLETED)
             }
-            require(account.type.id == AccountType.Local.id) {
-                "Multi-device Sync can only be activated for a Local Account"
-            }
-            val result = genesisSnapshotService.runPaged(SyncGenesisSnapshotService.PagedRunOptions(localAccountId = accountId))
-            loadDeviceIdentity()
-            refreshTrustedDevices()
-            _syncState.update { it.copy(phase = SyncStatusPhase.COMPLETED, lastError = null) }
             result
-        } catch (failure: Throwable) {
-            // 初始化失败保留完整堆栈；UI 的短错误信息不足以定位数据库/密钥/固定视图阶段。
-            android.util.Log.e("OrigReadSync", "Genesis activation failed", failure)
-            _syncState.update {
-                it.copy(
-                    phase = SyncStatusPhase.FAILED,
-                    lastError = failure.message ?: failure.javaClass.simpleName,
-                )
-            }
+        } catch (cancelled: CancellationException) {
+            // 取消不冒充失败；持久化捕获进度由原账户重新进入时继续。
+            publishGenesis(target, SyncStatusPhase.IDLE)
+            throw cancelled
+        } catch (failure: Exception) {
+            // 业务失败只告知发起账户，仍原样抛给调用方以保留堆栈。
+            val message = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
+            publishGenesis(target, SyncStatusPhase.FAILED, message)
             throw failure
+        }
+    }
+
+    /** 首次新建时允许从空绑定切到这一次分配的空间，续跑则始终限定原空间。 */
+    internal class GenesisTarget(val origin: AndroidSyncSettingsScope) {
+        val space = origin.syncSpaceId ?: UUID.randomUUID().toString()
+        val bound = origin.copy(syncSpaceId = space)
+    }
+
+    /** 新建期间的绑定从空值变为预分配空间，只允许该目标和原选择代次更新进度。 */
+    private fun publishGenesis(target: GenesisTarget, phase: SyncStatusPhase, error: String? = null) {
+        _syncState.update { current ->
+            val matches = current.localAccountId == target.origin.localAccountId &&
+                current.selectionGeneration == target.origin.selectionGeneration &&
+                (current.syncSpaceId == target.origin.syncSpaceId || current.syncSpaceId == target.space)
+            if (!matches || !target.origin.isCurrent(accountService)) return@update current
+            current.copy(phase = phase, lastError = error, genesisFailure = error?.let { SyncGenesisFailure(target.bound, it) })
         }
     }
 
@@ -298,7 +331,9 @@ class AndroidSyncManager @Inject constructor(
         val spaceId = before.syncSpaceId
         val list = if (spaceId == null) emptyList() else database.syncTrustedDeviceDao().listBySpace(spaceId)
         _syncState.update {
-            if (it.localAccountId == before.localAccountId && it.syncSpaceId == spaceId) it.copy(trustedDevices = list) else it
+            if (it.localAccountId == before.localAccountId && it.selectionGeneration == before.selectionGeneration &&
+                it.syncSpaceId == spaceId
+            ) it.copy(trustedDevices = list) else it
         }
         return list
     }
@@ -708,58 +743,50 @@ class AndroidSyncManager @Inject constructor(
         pairingCoordinator?.cancelSession(sessionId, reason)
     }
 
-    /**
-     * 撤销受信任设备（R11-G / R11-H）。
-     * 严格遵循 R10 单 OWNER 规则：只有 OWNER 设备有权限创建 MEMBER_REVOKE 并写入 AUTH Ledger。
-     */
-    suspend fun revokeTrustedDevice(deviceId: String): Boolean = withContext(Dispatchers.IO) {
-        val spaceId = _syncState.value.syncSpaceId ?: return@withContext false
-        val localDevice = database.syncRuntimeDao().findDeviceIdentity() ?: return@withContext false
-
-        val ledger = checkNotNull(authLedgerService) { "AUTH ledger is unavailable" }
-        try {
-            // AUTH、信任投影、目标端点和游标必须共同提交；锁顺序与配对写入相同。
-            database.syncProjectionMutex.withLock {
-                database.withTransaction {
-                    val head = ledger.getAuthLedger(spaceId).objects.lastOrNull()
-                    check(head != null && head.ownerDeviceId == localDevice.deviceId) {
-                        "AUTH_FAILED: Only the Sync Space OWNER can revoke members"
-                    }
-                    val coverage = database.syncInboxDao().listCoverage(spaceId)
-                    val revoke = PairingRevocation(head, deviceId).signed(coverage, keyStore)
-                    ledger.appendAuthObjects(spaceId, listOf(revoke), refreshPeerCache = false)
-                    removePairedEndpoint(spaceId, deviceId)
-                }
-                ledger.refreshPeerAuthorizationCache(spaceId)
-            }
-        } catch (failure: Exception) {
-            // 授权写入失败不继续移除端点；保留原始错误并限定为当前空间的诊断。
-            if (failure is CancellationException) throw failure
-            _syncState.update { current ->
-                if (current.syncSpaceId != spaceId) current else current.copy(lastError = failure.message ?: failure.javaClass.simpleName)
-            }
-            return@withContext false
-        }
-        refreshTrustedDevices()
-        true
+    /** 非页面入口也先固定当前空间和设备记录，不在调度到 IO 后重新选择目标。 */
+    private suspend fun currentTrustedDevice(deviceId: String): SyncSettingsDevice? {
+        val state = syncState.value
+        val space = state.syncSpaceId ?: return null
+        val scope = AndroidSyncSettingsScope(
+            requireNotNull(state.localAccountId), space, requireNotNull(state.selectionGeneration),
+        )
+        val device = database.syncTrustedDeviceDao().find(space, deviceId) ?: return null
+        return SyncSettingsDevice(scope, device)
     }
 
-    /** 删除和游标清理使用同一事务，不能按设备 ID 的子串删除其他空间或相近设备。 */
-    private suspend fun removePairedEndpoint(space: String, device: String) {
-        database.withTransaction {
-            val key = SyncLanEndpointKey(space, device)
-            for (endpoint in registry.list().filter { key.matches(it) }) registry.remove(endpoint.endpointId)
+    /** 非页面调用沿用找不到设备或授权被拒绝时返回 false 的契约。 */
+    suspend fun revokeTrustedDevice(deviceId: String): Boolean {
+        val target = currentTrustedDevice(deviceId) ?: return false
+        return try {
+            revokeTrustedDevice(target)
+            true
+        } catch (error: Exception) {
+            // 保留原入口的布尔结果，诊断仅发布给原绑定；取消必须继续向上传播。
+            if (error is CancellationException) throw error
+            _syncState.update {
+                if (it.syncSpaceId == target.scope.syncSpaceId && target.scope.isCurrent(accountService))
+                    it.copy(lastError = error.message ?: error.javaClass.simpleName) else it
+            }
+            false
         }
     }
 
-    /**
-     * 忘记/移除本地受信任设备端点配置。
-     */
-    suspend fun forgetTrustedDevice(deviceId: String) = withContext(Dispatchers.IO) {
-        val spaceId = _syncState.value.syncSpaceId ?: return@withContext
-        database.syncTrustedDeviceDao().delete(spaceId, deviceId)
-        removePairedEndpoint(spaceId, deviceId)
-        refreshTrustedDevices()
+    /** 页面撤销保留事务错误的原始原因，交由发起页面显示。 */
+    internal suspend fun revokeTrustedDevice(target: SyncSettingsDevice): Unit = withContext(Dispatchers.IO) {
+        settingsTrust.revoke(target, checkNotNull(authLedgerService) { "AUTH ledger is unavailable" })
+        if (target.scope.isCurrent(accountService)) refreshTrustedDevices()
+    }
+
+    /** 非页面入口按原设备 ID 解析当前授权记录。 */
+    suspend fun forgetTrustedDevice(deviceId: String) {
+        val target = currentTrustedDevice(deviceId) ?: return
+        forgetTrustedDevice(target)
+    }
+
+    /** 只遗忘用户实际选择的已撤销授权。 */
+    internal suspend fun forgetTrustedDevice(target: SyncSettingsDevice) {
+        settingsTrust.forget(target)
+        if (target.scope.isCurrent(accountService)) refreshTrustedDevices()
     }
 
     /**
@@ -852,47 +879,50 @@ class AndroidSyncManager @Inject constructor(
      */
     suspend fun listEndpoints(): List<AndroidSyncEndpointConfig> = registry.list()
 
-    /** 账户和绑定任一变化时先发空作用域，再查询新空间，旧列表不能跨账户留屏。 */
+    /** 切换账户先撤下旧页面；同一账号切出再切回也不能复用原表单和授权回调。 */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    internal fun observeSettingsScope(): Flow<AndroidSyncSettingsScope> =
-        accountService.currentAccountIdFlow.flatMapLatest { accountId ->
-            if (accountId == null) flowOf(AndroidSyncSettingsScope(null, null))
-            else flow {
-                emit(AndroidSyncSettingsScope(accountId, null))
-                emitAll(
-                    database.syncRuntimeDao().observeBinding(accountId)
-                        .map { binding -> AndroidSyncSettingsScope(accountId, binding?.syncSpaceId) }
-                        .distinctUntilChanged(),
-                )
+    internal fun observeSettingsScope(): Flow<AndroidSyncSettingsScope?> =
+        combine(accountService.currentAccountIdFlow, accountService.committedSelection) { account, selection ->
+            selection.copy(accountId = selection.accountId ?: account)
+        }.distinctUntilChanged().flatMapLatest { selection ->
+            flow {
+                emit(null)
+                val account = selection.accountId ?: return@flow
+                emitAll(observeAccountBinding(account, selection.generation))
             }
         }
 
-    /** 设置页端点查询同时复核账户和绑定，避免旧查询在账户切换后重新发布。 */
-    internal suspend fun listEndpointsForSettings(scope: AndroidSyncSettingsScope): List<AndroidSyncEndpointConfig> {
-        val accountId = scope.localAccountId ?: return emptyList()
-        val space = scope.syncSpaceId ?: return emptyList()
-        if (accountService.getCurrentAccountId() != accountId) return emptyList()
-        if (database.syncRuntimeDao().findBinding(accountId)?.syncSpaceId != space) return emptyList()
-        val endpoints = registry.listForSpace(space)
-        if (accountService.getCurrentAccountId() != accountId) return emptyList()
-        if (database.syncRuntimeDao().findBinding(accountId)?.syncSpaceId != space) return emptyList()
-        return endpoints
-    }
+    /** 首次订阅及绑定阶段改变时同步身份，避免用未加载的空状态触发新建 Genesis。 */
+    private fun observeAccountBinding(account: Int, generation: Long): Flow<AndroidSyncSettingsScope> =
+        database.syncRuntimeDao().observeBinding(account)
+            .map { it?.syncSpaceId to it?.lifecycleState }
+            .distinctUntilChanged()
+            .onEach {
+                loadDeviceIdentity()
+                refreshTrustedDevices()
+            }
+            .map { (space, _) -> AndroidSyncSettingsScope(account, space, generation) }
+            .distinctUntilChanged()
+
+    /** 尚未绑定不能有云端点；已绑定时由 Room 按账户和空间订阅。 */
+    internal fun observeCloudEndpoints(scope: AndroidSyncSettingsScope): Flow<List<AndroidSyncEndpointConfig>> =
+        scope.syncSpaceId?.let { registry.observeCloudEndpoints(scope.localAccountId, it) } ?: flowOf(emptyList())
+
+    /** 选择代次拦截 A→B→A 的旧表单，持久绑定仍由写事务复核。 */
+    internal fun isCurrentSettingsAccount(scope: AndroidSyncSettingsScope): Boolean =
+        scope.isCurrent(accountService)
 
     /** 端点写入只能使用页面持有的同一账户绑定，注册表事务再验证端点空间归属。 */
     internal suspend fun saveEndpointForSettings(config: AndroidSyncEndpointConfig, scope: AndroidSyncSettingsScope) {
-        val accountId = requireNotNull(scope.localAccountId) { "No active local account" }
         require(scope.syncSpaceId == config.syncSpaceId) { "Sync endpoint space changed while editing" }
-        check(accountService.getCurrentAccountId() == accountId) { "Local account changed while editing the endpoint" }
-        registry.saveForAccount(config, accountId)
+        check(isCurrentSettingsAccount(scope)) { "Local account changed while editing the endpoint" }
+        registry.saveForAccount(config, scope.localAccountId)
     }
 
     /** 设置页移除时由账户绑定限定目标，不能只凭其他空间的端点 ID 操作。 */
     internal suspend fun removeEndpointForSettings(endpointId: String, scope: AndroidSyncSettingsScope) {
-        val accountId = requireNotNull(scope.localAccountId) { "No active local account" }
-        check(scope.syncSpaceId != null) { "No Sync Space is bound to the local account" }
-        check(accountService.getCurrentAccountId() == accountId) { "Local account changed while removing the endpoint" }
-        check(registry.removeForAccount(endpointId, accountId)) { "Sync endpoint no longer belongs to the bound space" }
+        check(isCurrentSettingsAccount(scope)) { "Local account changed while removing the endpoint" }
+        check(registry.removeForAccount(endpointId, scope)) { "Sync endpoint no longer belongs to the bound space" }
     }
 
     /** 跟随当前账户和持久绑定观察历史；切换时先清除旧账户显示，再接收新空间查询。 */
@@ -911,7 +941,7 @@ class AndroidSyncManager @Inject constructor(
     }
 
     /** 新空间首次读取前清除旧列表；没有绑定时明确显示空历史。 */
-    private fun observeHistoryForSpace(space: String?, limit: Int): Flow<List<SyncRunHistoryEntity>> =
+    internal fun observeHistoryForSpace(space: String?, limit: Int): Flow<List<SyncRunHistoryEntity>> =
         if (space == null) flowOf(emptyList()) else flow {
             emit(emptyList())
             emitAll(registry.observeRunHistory(space, limit).distinctUntilChanged())

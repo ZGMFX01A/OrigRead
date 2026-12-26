@@ -5,9 +5,6 @@ import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -27,52 +24,137 @@ class SyncPagedRecoveryMerge @Inject constructor(
     @Inject lateinit var graph: SyncPagedRecoveryGraph
     @Inject lateinit var aliasDeletes: SyncPagedRecoveryAliasDeletes
     @Inject lateinit var owners: SyncSnapshotSpaceOwner
+    @Inject lateinit var deliveries: SyncPagedMergeDelivery
     data class Options(val local: SyncPagedSnapshotManifest, val target: SyncPagedSnapshotManifest, val now: Long)
+    internal data class OwnerContext(val session: SyncPagedMergeSession, val fixedIdentity: String? = null)
+    internal data class FixedInput(val options: Options, val owner: OwnerContext)
     private data class Output(val bundleId: String, val writer: SyncSnapshotPageWriter)
-    private val json = Json { encodeDefaults = true }
 
     /** 私有不可变输出先构造；只有按当前 authority 复核成功后才原子发布 Reader 目录。 */
-    suspend fun merge(options: Options): SyncPagedSnapshotManifest = owners.run(
-        SyncSnapshotSpaceOwner.Input(options.local.syncSpaceId, "merge:" + mergeIdentity(options), "MERGE")) {
-        check(!database.inTransaction()) { "Snapshot merge must not inherit a Reader transaction" }
-        requireSameScope(options)
-        val bundleId = MERGE_BUNDLE_PREFIX + mergeIdentity(options)
-        store.lifecycle.protectInputs(bundleId, setOf(options.local.snapshotBundleId, options.target.snapshotBundleId))
-        val lease = store.lifecycle.hold(bundleId)
-        try {
-            run {
-                SyncSnapshotTrace.suspendPhase("merge.verify_local", options.local.snapshotBundleId) {
-                    validation.verifyWithinProjectionBarrier(options.local)
+    internal suspend fun merge(options: Options, owner: OwnerContext): SyncPagedSnapshotManifest {
+        requireSession(options, owner.session)
+        val identity = ownerIdentity(options, owner.session)
+        val bundleId = SyncPagedMergeOwnerIdentityCodec.BUNDLE_PREFIX + mergeIdentity(options)
+        val fixed = owner.fixedIdentity ?: SyncPagedMergeOwnerIdentityCodec.encode(identity)
+        return owners.run(SyncSnapshotSpaceOwner.Input(options.local.syncSpaceId, fixed, "MERGE")) {
+            check(!database.inTransaction()) { "Snapshot merge must not inherit a Reader transaction" }
+            requireSameScope(options)
+            store.lifecycle.protectInputs(bundleId, setOf(options.local.snapshotBundleId, options.target.snapshotBundleId))
+            val lease = store.lifecycle.hold(bundleId)
+            try {
+                database.syncProjectionMutex.withLock {
+                    SyncSnapshotTrace.suspendPhase("merge.verify_local", options.local.snapshotBundleId) {
+                        validation.verifyWithinProjectionBarrier(options.local)
+                    }
+                    SyncSnapshotTrace.suspendPhase("merge.verify_target", options.target.snapshotBundleId) {
+                        validation.verifyWithinProjectionBarrier(options.target)
+                    }
                 }
-                SyncSnapshotTrace.suspendPhase("merge.verify_target", options.target.snapshotBundleId) {
-                    validation.verifyWithinProjectionBarrier(options.target)
+                // 不把 CPU/私有库写入放在 Reader 事务中；该同步构建没有挂起点或 Reader 访问。
+                val manifest = SyncSnapshotTrace.suspendPhase("merge.detached_build", bundleId) {
+                    withContext(Dispatchers.Default) { build(options, bundleId) }
                 }
+                publish(options, manifest, identity)
+            } finally {
+                store.lifecycle.release(bundleId, lease)
             }
-            // 不把 CPU/私有库写入放在 Reader 事务中；该同步构建没有挂起点或 Reader 访问。
-            val manifest = SyncSnapshotTrace.suspendPhase("merge.detached_build", bundleId) {
-                withContext(Dispatchers.Default) { build(options, bundleId) }
-            }
-            publish(options, manifest)
-        } finally {
-            store.lifecycle.release(bundleId, lease)
         }
     }
 
-    /** 权威变化时退出写事务重准备，完整字段校验不占用公共投影锁。 */
-    private suspend fun publish(options: Options, manifest: SyncPagedSnapshotManifest): SyncPagedSnapshotManifest {
+    /** 恢复的两个根必须仍属于当前 account、签名作者和完整协商域。 */
+    private suspend fun requireSession(options: Options, session: SyncPagedMergeSession) {
+        val local = options.local
+        val target = options.target
+        val binding = database.syncRuntimeDao().findBinding(session.accountId)
+        check(session.space == local.syncSpaceId && session.space == target.syncSpaceId &&
+            binding?.syncSpaceId == session.space && database.syncRuntimeDao().findBindingBySpace(session.space)?.localAccountId == session.accountId) {
+            "SPACE_MISMATCH: paged merge account binding changed"
+        }
+        val lanes = local.lanes.map { it.replicationLaneId }.toSet()
+        check(lanes == session.lanes && target.lanes.map { it.replicationLaneId }.toSet() == session.lanes) {
+            "LANE_POLICY_BLOCKED: paged merge scope changed"
+        }
+        val device = checkNotNull(database.syncRuntimeDao().findDeviceIdentity()) { "Sync Device Identity is not initialized" }
+        val source = database.syncGenesisDao().findBundle(local.sourceSnapshotBundleId)
+        check(local.authorDeviceId == device.deviceId && source?.syncSpaceId == session.space &&
+            source.createdByDeviceId == device.deviceId) {
+            "SNAPSHOT_JOB_CONFLICT: local merge root no longer belongs to this device and space"
+        }
+    }
+
+    /** 本轮恢复身份记录完整根 pair 和传输 session，所有新 owner 都能冷启动还原输入。 */
+    private fun ownerIdentity(options: Options, session: SyncPagedMergeSession) = SyncPagedMergeOwnerIdentity(
+        space = session.space,
+        localBundleId = options.local.snapshotBundleId,
+        localRootHash = options.local.rootHash,
+        targetBundleId = options.target.snapshotBundleId,
+        targetRootHash = options.target.rootHash,
+        accountId = session.accountId,
+        peerDeviceId = session.peerDeviceId,
+        endpointId = session.endpointId,
+        lanes = session.lanes.sorted(),
+        pipelineRevision = PIPELINE_REVISION,
+    )
+
+    /** 兼容曾把 phase 改写为 CANCEL_REQUESTED 的旧控制记录，按持久身份区分业务作业。 */
+    internal fun pendingInput(record: SyncSnapshotSpaceOwner.Record?, session: SyncPagedMergeSession): FixedInput? {
+        if (record == null || record.state == "COMPLETED" || !record.identity.startsWith("merge:")) return null
+        check(record.space == session.space) { "SPACE_MISMATCH: paused merge belongs to another space" }
+        val encoded = SyncPagedMergeOwnerIdentityCodec.decode(record.identity)
+        val options = if (encoded == null) pendingLegacy(record, session) else pendingEncoded(encoded, session)
+        requireSameScope(options)
+        return FixedInput(options, OwnerContext(session, record.identity))
+    }
+
+    /** 领取身份后、写入 job_input 前崩溃时可从 owner 还原双根；已有依赖则必须精确匹配。 */
+    private fun pendingEncoded(identity: SyncPagedMergeOwnerIdentity, session: SyncPagedMergeSession): Options {
+        identity.requireSession(session)
+        val local = store.verifiedInput(session.space, identity.localBundleId)
+        val target = store.verifiedInput(session.space, identity.targetBundleId)
+        val options = Options(local, target, System.currentTimeMillis())
+        check(ownerIdentity(options, session) == identity) { "SNAPSHOT_JOB_CONFLICT: original merge roots changed" }
+        val jobId = SyncPagedMergeOwnerIdentityCodec.BUNDLE_PREFIX + mergeIdentity(options)
+        val saved = store.lifecycle.inputs(jobId).toSet()
+        check(saved.isEmpty() || saved == setOf(identity.localBundleId, identity.targetBundleId)) {
+            "SNAPSHOT_JOB_CONFLICT: original merge job_input differs from owner"
+        }
+        return options
+    }
+
+    /** 旧摘要不含连接身份，只能按原双根、作者和有序摘要确定哪一份是当前对端签出的输入。 */
+    private fun pendingLegacy(record: SyncSnapshotSpaceOwner.Record, session: SyncPagedMergeSession): Options {
+        val job = checkNotNull(SyncPagedMergeOwnerIdentityCodec.legacyJobBundleId(record.identity)) {
+            "SNAPSHOT_JOB_CONFLICT: invalid legacy merge identity"
+        }
+        val inputs = store.lifecycle.inputs(job).map { store.verifiedInput(session.space, it) }
+        val target = inputs.singleOrNull { it.authorDeviceId == session.peerDeviceId }
+        val local = inputs.singleOrNull { it.authorDeviceId != session.peerDeviceId }
+        check(target != null && local != null) { "REBASE_UNSAFE: missing original signed merge inputs" }
+        val options = Options(local, target, System.currentTimeMillis())
+        check("merge:" + mergeIdentity(options) == record.identity) {
+            "REBASE_UNSAFE: legacy merge roots do not match its owner identity"
+        }
+        return options
+    }
+
+    /** 权威变化时退出写事务重准备，完整字段校验不占用 Reader 写事务。 */
+    private suspend fun publish(
+        options: Options,
+        manifest: SyncPagedSnapshotManifest,
+        identity: SyncPagedMergeOwnerIdentity,
+    ): SyncPagedSnapshotManifest {
         repeat(SNAPSHOT_PUBLICATION_ATTEMPTS) {
             SyncSnapshotCancellation.checkpoint()
             try {
-                for (input in listOf(options.local, options.target, manifest)) validation.verifyWithinProjectionBarrier(input)
-                val origin = checkNotNull(database.syncGenesisDao().findBundle(options.local.sourceSnapshotBundleId))
-                val published = origin.copy(snapshotBundleId = manifest.snapshotBundleId,
-                    snapshotClass = SyncSnapshotClass.WORKING.name, authStabilityCheckpointId = null,
-                    rootHash = manifest.rootHash, replicationPolicyHash = manifest.policyHash,
-                    shardDescriptorsJson = json.encodeToString(manifest.lanes), createdAt = manifest.capturedAt)
+                val inputs = listOf(options.local, options.target, manifest)
                 database.syncProjectionMutex.withLock {
+                    for (input in inputs) validation.verifyWithinProjectionBarrier(input)
                     database.withTransaction {
-                        for (input in listOf(options.local, options.target, manifest)) validation.verifyWithinDatabaseTransaction(input)
-                        database.syncGenesisDao().upsertBundle(published)
+                        for (input in inputs) validation.verifyWithinDatabaseTransaction(input)
+                        check(database.syncRuntimeDao().findBindingBySpace(identity.space)?.localAccountId == identity.accountId) {
+                            "SPACE_MISMATCH: merge account changed during construction"
+                        }
+                        deliveries.record(identity, manifest)
                     }
                 }
                 return manifest
@@ -89,7 +171,12 @@ class SyncPagedRecoveryMerge @Inject constructor(
         val index = SyncPagedRecoveryIndex(options.local.snapshotBundleId, options.target.snapshotBundleId, "$bundleId:index",
             options.local.lanes.map { it.replicationLaneId })
         val existing = store.find(bundleId)
-        if (existing?.state == "VERIFIED") return json.decodeFromString(existing.manifestJson)
+        if (existing?.state == "VERIFIED") {
+            // 进程也可能在页发布成功、工作索引清理前退出。
+            val manifest = store.verifiedInput(options.local.syncSpaceId, bundleId)
+            store.discardCapture(index.workId)
+            return manifest
+        }
         if (store.find(index.workId) == null) {
             store.database.beginTransaction()
             try {
@@ -132,8 +219,10 @@ class SyncPagedRecoveryMerge @Inject constructor(
                     buffered.writeRecord(index.workId, lane, record)
                 }
             }
-            for (id in listOf(index.localId, index.targetId)) for (kind in listOf("GENESIS", "ALIAS_EDGE")) {
-                for (record in store.records(SyncPagedSnapshotStore.RecordFilter(id, lane, kind))) buffered.writeRecord(index.workId, lane, record)
+            for (id in listOf(index.localId, index.targetId)) {
+                val observations = store.records(SyncPagedSnapshotStore.RecordFilter(id, lane, "GENESIS"))
+                val aliases = store.records(SyncPagedSnapshotStore.RecordFilter(id, lane, "ALIAS_EDGE"))
+                for (record in observations + aliases) buffered.writeRecord(index.workId, lane, record)
             }
         }
         buffered.flush()
@@ -174,9 +263,7 @@ class SyncPagedRecoveryMerge @Inject constructor(
     }
 
     companion object {
-        /** 新输出不复用旧版内容派生策略的签名对象，历史清单保持不变。 */
         /** 派生表示与批次恢复算法版本，旧私有索引不能被新流水线接管。 */
-        private const val PIPELINE_REVISION = 3
-        private const val MERGE_BUNDLE_PREFIX = "snapshot:merge:stable-policy:"
+        internal const val PIPELINE_REVISION = 3
     }
 }

@@ -21,26 +21,33 @@ import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointConfig
 import me.ash.reader.infrastructure.sync.core.AndroidSyncSettingsScope
 import me.ash.reader.infrastructure.sync.core.SyncCloudAddress
 
+/** 新增、编辑都持有不可变的原账户和空间，账号切换会重建输入框。 */
 internal data class SyncCloudForm(
+    val scope: AndroidSyncSettingsScope,
     val endpoint: AndroidSyncEndpointConfig?,
-    val hasSpace: Boolean,
-    val scope: AndroidSyncSettingsScope? = null,
-)
+    val saving: Boolean,
+) {
+    val hasSpace get() = scope.syncSpaceId != null
+
+    /** 仅最终规范化地址相同时恢复旧令牌，允许先清空地址再粘贴同址。 */
+    fun savedToken(address: String?): String {
+        if (endpoint == null || address == null) return ""
+        return if (normalizedAddress(endpoint.baseUrl) == address) endpoint.accessToken.orEmpty() else ""
+    }
+}
+
+/** 显式输入（包括清空）优先于已存令牌，新输入也不能随地址变更发送给另一代理。 */
+private data class ProxyTokenEdit(val address: String?, val value: String) {
+    fun forAddress(current: String?): String = if (current == address) value else ""
+}
 
 /** 地址由用户选择协议，提示明文传输的影响，不要求自建 NAS 配置域名或证书。 */
 @Composable
 internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Unit, onDismiss: () -> Unit) {
-    val formKey = form.scope to form.endpoint?.endpointId
-    var url by remember(formKey, form.endpoint?.baseUrl) { mutableStateOf(form.endpoint?.baseUrl.orEmpty()) }
-    var token by remember(formKey, form.endpoint?.baseUrl) { mutableStateOf(form.endpoint?.accessToken.orEmpty()) }
-    val address = remember(url) {
-        try {
-            SyncCloudAddress.normalize(url)
-        } catch (_: IllegalArgumentException) {
-            // 地址还在编辑时仅展示格式提示，保存与实际连接使用相同校验。
-            null
-        }
-    }
+    var url by remember(form.scope, form.endpoint) { mutableStateOf(form.endpoint?.baseUrl.orEmpty()) }
+    var tokenEdit by remember(form.scope, form.endpoint) { mutableStateOf<ProxyTokenEdit?>(null) }
+    val address = remember(url) { normalizedAddress(url) }
+    val token = tokenEdit?.forAddress(address) ?: form.savedToken(address)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("同步服务器") },
@@ -48,10 +55,7 @@ internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Un
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { updated ->
-                        if (normalizedAddress(updated) != normalizedAddress(url)) token = ""
-                        url = updated
-                    },
+                    onValueChange = { url = it },
                     label = { Text("服务器地址") },
                     placeholder = { Text("http://192.168.1.10:18787") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -63,7 +67,9 @@ internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Un
                     else -> Text("支持 HTTP 和 HTTPS。省略协议时使用 HTTPS。")
                 }
                 OutlinedTextField(
-                    value = token, onValueChange = { token = it }, label = { Text("代理令牌（可选）") },
+                    value = token,
+                    onValueChange = { tokenEdit = ProxyTokenEdit(address, it) },
+                    label = { Text("代理令牌（可选）") },
                     supportingText = { Text("请勿填写服务器初始化令牌。") },
                     singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
@@ -72,7 +78,7 @@ internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Un
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
         confirmButton = {
-            TextButton(enabled = form.hasSpace && address != null, onClick = { onSave(requireNotNull(address), token.trim()) }) {
+            TextButton(enabled = form.hasSpace && !form.saving && address != null, onClick = { onSave(requireNotNull(address), token.trim()) }) {
                 Text("保存")
             }
         },
@@ -84,5 +90,6 @@ private fun normalizedAddress(value: String): String? =
     try {
         SyncCloudAddress.normalize(value)
     } catch (_: IllegalArgumentException) {
+        // 地址还在编辑时展示格式提示，保存与实际连接使用相同校验。
         null
     }

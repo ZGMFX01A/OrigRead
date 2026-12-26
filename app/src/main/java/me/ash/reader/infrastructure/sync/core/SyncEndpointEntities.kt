@@ -6,6 +6,7 @@ import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
 
 /** A configured LAN or Cloud endpoint. Both transports use the same Sync Core session. */
 @Entity(
@@ -25,6 +26,19 @@ data class SyncEndpointEntity(
 
 @Dao
 interface SyncEndpointDao {
+    /** 设置只订阅当前绑定空间的云端点，排序与后台全量调度一致。 */
+    @Query("""
+        SELECT e.* FROM sync_endpoint e
+        INNER JOIN sync_local_space_binding b ON b.syncSpaceId = e.syncSpaceId
+        WHERE b.localAccountId = :accountId AND e.syncSpaceId = :space AND e.transport = 'CLOUD'
+        ORDER BY e.updatedAt DESC, e.endpointId ASC
+    """)
+    fun observeCloudEndpoints(accountId: Int, space: String): Flow<List<SyncEndpointEntity>>
+
+    /** 旧页面的删除必须同时匹配原端点和原空间，不允许误删同名 LAN 端点。 */
+    @Query("DELETE FROM sync_endpoint WHERE endpointId = :id AND syncSpaceId = :space AND transport = 'CLOUD'")
+    suspend fun deleteCloudEndpoint(id: String, space: String): Int
+
     /** 排队后按端点主键复核启用状态和地址，不重复扫描完整端点表。 */
     @Query("SELECT * FROM sync_endpoint WHERE endpointId = :endpointId AND enabled = 1")
     suspend fun findEnabled(endpointId: String): SyncEndpointEntity?

@@ -61,9 +61,11 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         val progress = SyncSessionProgressLog(peer)
         val tail = SyncSessionTail(peer, snapshots, endpoints.inbox)
         tail.resume(endpoints.capture)
+        // 只允许原始安装恢复成功后读取 Feed、清理孤立配置和执行本机维护。
+        options.prepareAfterRecovery?.invoke(peer.space)
         endpoints.inbox.preflight(peer, progress)
         endpoints.capture.prepare(peer)
-        val view = SyncRemoteWindow(peer)
+        val view = SyncRemoteWindow(peer, peer.logPolicy)
         view.refresh()
         progress.report("PREPARING")
 
@@ -71,12 +73,13 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         val operations = SyncOperationBlobs(view, resources.business, io)
         val logs = endpoints.connect(peer, view, SyncLogEndpoints.Channels(auth, operations, progress))
         val links = SyncSessionSnapshots.Links(blobs = SyncSnapshotBlobs(resources.business, io), auth = auth,
-            push = logs.push, progress = progress)
+            push = logs.push, progress = progress, tailReady = { tail.canFinishDelivery(view, progress) })
         val exchange = snapshots.open(peer, view, links)
         val paged = exchange as? SyncPagedExchange
         return withSyncRelease({ paged?.release() }) {
             logs.push.push()
-            if (paged != null) tail.observe(paged, logs)
+            // 临时日志范围不能用于生成或接管持久分页根。
+            if (paged != null && !options.sharedConfigDeferred) tail.observe(paged, logs)
             logs.pull.pull { baseline -> tail.recover(baseline, exchange, logs) }
             logs.pull.apply()
             tail.activate(view, progress)
@@ -88,7 +91,8 @@ class AndroidSyncSessionCoordinator @Inject constructor(
             publication.flush()
             operations.flushDownloads(auth)
             logs.pull.apply()
-            SyncReferencedBlobRefill(resources, io).run(peer, view)
+            // 历史正文补齐依赖共享配置表中的投影待办，正常日志附件仍由上面的队列处理。
+            if (!options.sharedConfigDeferred) SyncReferencedBlobRefill(resources, io).run(peer, view)
             progress.report("FINALIZING")
             val status = maintenance.online(peer, view, publication)
             progress.result(view, status)
