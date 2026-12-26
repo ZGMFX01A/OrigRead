@@ -6,8 +6,10 @@ import me.ash.reader.infrastructure.db.AndroidDatabase
 /** 覆盖度只来自真实连续日志及已完成 baseline，页面编号从不代表操作前缀。 */
 class SyncPagedInstallCoverage @Inject constructor(private val database: AndroidDatabase) {
     /** 当前覆盖度仅含 lane/actor 数字，读取不包含业务正文。 */
-    suspend fun current(space: String): SyncCoverageVector {
-        val rows = database.syncInboxDao().listCoverage(space)
+    suspend fun current(space: String): SyncCoverageVector = coverage(database.syncInboxDao().listCoverage(space))
+
+    /** 保留零值 actor，保证安装完成时仍会复核本地受拒绝影响的进度。 */
+    private fun coverage(rows: List<SyncCoverageEntity>): SyncCoverageVector {
         return SyncCoverageVector(received = vector(rows) { it.receivedPrefix }, applied = vector(rows) { it.appliedPrefix },
             retained = vector(rows) { it.retainedPrefix }, snapshot = vector(rows) { it.snapshotPrefix }, stableGc = vector(rows) { it.stableGcPrefix })
     }
@@ -30,18 +32,23 @@ class SyncPagedInstallCoverage @Inject constructor(private val database: Android
     /** 只有 baseline 和本地 tail 全部完成后恢复旧前缀，保留原 retained/GC，不给 Snapshot 虚增 retained。 */
     suspend fun finish(options: Finish) {
         val manifest = options.manifest
-        val previous = merge(options.previous, current(manifest.syncSpaceId))
+        val inbox = database.syncInboxDao()
+        val rows = inbox.listCoverage(manifest.syncSpaceId)
+        val previous = merge(options.previous, coverage(rows))
+        // Processed 是本机的投影游标，不在跨端向量里，须从同一事务的当前视图保留。
+        val processed = vector(rows) { it.processedPrefix }
         for (lane in manifest.lanes.map { it.replicationLaneId }) {
             val actors = manifest.coverage[lane].orEmpty().keys + previous.received[lane].orEmpty().keys +
                 previous.applied[lane].orEmpty().keys + previous.retained[lane].orEmpty().keys + previous.stableGc[lane].orEmpty().keys
             for (actor in actors) {
                 val target = manifest.coverage[lane]?.get(actor) ?: 0L
-                database.syncInboxDao().upsertCoverage(SyncCoverageEntity(syncSpaceId = manifest.syncSpaceId,
+                SyncCoverageProgress.restore(inbox, SyncCoverageEntity(syncSpaceId = manifest.syncSpaceId,
                     replicationLaneId = lane, actorIncarnationId = actor,
                     receivedPrefix = maxOf(target, previous.received[lane]?.get(actor) ?: 0L),
                     appliedPrefix = maxOf(target, previous.applied[lane]?.get(actor) ?: 0L),
                     retainedPrefix = previous.retained[lane]?.get(actor) ?: 0L, snapshotPrefix = target,
-                    stableGcPrefix = previous.stableGc[lane]?.get(actor) ?: 0L, updatedAt = options.now))
+                    stableGcPrefix = previous.stableGc[lane]?.get(actor) ?: 0L,
+                    processedPrefix = processed[lane]?.get(actor) ?: 0L, updatedAt = options.now))
             }
         }
     }

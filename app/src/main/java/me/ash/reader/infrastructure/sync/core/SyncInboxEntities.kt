@@ -226,6 +226,10 @@ interface SyncInboxDao {
     @Query("UPDATE sync_inbox_operation SET lastError = :message WHERE operationId = :operationId AND state = 'PENDING'")
     suspend fun markFailure(operationId: String, message: String): Int
 
+    /** 快照和撤销只核对指定序号区间内首条拒绝，查询参数由 SyncCoverageProgress 绑定。 */
+    @androidx.room.RawQuery
+    suspend fun firstRejectedSequence(query: androidx.sqlite.db.SupportSQLiteQuery): Long?
+
     @Query("SELECT * FROM sync_coverage WHERE syncSpaceId = :syncSpaceId")
     suspend fun listCoverage(syncSpaceId: String): List<SyncCoverageEntity>
 

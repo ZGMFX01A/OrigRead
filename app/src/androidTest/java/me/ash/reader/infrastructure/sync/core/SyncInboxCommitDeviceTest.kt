@@ -108,6 +108,93 @@ class SyncInboxCommitDeviceTest {
         assertEquals(512L, row.retainedPrefix)
     }
 
+    /** WORKING 先覆盖第一条，再撤销其临时授权；第二条仍可投影，但不能补回被拒绝的历史。 */
+    @Test fun revokedSnapshotSourceBlocksAppliedButNotProcessing(): Unit = fixture { db, receiver, grant ->
+        val inbox = db.syncInboxDao()
+        val first = envelope(grant, 1L)
+        val next = envelope(grant, 2L)
+        receiver.ingest(listOf(first), NOW)
+        val scope = SyncCoverageProgress.Scope(space = space, lane = lane, actor = actor, now = NOW)
+        db.withTransaction {
+            assertEquals(1, inbox.markApplied(first.operationId, NOW))
+            val coverage = checkNotNull(inbox.findCoverage(space, lane, actor))
+            SyncCoverageProgress.restore(inbox, coverage.copy(snapshotPrefix = 1L, appliedPrefix = 1L))
+            assertEquals(1, inbox.markRevoked(first.operationId, "AUTH_REVOKED", "digest", NOW))
+            assertEquals(0L, inbox.findCoverage(space, lane, actor)?.appliedPrefix)
+            SyncCoverageProgress.advanceLocked(db, scope)
+        }
+        val revoked = checkNotNull(inbox.findCoverage(space, lane, actor))
+        assertEquals(0L, revoked.appliedPrefix)
+        assertEquals(0L, revoked.retainedPrefix)
+        assertEquals(1L, revoked.receivedPrefix)
+        assertEquals(1L, revoked.processedPrefix)
+        assertEquals(1L, revoked.snapshotPrefix)
+        receiver.ingest(listOf(next), NOW)
+        checkpoint(db, 2L)
+        val report = projection(db).run { assertEquals(next.operationId, it.operationId) }
+        assertEquals(listOf(next.operationId), report.appliedOperationIds)
+        assertEquals(revoked.copy(receivedPrefix = 2L, processedPrefix = 2L), inbox.findCoverage(space, lane, actor))
+        assertTrue(db.syncRuntimeDao().readerCutPrefixes(space).isEmpty())
+    }
+
+    /** 恢复日志中保存的是撤销之前的进度；重复完成分页安装仍以本地首条真实拒绝为准。 */
+    @Test fun pagedCompletionBoundsBothPrefixesAndPreservesProcessedTail(): Unit = fixture { db, receiver, grant ->
+        val inbox = db.syncInboxDao()
+        val coverage = SyncPagedInstallCoverage(db)
+        val operations = (1L..4L).map { envelope(grant, it) }
+        receiver.ingest(operations, NOW)
+        db.withTransaction {
+            // 安装期间已处理到第四条，早先 journal 只保留了四条原始日志的接收进度。
+            val previous = coverage.current(space)
+            for (operation in operations) assertEquals(1, inbox.markApplied(operation.operationId, NOW))
+            val row = checkNotNull(inbox.findCoverage(space, lane, actor))
+            inbox.upsertCoverage(row.copy(appliedPrefix = 4L, processedPrefix = 4L))
+            assertEquals(1, inbox.markRevoked(operations[2].operationId, "AUTH_REVOKED", "third", NOW))
+            assertEquals(1, inbox.markRevoked(operations[1].operationId, "AUTH_REVOKED", "second", NOW))
+            val manifest = SyncPagedSnapshotManifest(
+                formatVersion = PAGED_SNAPSHOT_FORMAT, snapshotBundleId = "bundle", sourceSnapshotBundleId = "source",
+                syncSpaceId = space, snapshotClass = "WORKING", genesisBaselineId = "genesis", crossDbCutId = "cut",
+                policyHash = "policy", capturedAt = NOW, authorDeviceId = author, rootHash = "root", authorSignature = "signature",
+                lanes = listOf(SyncSnapshotLanePages(replicationLaneId = lane, frontierJson = """{"$actor":3}""",
+                    pageHashes = emptyList(), recordCount = 0L)),
+                coverage = mapOf(lane to mapOf(actor to 3L)), requiredCoreShardIds = emptyList(),
+                authStabilityCheckpoint = null, coverageCommitment = null,
+            )
+            repeat(2) { coverage.finish(SyncPagedInstallCoverage.Finish(manifest, previous, NOW)) }
+            assertEquals(row.copy(appliedPrefix = 1L, retainedPrefix = 1L, snapshotPrefix = 3L, processedPrefix = 4L),
+                inbox.findCoverage(space, lane, actor))
+        }
+    }
+
+    /** 旧库已越过拒绝点时，首次读取前修正；稳定 GC 不倒退，其他 actor 保持原样。 */
+    @Test fun openedReaderRepairsOnlyStaleRejectedPrefixes(): Unit = fixture { db, _, _ ->
+        val inbox = db.syncInboxDao()
+        val stale = SyncCoverageEntity(
+            syncSpaceId = space, replicationLaneId = lane, actorIncarnationId = actor, receivedPrefix = 9L,
+            appliedPrefix = 9L, retainedPrefix = 7L, snapshotPrefix = 8L, stableGcPrefix = 4L, processedPrefix = 9L, updatedAt = NOW,
+        )
+        val unaffected = stale.copy(actorIncarnationId = "other")
+        inbox.upsertCoverage(stale)
+        inbox.upsertCoverage(unaffected)
+        for (seq in listOf(8L, 6L)) {
+            inbox.insertIgnore(SyncInboxOperationEntity(
+                operationId = "rejected-$seq", syncSpaceId = space, actorIncarnationId = actor,
+                replicationLaneId = lane, sequence = seq, state = "REJECTED", operationJson = "{}", receivedAt = NOW,
+            ))
+        }
+        val sql = db.openHelper.writableDatabase
+        val plan = sql.query("EXPLAIN QUERY PLAN $REJECTED_COVERAGE_LIMITS").use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(cursor.getColumnIndexOrThrow("detail"))) }
+        }
+        assertTrue(plan.toString(), plan.any { "SEARCH" in it && "index_sync_inbox_operation_syncSpaceId_state_receivedAt" in it })
+        repairRejectedCoverage(sql)
+        assertEquals(stale.copy(appliedPrefix = 5L, retainedPrefix = 5L), inbox.findCoverage(space, lane, actor))
+        assertEquals(unaffected, inbox.findCoverage(space, lane, unaffected.actorIncarnationId))
+        sql.execSQL("""CREATE TRIGGER forbid_clean_rewrite BEFORE UPDATE ON sync_coverage
+            BEGIN SELECT RAISE(ABORT,'already_repaired'); END""")
+        repairRejectedCoverage(sql)
+    }
+
     /** 撤销只拒绝切点以后的操作；重复传输不覆盖首次拒绝，也不把同一操作同时计入 ACK 和拒绝。 */
     @Test fun revokedTailCommitsOnceAndNeverBecomesRetained(): Unit = fixture(owner = "owner") { db, receiver, grant ->
         val accepted = envelope(grant, 1L)

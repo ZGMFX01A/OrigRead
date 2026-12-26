@@ -43,6 +43,32 @@ BEGIN
 END
 """
 
+/** 按空间查状态索引中的拒绝行，再按主键定位覆盖；普通启动不遍历已应用的历史日志。 */
+internal const val REJECTED_COVERAGE_LIMITS = """
+SELECT c.rowid AS coverageId, MIN(i.sequence) - 1 AS accepted
+FROM (SELECT DISTINCT syncSpaceId FROM sync_coverage) spaces
+CROSS JOIN sync_inbox_operation i INDEXED BY index_sync_inbox_operation_syncSpaceId_state_receivedAt
+CROSS JOIN sync_coverage c
+WHERE i.syncSpaceId=spaces.syncSpaceId AND i.state='REJECTED'
+  AND c.syncSpaceId=i.syncSpaceId AND c.replicationLaneId=i.replicationLaneId
+  AND c.actorIncarnationId=i.actorIncarnationId
+  AND i.sequence>c.stableGcPrefix AND i.sequence<=MAX(c.appliedPrefix,c.retainedPrefix)
+GROUP BY c.rowid
+"""
+
+/** 旧版快照可把已回退的前缀重新抬高。仅活库打开时查漏，实际写入在同一语句重新裁定。 */
+internal fun repairRejectedCoverage(db: SupportSQLiteDatabase) {
+    val stale = db.query("$REJECTED_COVERAGE_LIMITS LIMIT 1").use { it.moveToFirst() }
+    if (!stale) return
+    db.execSQL("""
+        WITH limits AS ($REJECTED_COVERAGE_LIMITS)
+        UPDATE sync_coverage SET (appliedPrefix, retainedPrefix) = (
+            SELECT MIN(appliedPrefix,accepted), MIN(retainedPrefix,accepted)
+            FROM limits WHERE coverageId=sync_coverage.rowid
+        ) WHERE rowid IN (SELECT coverageId FROM limits)
+    """)
+}
+
 /** v32→v33 只新增完整性元数据，不重建业务库或重写历史身份。 */
 val MIGRATION_32_33 = object : Migration(32, 33) {
     override fun migrate(db: SupportSQLiteDatabase) {

@@ -61,6 +61,7 @@ import me.ash.reader.infrastructure.sync.core.SyncSnapshotAuthorityRevisionDao
 import me.ash.reader.infrastructure.sync.core.SyncActorIsolationEntity
 import me.ash.reader.infrastructure.sync.core.SyncIntegrityDao
 import me.ash.reader.infrastructure.sync.core.SYNC_REJECTION_REWIND_TRIGGER
+import me.ash.reader.infrastructure.sync.core.repairRejectedCoverage
 import me.ash.reader.infrastructure.sync.core.MIGRATION_31_32
 import me.ash.reader.infrastructure.sync.core.SyncTrustedDeviceDao
 import me.ash.reader.infrastructure.sync.core.SyncTrustedDeviceEntity
@@ -223,6 +224,7 @@ abstract class AndroidDatabase : RoomDatabase() {
                         // 新安装与升级都具备拒绝前缀回退规则。
                         db.execSQL(SYNC_REJECTION_REWIND_TRIGGER)
                         db.execSQL("PRAGMA synchronous = FULL")
+                        repairRejectedCoverage(db)
                         me.ash.reader.infrastructure.sync.core.installActorAuthorTrigger(db)
                         me.ash.reader.infrastructure.sync.core.SyncSnapshotAuthorityRevisions.install(db)
                     }
