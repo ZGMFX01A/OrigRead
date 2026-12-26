@@ -56,7 +56,7 @@ class AndroidSyncSessionCoordinator @Inject constructor(
         options: SyncSessionOptions = SyncSessionOptions(),
     ): AndroidSyncSessionRunResult {
         val peer = handshake.open(syncSpaceId, session, options)
-        val auth = handshake.authority(peer, endpoints.remote)
+        val auth = handshake.authority(peer)
         auth.exchange()
         val progress = SyncSessionProgressLog(peer)
         val tail = SyncSessionTail(peer, snapshots, endpoints.inbox)

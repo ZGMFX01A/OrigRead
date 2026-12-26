@@ -15,6 +15,24 @@ import org.junit.Test
 import org.mockito.kotlin.*
 
 class AndroidSyncSessionCoordinatorTest {
+    /** 非 AUTH 场景也必须有真实、有序的签名历史，不能让两份空账本充当已完成授权。 */
+    private companion object {
+        val history: SyncAuthLedgerPage by lazy {
+            val keys = SyncDeviceSigningKeyStore()
+            val payload = """{"ownerPublicKeySpkiBase64":"${keys.publicKeySpkiBase64("local")}"}"""
+            val root = SyncAuthWireCodec.sign(SyncAuthProtocolObject(
+                authObjectId = "", syncSpaceId = "space", authEpoch = 0, objectType = SyncAuthObjectType.SPACE_ROOT,
+                authorDeviceId = "local", ownerDeviceId = "local", payloadJson = payload, payloadHash = "",
+                signingDigest = "", authorSignature = "",
+            ), keys)
+            val grant = SyncAuthWireCodec.sign(root.copy(
+                authSequence = 1L, objectType = SyncAuthObjectType.MEMBER_GRANT, targetDeviceId = "peer",
+                payloadJson = """{"publicKeySpkiBase64":"${keys.publicKeySpkiBase64("peer")}"}""",
+            ), keys)
+            SyncAuthLedgerPage(objects = listOf(root, grant), ownerDeviceId = "local")
+        }
+    }
+
     private class Fixture {
         val db: AndroidDatabase = mock()
         val operations: SyncOperationDao = mock()
@@ -101,8 +119,9 @@ class AndroidSyncSessionCoordinatorTest {
                         .firstOrNull { it.capsuleId == call.getArgument<String>(1) }
                 }
                 whenever(session.negotiateProtocolAndCapabilities()).thenReturn(SyncSessionNegotiation("space", "local", "peer", SyncPeerCapabilities()))
-                whenever(session.getAuthLedger()).thenReturn(SyncAuthLedgerPage())
-                whenever(auth.getAuthLedger("space")).thenReturn(SyncAuthLedgerPage())
+                whenever(session.getAuthLedger()).thenReturn(history)
+                whenever(auth.getAuthLedger("space")).thenReturn(history)
+                whenever(auth.appendAuthObjects(eq("space"), eq(emptyList()), any())).thenReturn(history)
                 whenever(session.getRemoteStateVector()).thenReturn(SyncStateVectorResponse())
                 whenever(remote.coverage("space")).thenReturn(SyncCoverageVector())
                 whenever(builder.buildPending(any(), any(), any())).thenReturn(0)
@@ -114,6 +133,11 @@ class AndroidSyncSessionCoordinatorTest {
         }
         /** 标准 LAN 的分页必选能力。 */
         suspend fun lan() {
+            val identity = SyncConfirmedIdentity("peer", "key")
+            whenever(session.authenticatedLanPeer).thenReturn(identity)
+            whenever(auth.isPairedMember("space", identity)).thenReturn(true)
+            whenever(remote.trustedPeer("space", "peer")).thenReturn(SyncPeerKey("key"))
+            whenever(auth.findActiveGrant("space", "peer")).thenReturn(ActiveAuthGrant("peer-grant", 1L, false))
             val caps = SyncPeerCapabilities(syncCompatibilityVersion = SYNC_COMPATIBILITY_VERSION, pagedSnapshots = true)
             whenever(session.negotiateProtocolAndCapabilities()).thenReturn(SyncSessionNegotiation("space", "local", "peer", caps))
         }
@@ -144,7 +168,7 @@ class AndroidSyncSessionCoordinatorTest {
         /** 使维护走到真实发布边界，发布或压缩的失败由各测试独立指定。 */
         suspend fun owner() {
             whenever(auth.findActiveGrant("space", "local")).thenReturn(ActiveAuthGrant("grant", 1, true))
-            whenever(auth.getAuthLedger("space")).thenReturn(SyncAuthLedgerPage(authStabilityCheckpointId = "proof"))
+            whenever(auth.getAuthLedger("space")).thenReturn(history.copy(authStabilityCheckpointId = "proof"))
             val cut = SyncGenesisCutoverResult("space", "session", "baseline", "cut", "working", 0)
             whenever(exporter.runPaged(any())).thenReturn(cut)
             whenever(exporter.run(any(), anyOrNull(), any(), any())).thenReturn(cut)
@@ -153,8 +177,6 @@ class AndroidSyncSessionCoordinatorTest {
         /** 模拟日志已获 ACK、附件仍留在本轮队列的时点，不预置任何分页正文。 */
         suspend fun queuedAttachment(io: SyncSessionBlobIO): Pair<SyncOperationBlobs, SyncSessionAuthority> {
             lan()
-            whenever(remote.trustedPeer("space", "peer")).thenReturn(SyncPeerKey("key"))
-            whenever(auth.findActiveGrant("space", "peer")).thenReturn(ActiveAuthGrant("peer-grant", 1L, false))
             val peer = handshake.open("space", session, SyncSessionOptions())
             val view = SyncRemoteWindow(peer)
             view.refresh()
@@ -163,7 +185,7 @@ class AndroidSyncSessionCoordinatorTest {
             val payload = Json.encodeToString(mapOf("blobRefs" to listOf(ref)))
             whenever(applier.canApplyWithoutBlob("message", "attachment")).thenReturn(true)
             queue.upload(listOf(envelope().copy(replicationLaneId = "AI_HISTORY", entityType = "message", payloadJson = payload)))
-            return queue to handshake.authority(peer, remote)
+            return queue to handshake.authority(peer)
         }
 
         /** 完整签名操作的最小输入，便于按用例替换空间和 ID。 */
@@ -545,7 +567,7 @@ class AndroidSyncSessionCoordinatorTest {
         assertEquals("AUTH_STABILITY_PENDING", f.coordinator.run("space", f.session, options).maintenanceStatus)
         verifyNoInteractions(f.exporter)
         f.owner()
-        whenever(f.auth.getAuthLedger("space")).thenReturn(SyncAuthLedgerPage())
+        whenever(f.auth.getAuthLedger("space")).thenReturn(history)
         repeat(2) {
             assertEquals("AUTH_STABILITY_PENDING", f.coordinator.run("space", f.session, options).maintenanceStatus)
         }
@@ -654,7 +676,7 @@ class AndroidSyncSessionCoordinatorTest {
         val io = mock<SyncSessionBlobIO>()
         val (queue, authority) = f.queuedAttachment(io)
         authority.exchange()
-        whenever(f.auth.findActiveGrant("space", "peer")).thenReturn(null)
+        whenever(f.auth.isPairedMember("space", SyncConfirmedIdentity("peer", "key"))).thenReturn(false)
         val error = runCatching { queue.flushUploads(authority) }.exceptionOrNull()
         assertTrue(error?.message.orEmpty().startsWith("AUTH_REVOKED"))
         verifyNoInteractions(io)

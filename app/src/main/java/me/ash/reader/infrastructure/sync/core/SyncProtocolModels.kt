@@ -306,9 +306,11 @@ data class SyncBlobPersistedAckWire(
 )
 
 interface SyncEndpointSession {
+    /** 仅完成当前 LAN 挑战的会话携带已核对的设备与公钥，云服务器不是设备。 */
+    val authenticatedLanPeer: SyncConfirmedIdentity?
     suspend fun negotiateProtocolAndCapabilities(): SyncSessionNegotiation
-    suspend fun getAuthLedger(): SyncAuthLedgerPage = SyncAuthLedgerPage()
-    suspend fun pushAuthObjects(objects: List<SyncAuthProtocolObject>): SyncAuthLedgerPage = SyncAuthLedgerPage()
+    suspend fun getAuthLedger(): SyncAuthLedgerPage
+    suspend fun pushAuthObjects(objects: List<SyncAuthProtocolObject>): SyncAuthLedgerPage
     suspend fun getRemoteStateVector(): SyncStateVectorResponse
     suspend fun requestOperations(ranges: List<SyncRangeWire>, cursor: SyncCursorWire? = null): SyncOperationPage
     suspend fun pushOperations(batch: List<SyncOperationEnvelope>): SyncOperationBatchResult

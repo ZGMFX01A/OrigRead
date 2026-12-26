@@ -249,8 +249,8 @@ class AndroidSyncLanSocketListener @Inject constructor(
         val device = checkNotNull(request.headers[SyncHttpAuthCanonicalizer.HEADER_DEVICE_ID]) { "AUTH_FAILED" }
         val peer = checkNotNull(trustedPeers["$space\u0000$device"]) { "AUTH_FAILED" }
         check(peer.key.status == "ACTIVE") { "AUTH_REVOKED" }
-        val history = authLedgerService.getAuthLedger(space).objects
-        check(history.isEmpty() || AndroidSyncAuthLedgerService.computeActiveGrant(history, device) != null) { "AUTH_REVOKED" }
+        val identity = SyncConfirmedIdentity(device, peer.key.publicKeySpkiBase64)
+        check(authLedgerService.isPairedMember(space, identity)) { "AUTH_REVOKED" }
         val timestamp = checkNotNull(request.headers[SyncHttpAuthCanonicalizer.HEADER_TIMESTAMP]) { "AUTH_FAILED" }
         val now = System.currentTimeMillis()
         check(checkNotNull(timestamp.toLongOrNull()) in (now - SyncHttpAuthCanonicalizer.MAX_CLOCK_SKEW_MS)..
@@ -318,8 +318,9 @@ class AndroidSyncLanSocketListener @Inject constructor(
         if (peer == null || peer.syncSpaceId != syncSpaceId || peer.key.status == "REVOKED") {
             return jsonResponse(403, ErrorResponse("AUTH_FAILED", "Active peer pairing is required"))
         }
-        val ledger = authLedgerService.getAuthLedger(syncSpaceId)
-        if (ledger.objects.isNotEmpty() && AndroidSyncAuthLedgerService.computeActiveGrant(ledger.objects, remoteDeviceId) == null) {
+        // 读请求体时可能已提交撤销或换钥；不能只依赖读头前的核验。
+        val identity = SyncConfirmedIdentity(remoteDeviceId, peer.key.publicKeySpkiBase64)
+        if (!authLedgerService.isPairedMember(syncSpaceId, identity)) {
             return jsonResponse(403, ErrorResponse("AUTH_REVOKED", "Device has no active authorization"))
         }
 

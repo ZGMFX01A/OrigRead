@@ -58,7 +58,7 @@ class SyncLanPeerConnector @Inject constructor(
     internal suspend fun <T> connect(
         endpoint: SyncEndpointEntity,
         client: OkHttpClient,
-        execute: suspend (OkHttpClient) -> T,
+        execute: suspend (OkHttpClient, SyncConfirmedIdentity) -> T,
     ): T = withContext(Dispatchers.IO) {
         val device = endpoint.pairedDeviceId() ?: error("LAN endpoint has no paired device identity")
         val trusted = database.syncTrustedDeviceDao()
@@ -74,7 +74,7 @@ class SyncLanPeerConnector @Inject constructor(
         )
         withSyncRelease({ tls.close() }) {
             trusted.updateLastSeen(peer.syncSpaceId, peer.deviceId, System.currentTimeMillis())
-            execute(tls.client)
+            execute(tls.client, SyncConfirmedIdentity(peer.deviceId, peer.staticPublicKey))
         }
     }
 }
@@ -125,7 +125,7 @@ class SyncOutboundConnections @Inject constructor(
     ): T {
         val endpoint = target.endpoint
         val ticket = target.lan
-        val open: suspend (OkHttpClient) -> T = { transport ->
+        val open: suspend (OkHttpClient, SyncConfirmedIdentity?) -> T = { transport, peer ->
             val session = AndroidSyncHttpEndpointSession(
                 client = transport,
                 baseUrl = endpoint.baseUrl,
@@ -133,6 +133,7 @@ class SyncOutboundConnections @Inject constructor(
                 deviceId = deviceId,
                 accessToken = endpoint.accessToken,
                 signingKeys = signingKeys,
+                authenticatedLanPeer = peer,
             )
             withSyncRelease({
                 ticket?.remove(session)
@@ -148,6 +149,6 @@ class SyncOutboundConnections @Inject constructor(
             checkNotNull(ticket).checkCurrent()
             return lan.connect(endpoint, client, open)
         }
-        return open(client.newBuilder().followRedirects(false).followSslRedirects(false).build())
+        return open(client.newBuilder().followRedirects(false).followSslRedirects(false).build(), null)
     }
 }

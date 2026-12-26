@@ -75,8 +75,7 @@ class SyncSessionHandshake @Inject constructor(
     }
 
     /** 每次协议执行独立持有凭据交换入口，分页传输使用实时策略。 */
-    internal fun authority(peer: SyncSessionPeer, remote: SyncRemoteApplyCoordinator) =
-        SyncSessionAuthority(peer, ledger, SyncSessionAuthority.Access(remote, policies))
+    internal fun authority(peer: SyncSessionPeer) = SyncSessionAuthority(peer, ledger, policies)
 
     /** Cloud 没有 LAN 配对 ID，仍须检查回显、空间和对端非本机。 */
     private suspend fun verifyIdentity(result: SyncSessionNegotiation, space: String, pairedDevice: String?) {
@@ -112,18 +111,55 @@ class SyncSessionHandshake @Inject constructor(
 internal class SyncSessionAuthority(
     private val peer: SyncSessionPeer,
     private val ledger: AndroidSyncAuthLedgerService,
-    private val access: Access,
+    private val policies: SyncLocalLanePolicy,
 ) {
-    class Access(val remote: SyncRemoteApplyCoordinator, val policies: SyncLocalLanePolicy)
-
-    /** 导入对端授权后再发布本机账本，回包同样走正式验证及持久化。 */
+    /** 先接收撤销，再发送缺失的完整签名后缀。网络等待期间不持有 Room 连接。 */
     suspend fun exchange() {
-        val remote = peer.session.getAuthLedger()
-        ledger.appendAuthObjects(peer.space, remote.objects, peer.now)
-        val local = ledger.getAuthLedger(peer.space)
-        if (local.objects.isNotEmpty()) {
-            val received = peer.session.pushAuthObjects(local.objects)
-            ledger.appendAuthObjects(peer.space, received.objects, peer.now)
+        requireActivePeer()
+        val remote = peer.session.getAuthLedger().objects
+        val before = ledger.getAuthLedger(peer.space).objects
+        val tail = remoteSuffix(before, remote)
+        // 空后缀仍从已提交账本恢复当前成员投影，不能沿用上次连接的身份缓存。
+        val current = ledger.appendAuthObjects(peer.space, tail, SyncAuthAppend(peer.now)).objects
+        check(current.isNotEmpty()) { "AUTH_FAILED: confirmed Space root and device grant are required" }
+        requireActivePeer()
+        if (remote.size == current.size) return
+        val pending = current.drop(remote.size)
+        val receipt = peer.session.pushAuthObjects(pending).objects
+        val concurrent = remoteSuffix(current, receipt)
+        check(receipt.size >= current.size) { "AUTH_FAILED: incomplete AUTH commit receipt" }
+        ledger.appendAuthObjects(peer.space, concurrent, SyncAuthAppend(peer.now))
+        requireActivePeer()
+    }
+
+    /** 共同段按全部签名内容比较；Map 以键值而非序列化顺序比较，不能仅凭 ID 认定成功。 */
+    private fun remoteSuffix(
+        local: List<SyncAuthProtocolObject>,
+        remote: List<SyncAuthProtocolObject>,
+    ): List<SyncAuthProtocolObject> {
+        val common = minOf(local.size, remote.size)
+        for (index in 0 until common) {
+            val value = remote[index]
+            if (local[index] == value) continue
+            SyncAuthWireCodec.validate(value)
+            check(value.syncSpaceId == peer.space) { "AUTH_SPACE_MISMATCH" }
+            error("AUTH_COLLISION: divergent AUTH history")
+        }
+        // 单次追加可排序；完整远端历史不能通过排序合并重复项来掩盖缺失或回退。
+        for (index in maxOf(1, common) until remote.size) {
+            check(AndroidSyncAuthLedgerService.AUTH_ORDER.compare(remote[index - 1], remote[index]) < 0) {
+                "AUTH_SEQUENCE_GAP: expected ordered AUTH history"
+            }
+        }
+        return remote.drop(common)
+    }
+
+    /** 云端不等同设备；LAN 对端必须仍持有当前授权，包含刚收到撤销的情形。 */
+    private suspend fun requireActivePeer() {
+        if (!peer.paged) return
+        val identity = checkNotNull(peer.session.authenticatedLanPeer) { "AUTH_FAILED: missing LAN session identity" }
+        check(identity.deviceId == peer.negotiation.remoteDeviceId && ledger.isPairedMember(peer.space, identity)) {
+            "AUTH_REVOKED: LAN peer is not active"
         }
     }
 
@@ -142,7 +178,7 @@ internal class SyncSessionAuthority(
 
     /** 接受历史缺口必须绑定恢复变体及其已核实的外部覆盖。 */
     suspend fun accept(id: String, coverage: SyncCoverage?): SyncAuthProtocolObject {
-        val issued = ledger.issueStabilityCheckpoint(peer.space, peer.now, id, coverage)
+        val issued = ledger.issueStabilityCheckpoint(peer.space, peer.now, SyncSnapshotAcceptance(id, coverage))
             ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: current device is not OWNER for Recovery acceptance")
         exchange()
         return issued
@@ -150,13 +186,8 @@ internal class SyncSessionAuthority(
 
     /** 分页按固定范围复核，延迟操作附件按实际拥有者复核，不能借用另一条队列的许可。 */
     suspend fun authorize(lanes: Set<String>, view: SyncRemoteWindow) {
-        if (peer.paged) {
-            val id = peer.negotiation.remoteDeviceId
-            check(access.remote.trustedPeer(peer.space, id) != null && ledger.findActiveGrant(peer.space, id) != null) {
-                "AUTH_REVOKED: LAN peer is not active"
-            }
-        }
-        val current = access.policies.read(peer.space)
+        requireActivePeer()
+        val current = policies.read(peer.space)
         check(lanes.all { current.enabled(it) && view.policy.enabled(it) }) {
             "LANE_POLICY_BLOCKED: selected scope changed during transfer"
         }

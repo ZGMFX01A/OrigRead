@@ -192,7 +192,7 @@ class SyncPagedSessionSnapshots @Inject constructor(
         val scope = manifest.lanes.map { it.replicationLaneId }.toSet()
         requireBinding(session)
         check(session.lanes.containsAll(scope)) { "LANE_POLICY_BLOCKED: unfinished install scope is no longer available" }
-        SyncSessionAuthority(peer, auth, SyncSessionAuthority.Access(remote, localPolicy)).authorize(scope, view)
+        SyncSessionAuthority(peer, auth, localPolicy).authorize(scope, view)
         validation.verifyAuthor(manifest)
         val stage = requireInstallSource(session, manifest)
         val source = if (stage == null) SyncInstallSource.outbound(peer) else SyncInstallSource(

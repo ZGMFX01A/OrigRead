@@ -304,6 +304,48 @@ class SyncPairingEndpointsDeviceTest {
         assertTrue(retained().isEmpty())
     }
 
+    /** 同一设备 ID 不能用另一套可独立验签的密钥接管 OWNER。原交接和恢复证明均为真实签名。 */
+    @Test fun ownerChangeCannotSubstitutePreviouslyGrantedKey(): Unit = revocationCase {
+        val before = history()
+        val root = before.first()
+        val nextEpoch = root.authEpoch + 1L
+        val substitute = "replacement-owner"
+        val recovery = SyncAuthWireCodec.ownerRecoverySigningMaterial("reader", nextEpoch, device, emptyMap())
+        val acceptance = recovery.replaceFirst("ORIGREAD_OWNER_RECOVERY_PROOF_V1", "ORIGREAD_OWNER_TRANSFER_ACCEPTANCE_V1")
+        val payload = buildJsonObject {
+            put("publicKeySpkiBase64", keys.publicKeySpkiBase64(substitute))
+            put("ownerAcceptanceSignature", keys.signBase64(substitute, acceptance.toByteArray()))
+            put("recoveryProof", keys.signBase64(root.authorDeviceId, recovery.toByteArray()))
+        }
+        for (type in listOf(SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY)) {
+            val request = root.copy(
+                authEpoch = nextEpoch, objectType = type, ownerDeviceId = device,
+                targetDeviceId = device, payloadJson = payload.toString(),
+            )
+            val signed = SyncAuthWireCodec.sign(request, keys)
+            val failure = runCatching { ledger.appendAuthObjects("reader", listOf(signed)) }.exceptionOrNull()
+            assertEquals("AUTH_FAILED: owner transition target key is not confirmed", failure?.message)
+            assertEquals(before, history())
+        }
+    }
+
+    /** 同批撤销后收到不连续的签名，整批应回滚，持久信任和 LAN 内存投影都不得提前失效。 */
+    @Test fun brokenTailRollsBackRevocationAndTrust(): Unit = revocationCase {
+        val before = history()
+        val grant = before.last()
+        val revoke = SyncAuthWireCodec.sign(grant.copy(
+            authSequence = grant.authSequence + 1L, objectType = SyncAuthObjectType.MEMBER_REVOKE,
+            revokeCutoffByActorLane = emptyMap(), payloadJson = """{"targetDeviceId":"$device"}""",
+        ), keys)
+        val gap = SyncAuthWireCodec.sign(grant.copy(authSequence = revoke.authSequence + 2L), keys)
+        val failure = runCatching { ledger.appendAuthObjects("reader", listOf(revoke, gap)) }.exceptionOrNull()
+        assertEquals("AUTH sequence must advance contiguously", failure?.message)
+        assertEquals(before, history())
+        assertEquals("TRUSTED", db.syncTrustedDeviceDao().find("reader", device)?.trustState)
+        assertEquals("ACTIVE", authority.trusted("reader", device)?.status)
+        assertEquals(grant.authObjectId, ledger.findActiveGrant("reader", device)?.authGrantId)
+    }
+
     /** 已知作者即使还没有本机收件进度，接收与签发撤销也必须遵守同一签名下限。 */
     @Test fun boundActorWithoutLocalProgressKeepsSignedFloor(): Unit = revocationCase {
         val previous = mapOf("bound" to BASELINE)
@@ -399,7 +441,8 @@ class SyncPairingEndpointsDeviceTest {
         authority: SyncOperationAuthority = SyncOperationAuthority(db, SyncValidatedAuthObjects(), keys),
     ): AndroidSyncAuthLedgerService {
         val graph = EntryPointAccessors.fromApplication(app, ReaderBodyTestGraph::class.java)
-        return AndroidSyncAuthLedgerService(db, keys, SyncRemoteApplyCoordinator(db, authority, graph.applier()))
+        val remote = SyncRemoteApplyCoordinator(db, authority, graph.applier())
+        return AndroidSyncAuthLedgerService(db, keys, SyncAuthLedgerStore(db, remote, SyncValidatedAuthObjects()))
     }
 
     /** 建立首次授权和待撤销的对端成员。 */

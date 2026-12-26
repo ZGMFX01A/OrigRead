@@ -30,6 +30,7 @@ class AndroidSyncHttpEndpointSession(
     private val deviceId: String,
     private val accessToken: String? = null,
     private val signingKeys: SyncDeviceSigningKeyStore? = null,
+    override val authenticatedLanPeer: SyncConfirmedIdentity? = null,
 ) : SyncEndpointSession {
     private val baseUrl = baseUrl.trimEnd('/')
     private var snapshotCommitJobsV1 = false

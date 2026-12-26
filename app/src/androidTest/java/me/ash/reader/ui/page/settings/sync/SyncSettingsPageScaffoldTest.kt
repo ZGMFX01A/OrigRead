@@ -18,6 +18,7 @@ import me.ash.reader.infrastructure.sync.core.AndroidSyncSettingsScope
 import me.ash.reader.infrastructure.sync.core.SyncManagerState
 import me.ash.reader.infrastructure.sync.core.SyncSpaceLifecycleState
 import me.ash.reader.infrastructure.sync.core.SyncSettingsDevice
+import me.ash.reader.infrastructure.sync.core.SyncTrustedDeviceEntity
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -53,6 +54,21 @@ class SyncSettingsPageScaffoldTest {
         compose.onNodeWithText("简洁模式").performClick()
         scrollTo("局域网设备")
         compose.runOnIdle { assertEquals(listOf(true, false), modes) }
+    }
+
+    /** 账本已换钥，原配对既不能立即同步也不能发起只接受 TRUSTED 的撤销。 */
+    @Test fun changedKeyRequiresRePairing() {
+        val device = SyncTrustedDeviceEntity(
+            id = "space:old", syncSpaceId = "ui-fixture-space", deviceId = "old", staticPublicKey = "old-key",
+            fingerprint = "old-fingerprint", displayName = "测试电脑", platform = "DESKTOP",
+            trustState = "PROVISIONAL", pairedAt = 1L, lastSeenAt = 1L,
+        )
+        showPage(SyncSpaceLifecycleState.ACTIVE, SyncSettingsEndpointState(scope, emptyList()), listOf(device))
+        compose.onNodeWithText("高级模式").performClick()
+        scrollTo("[DESKTOP] 待重新配对")
+        compose.onNodeWithText("撤销").assertDoesNotExist()
+        scrollTo("设备密钥已更换，请扫描附近设备或手动连接，重新核对配对码。")
+        saveScaffoldScreenshot("sync-settings-repair.png")
     }
 
     /** 端点查询失败时不允许把空列表当成首次添加。 */
@@ -107,7 +123,11 @@ class SyncSettingsPageScaffoldTest {
     }
 
     /** 使用实际设置列表和用户意图边界，不连接设备或替换 Android 系统类。 */
-    private fun showPage(lifecycle: SyncSpaceLifecycleState, endpoints: SyncSettingsEndpointState) {
+    private fun showPage(
+        lifecycle: SyncSpaceLifecycleState,
+        endpoints: SyncSettingsEndpointState,
+        devices: List<SyncTrustedDeviceEntity> = emptyList(),
+    ) {
         val localState = SyncSettingsPageLocalState(initialAdvancedMode = false) { modes += it }
         val actions = SyncSettingsPageActions(intents, localState) { action -> action() }
         val managerState = SyncManagerState(
@@ -115,6 +135,7 @@ class SyncSettingsPageScaffoldTest {
             deviceId = "ui-fixture-device",
             syncSpaceId = scope.syncSpaceId,
             syncSpaceLifecycleState = lifecycle.name,
+            trustedDevices = devices,
         )
         val page = SyncSettingsLoad.Ready(managerState, endpoints, emptyList())
         compose.setContent {

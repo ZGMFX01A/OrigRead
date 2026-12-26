@@ -153,7 +153,7 @@ class SyncOutboundLifetimeTest {
             enabled = false
             assertTrue(lan.pause().isEmpty())
             enabled = true
-            it.getArgument<suspend (OkHttpClient) -> Unit>(2)(client)
+            it.getArgument<suspend (OkHttpClient, SyncConfirmedIdentity) -> Unit>(2)(client, SyncConfirmedIdentity("peer", "key"))
         }
         val failure = runCatching {
             connections.run(queued, "device") { fail("protocol entered after LAN pause") }

@@ -104,6 +104,9 @@ class SyncPagedSessionRecoveryTest {
             whenever(runtime.findDeviceIdentity()).thenReturn(
                 SyncDeviceIdentityEntity(deviceId = "owner", witnessId = "witness", createdAt = 1L, updatedAt = 1L),
             )
+            val identity = SyncConfirmedIdentity("peer", "key")
+            whenever(peer.authenticatedLanPeer).thenReturn(identity)
+            whenever(paged.auth.isPairedMember("space", identity)).thenReturn(true)
             whenever(paged.remote.trustedPeer("space", "peer")).thenReturn(SyncPeerKey("key"))
             whenever(paged.auth.findActiveGrant("space", "peer")).thenReturn(ActiveAuthGrant("grant", 1L, false))
             whenever(paged.localPolicy.read("space")).thenReturn(emptyMap())
@@ -341,7 +344,7 @@ class SyncPagedSessionRecoveryTest {
         val f = Fixture()
         f.prepare()
         val peer = f.fencedPeer()
-        whenever(f.paged.auth.findActiveGrant("space", "peer")).thenReturn(null)
+        whenever(f.paged.auth.isPairedMember("space", SyncConfirmedIdentity("peer", "key"))).thenReturn(false)
         val failure = runCatching { f.paged.resume(peer) }.exceptionOrNull()
         assertTrue(failure?.message.orEmpty().startsWith("AUTH_REVOKED"))
         verify(f.paged.installer, never()).install(any())

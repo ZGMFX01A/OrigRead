@@ -436,7 +436,7 @@ private fun AdvancedConnectionActions(actions: SyncSettingsPageActions) {
 /** 可信设备区段仅在存在本地授权记录时出现。 */
 private fun LazyListScope.addTrustedDeviceItems(model: SyncSettingsContentState, actions: SyncSettingsPageActions) {
     if (model.managerState.trustedDevices.isEmpty()) return
-    item { PaddingHeader("已受信任设备 (Trusted Devices)") }
+    item { PaddingHeader("配对设备") }
     items(model.managerState.trustedDevices, key = { "device-${it.deviceId}" }) { device ->
         val target = SyncSettingsDevice(model.endpointSettings.scope, device)
         val busy = SettingsAction.Device(device.id) in model.actionState.activeActions
@@ -464,15 +464,21 @@ private fun TrustedDeviceCard(target: SyncSettingsDevice, busy: Boolean, intents
 /** 可信设备标签、指纹和首次配对时间。 */
 @Composable
 private fun RowScope.TrustedDeviceDetails(device: SyncTrustedDeviceEntity, revoked: Boolean, pairedAt: String) {
+    val status = when (device.trustState) {
+        TRUSTED_STATE -> "已信任"
+        REVOKED_STATE -> "已撤销"
+        PENDING_PAIR_STATE -> "待重新配对"
+        else -> device.trustState
+    }
     Column(modifier = Modifier.weight(1f)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(device.displayName, style = MaterialTheme.typography.titleSmall)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                "[${device.platform}] ${if (revoked) "已撤销" else "ACTIVE"}",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (revoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-            )
+        Text(device.displayName, style = MaterialTheme.typography.titleSmall)
+        Text(
+            "[${device.platform}] $status",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (revoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+        )
+        if (device.trustState == PENDING_PAIR_STATE) {
+            Text("设备密钥已更换，请扫描附近设备或手动连接，重新核对配对码。", style = MaterialTheme.typography.bodySmall)
         }
         Text("指纹: ${device.fingerprint.take(FINGERPRINT_LABEL_LENGTH)}...", fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
         Text("配对时间: $pairedAt", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
@@ -488,7 +494,7 @@ private fun TrustedDeviceAction(target: SyncSettingsDevice, busy: Boolean, inten
         contentDescription = "忘记",
         onClick = { intents.forgetTrustedDevice(target) },
     )
-    else OutlinedButton(
+    else if (target.device.trustState == TRUSTED_STATE) OutlinedButton(
         enabled = !busy,
         onClick = { intents.revokeTrustedDevice(target) },
         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -634,6 +640,8 @@ private fun formatSyncBytes(value: Long): String = when {
 
 /** 信任状态允许简洁模式显示已连接。 */
 private const val TRUSTED_STATE = "TRUSTED"
+/** 密钥变更需要重新核对设备，不能沿用原配对记录。 */
+private const val PENDING_PAIR_STATE = "PROVISIONAL"
 /** 已撤销状态只保留本机遗忘入口。 */
 private const val REVOKED_STATE = "REVOKED"
 /** 持久运行历史中的在途状态。 */

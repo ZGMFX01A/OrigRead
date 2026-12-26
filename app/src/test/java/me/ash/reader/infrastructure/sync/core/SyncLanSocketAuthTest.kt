@@ -58,8 +58,8 @@ class SyncLanSocketAuthTest {
             )
         }
 
-        authLedgerService = AndroidSyncAuthLedgerService(database, keyStore, remoteApply)
-        authLedgerService.runInTransaction = false
+        val store = SyncAuthLedgerStore(database, remoteApply, SyncValidatedAuthObjects())
+        authLedgerService = AndroidSyncAuthLedgerService(database, keyStore, store)
         listener = AndroidSyncLanSocketListener(database, remoteApply, keyStore, authLedgerService)
         listener.tlsServerIdentityProvider = {
             AndroidSyncLanServerIdentity(

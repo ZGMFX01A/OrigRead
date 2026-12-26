@@ -602,7 +602,9 @@ class AndroidSyncManager @Inject constructor(
         SyncLanTlsTransport.connect(client, url).use { tls ->
             val known = trusted.firstOrNull { it.deviceId == tls.identity.deviceId }
             if (known != null) {
-                check(known.trustState == "TRUSTED") { "LAN peer trust has been revoked" }
+                check(known.trustState == "TRUSTED") {
+                    if (known.trustState == "PROVISIONAL") "设备密钥已更换，请重新配对" else "LAN peer trust has been revoked"
+                }
                 check(known.staticPublicKey == tls.identity.publicKeySpkiBase64) {
                     "LAN peer identity key changed; re-pair this device before syncing"
                 }

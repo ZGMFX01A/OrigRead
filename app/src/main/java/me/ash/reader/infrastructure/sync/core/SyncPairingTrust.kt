@@ -37,10 +37,8 @@ class SyncPairingMembership @Inject constructor(
         accounts.validateTarget(session.localAccountId, session.syncSpaceId)
         if (objects.isNotEmpty()) {
             ledger.appendAuthObjects(
-                syncSpaceId = session.syncSpaceId, incomingObjects = objects, now = now, refreshPeerCache = false,
-                bootstrapPin = SyncAuthBootstrapPin(
-                    deviceId = session.remoteDeviceId, publicKeySpkiBase64 = session.remoteStaticPublicKey,
-                ),
+                syncSpaceId = session.syncSpaceId, incomingObjects = objects,
+                context = SyncAuthAppend(now, SyncConfirmedIdentity(session.remoteDeviceId, session.remoteStaticPublicKey)),
             )
         }
         return ensureGrant(session, attempt.origin.deviceId)
@@ -59,7 +57,7 @@ class SyncPairingMembership @Inject constructor(
             "OWNER_APPROVAL_REQUIRED: The Space owner must authorize this device key before pairing"
         }
         val signed = signGrant(head, session)
-        return ledger.appendAuthObjects(session.syncSpaceId, listOf(signed), refreshPeerCache = false).authEpoch
+        return ledger.appendAuthObjects(session.syncSpaceId, listOf(signed)).authEpoch
     }
 
     /** 不能用任一历史 grant 替代当前授权，损坏载荷必须暴露而不是触发重新签发。 */
