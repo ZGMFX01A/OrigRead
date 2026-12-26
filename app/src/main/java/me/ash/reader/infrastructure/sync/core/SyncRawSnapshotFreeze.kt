@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -31,33 +32,41 @@ object SyncRawSnapshotFreeze {
         }
     }
     /** 来源版本属于 cut 身份；一笔事务冻结所有真实 SQL 列并提交完成回执。 */
-    suspend fun capture(database: RoomDatabase, cut: String) {
-        database.withTransaction {
-            val sql = database.openHelper.writableDatabase
-            prepare(sql)
-            if (complete(database, cut)) return@withTransaction
-            val version = version(sql)
-            for (table in tables(sql)) {
-                SyncSnapshotCancellation.checkpoint()
-                val raw = rawTable(version, table)
-                sql.execSQL("CREATE TABLE IF NOT EXISTS $raw AS SELECT CAST('' AS TEXT) raw_cut,rowid raw_rowid,* FROM ${quote(table)} WHERE 0")
-                sql.execSQL("CREATE INDEX IF NOT EXISTS ${quote("${raw.trim('"')}_cut")} ON $raw(raw_cut,raw_rowid)")
-                sql.execSQL("INSERT INTO $raw SELECT ?,rowid,* FROM ${quote(table)}", arrayOf(cut))
-                sql.execSQL("INSERT INTO sync_snapshot_raw_table SELECT ?,name,sql FROM sqlite_master WHERE type='table' AND name=?", arrayOf(cut, table))
-            }
-            sql.execSQL("INSERT INTO sync_snapshot_raw_cut VALUES(?,?,'COMPLETE')", arrayOf(cut, version))
-        }
+    suspend fun capture(database: RoomDatabase, cut: String, indexOnly: Migration? = null) {
+        database.withTransaction { captureLocked(database.openHelper.writableDatabase, cut, indexOnly) }
     }
 
-    /** 只认可同一来源 schema 的完整回执，部分跨库 cut 不能与当前业务数据拼接。 */
-    fun complete(database: RoomDatabase, cut: String): Boolean {
-        val sql = database.openHelper.writableDatabase
+    /** 冻结表及回执在来源库的同一事务内提交，已有完整 cut 不从新版本活库重采。 */
+    internal fun captureLocked(sql: SupportSQLiteDatabase, cut: String, indexOnly: Migration?) {
+        check(sql.inTransaction()) { "Raw capture requires a source transaction" }
+        if (completedVersion(sql, cut, indexOnly) != null) return
+        val version = version(sql)
+        for (table in tables(sql)) {
+            SyncSnapshotCancellation.checkpoint()
+            val raw = rawTable(version, table)
+            sql.execSQL("CREATE TABLE IF NOT EXISTS $raw AS SELECT CAST('' AS TEXT) raw_cut,rowid raw_rowid,* FROM ${quote(table)} WHERE 0")
+            sql.execSQL("CREATE INDEX IF NOT EXISTS ${quote("${raw.trim('"')}_cut")} ON $raw(raw_cut,raw_rowid)")
+            sql.execSQL("INSERT INTO $raw SELECT ?,rowid,* FROM ${quote(table)}", arrayOf(cut))
+            sql.execSQL("INSERT INTO sync_snapshot_raw_table SELECT ?,name,sql FROM sqlite_master WHERE type='table' AND name=?", arrayOf(cut, table))
+        }
+        sql.execSQL("INSERT INTO sync_snapshot_raw_cut VALUES(?,?,'COMPLETE')", arrayOf(cut, version))
+    }
+
+    /** Reader 按原版本严格核对；扩展库仅可指定已确认未改变任何列的索引迁移。 */
+    fun complete(database: RoomDatabase, cut: String, indexOnly: Migration? = null): Boolean =
+        completedVersion(database.openHelper.writableDatabase, cut, indexOnly) != null
+
+    /** 返回写入 staging 时的真实版本。升级后不能用活库版本拼出不存在的 raw 表名。 */
+    private fun completedVersion(sql: SupportSQLiteDatabase, cut: String, indexOnly: Migration?): Int? {
         prepare(sql)
+        val live = version(sql)
         return sql.query("SELECT schema_version,state FROM sync_snapshot_raw_cut WHERE cut_id=?", arrayOf(cut)).use {
-            if (!it.moveToFirst()) false else {
-                check(it.getInt(0) == version(sql)) { "SNAPSHOT_RAW_SCHEMA_CHANGED: cut requires original database version" }
-                it.getString(1) == "COMPLETE"
+            if (!it.moveToFirst()) return null
+            val frozen = it.getInt(0)
+            check(frozen == live || (indexOnly?.startVersion == frozen && indexOnly.endVersion == live)) {
+                "SNAPSHOT_RAW_SCHEMA_CHANGED: cut requires original database version"
             }
+            if (it.getString(1) == "COMPLETE") frozen else null
         }
     }
 
@@ -68,15 +77,17 @@ object SyncRawSnapshotFreeze {
 
     /** 在专用副本连接读 staging，活库只作为只读 attached 来源，不持有其写事务。 */
     fun copy(input: Copy) {
-        check(complete(input.source, input.cut)) { "SNAPSHOT_RAW_INCOMPLETE: raw cut is unavailable" }
         val source = input.source.openHelper.writableDatabase
+        val frozen = checkNotNull(completedVersion(source, input.cut, input.indexOnly)) {
+            "SNAPSHOT_RAW_INCOMPLETE: raw cut is unavailable"
+        }
         val target = input.target.openHelper.writableDatabase
         val sourcePath = source.query("PRAGMA database_list").use { it.moveToFirst(); it.getString(2) }
         check(sourcePath.isNotBlank()) { "SNAPSHOT_RAW_SOURCE_PATH_MISSING" }
         target.execSQL("PRAGMA foreign_keys=OFF")
         target.execSQL("ATTACH DATABASE ? AS raw_source", arrayOf(sourcePath))
         try {
-            copyTables(input, source, target)
+            copyTables(input, frozen, target)
         } finally {
             // 同步 SQL 段已经结束，关闭 attachment 后恢复副本的真实外键校验。
             target.execSQL("DETACH DATABASE raw_source")
@@ -85,12 +96,16 @@ object SyncRawSnapshotFreeze {
     }
 
     data class Copy(val source: RoomDatabase, val target: RoomDatabase, val cut: String, val progress: SyncSourceCopyProgress? = null,
-        val sourceName: String = "reader")
+        val sourceName: String = "reader", val indexOnly: Migration? = null)
 
     /** 同一 cut 的表逐批恢复，全部表完成后才允许转换固定来源。 */
-    private fun copyTables(input: Copy, source: SupportSQLiteDatabase, target: SupportSQLiteDatabase) {
+    private fun copyTables(input: Copy, frozen: Int, target: SupportSQLiteDatabase) {
+        val source = input.source.openHelper.writableDatabase
         for (table in capturedTables(source, input.cut)) {
-            SyncRawSnapshotCopy.table(target, SyncRawSnapshotCopy.Input(input.cut, version(source), table.name, table.ddl, input.progress, input.sourceName))
+            SyncRawSnapshotCopy.table(target, SyncRawSnapshotCopy.Input(
+                cut = input.cut, version = frozen, table = table.name, ddl = table.ddl,
+                progress = input.progress, sourceName = input.sourceName,
+            ))
         }
         target.query("PRAGMA foreign_key_check").use { check(!it.moveToFirst()) { "SNAPSHOT_RAW_FOREIGN_KEY_MISMATCH" } }
     }

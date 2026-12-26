@@ -2,6 +2,7 @@ package me.ash.reader.llm.chat.data
 
 import androidx.room.Dao
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.ColumnInfo
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -10,8 +11,17 @@ import androidx.room.Query
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-/** Committed in the Chat transaction, independently of the Reader Inbox acknowledgement. */
-@Entity(tableName = "llm_sync_apply_journal")
+/** 按同一空间内的实体和代次查找回执；同一代允许存在多个原始操作。 */
+internal const val CHAT_JOURNAL_ENTITY_INDEX = "index_llm_sync_apply_journal_entity"
+
+/** Chat 事务在 Reader 确认前独立提交，操作 ID 仍是判定重放的唯一主键。 */
+@Entity(
+    tableName = "llm_sync_apply_journal",
+    indices = [Index(
+        name = CHAT_JOURNAL_ENTITY_INDEX,
+        value = ["syncSpaceId", "entityType", "entitySyncId", "entityGeneration"],
+    )],
+)
 data class LlmSyncApplyJournalEntity(
     @PrimaryKey val operationId: String,
     val syncSpaceId: String,
@@ -47,5 +57,13 @@ internal val MIGRATION_CHAT_20_21 = object : Migration(20, 21) {
 internal val MIGRATION_CHAT_21_22 = object : Migration(21, 22) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE llm_sync_apply_journal ADD COLUMN readerBlobCleanupJson TEXT NOT NULL DEFAULT '[]'")
+    }
+}
+
+/** 不改写历史回执；删除查证、字段回放和重置物化状态共用同一身份前缀。 */
+internal val MIGRATION_CHAT_23_24 = object : Migration(23, 24) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""CREATE INDEX $CHAT_JOURNAL_ENTITY_INDEX ON llm_sync_apply_journal
+            (syncSpaceId, entityType, entitySyncId, entityGeneration)""")
     }
 }

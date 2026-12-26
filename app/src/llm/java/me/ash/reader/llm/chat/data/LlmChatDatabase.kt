@@ -31,7 +31,7 @@ import me.ash.reader.infrastructure.sync.identity.SyncIdentityMappingEntity
         LlmSyncApplyJournalEntity::class,
         LlmSnapshotBodyObligation::class,
     ],
-    version = 23,
+    version = 24,
     exportSchema = true,
 )
 @TypeConverters(LlmChatConverters::class)

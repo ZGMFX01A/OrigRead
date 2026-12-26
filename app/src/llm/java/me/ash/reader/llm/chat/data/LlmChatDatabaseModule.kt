@@ -419,6 +419,7 @@ object LlmChatDatabaseModule {
             MIGRATION_CHAT_20_21,
             MIGRATION_CHAT_21_22,
             MIGRATION_CHAT_22_23,
+            MIGRATION_CHAT_23_24,
         ).build()
 
     /** AI_HISTORY 由 Chat 单独分配 Dot，检查回退时必须读取同一个写者。 */
