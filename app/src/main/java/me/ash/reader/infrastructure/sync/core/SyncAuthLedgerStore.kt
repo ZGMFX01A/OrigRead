@@ -113,13 +113,9 @@ class SyncAuthLedgerStore @Inject constructor(
             else -> "TRUSTED"
         }
         if (trusted.trustState != nextState || trusted.authEpoch != obj.authEpoch) {
-            database.syncTrustedDeviceDao().updateTrustState(
-                syncSpaceId = syncSpaceId,
-                deviceId = deviceId,
-                state = nextState,
-                authEpoch = obj.authEpoch,
-                lastSeenAt = now,
-            )
+            database.syncTrustedDeviceDao().updateTrustState(SyncTrustUpdate(
+                id = trusted.id, trustState = nextState, authEpoch = obj.authEpoch, lastSeenAt = now,
+            ))
         }
         if (nextState != "TRUSTED") {
             SyncLanEndpointKey(syncSpaceId, deviceId).disable(database.syncEndpointDao(), now)

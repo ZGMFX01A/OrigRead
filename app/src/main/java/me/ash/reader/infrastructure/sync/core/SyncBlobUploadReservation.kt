@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import java.io.File
+import me.ash.reader.infrastructure.util.AtomicUtf8File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -31,7 +32,7 @@ internal object SyncBlobUploadReservations {
 
     /** 验证 hash、长度、业务引用和当前 lane 策略；策略修改后再次调用同一检查。 */
     fun validate(value: SyncBlobUploadReservationWire, policy: Map<String, String>) {
-        kotlin.require(Regex("^[0-9a-f]{64}$").matches(value.manifest.hash) && value.manifest.totalBytes >= 0) {
+        kotlin.require(LAN_BLOB_HASH.matches(value.manifest.hash) && value.manifest.totalBytes >= 0) {
             "INVALID_BLOB_RESERVATION"
         }
         kotlin.require(value.references.isNotEmpty()) { "INVALID_BLOB_REFERENCE" }
@@ -46,32 +47,35 @@ internal object SyncBlobUploadReservations {
         }
     }
 
-    /** 持久化 Peer/Space 绑定，重启续传不会丢失预约授权。 */
-    fun save(root: File, reservation: ReservationContext) {
-        validate(reservation.value, reservation.policy)
-        val path = File(root, "${reservation.value.manifest.hash}.reservation")
+    /** 旧版正式上传可能只删 .stage。孤立凭据仅用于归还旧断点，不重新授予上传权限。 */
+    fun previousOwner(file: File, hash: String): LanBlobTarget {
+        val prior = json.decodeFromString<SavedBlobReservation>(file.readText())
+        check(prior.value.manifest.hash == hash && prior.space.isNotBlank() && prior.peer.isNotBlank()) {
+            "BLOB_STAGE_CORRUPTED: invalid legacy reservation owner"
+        }
+        return LanBlobTarget(prior.space, prior.peer, hash)
+    }
+
+    /** 只写入已经核验的空间与设备，重复预约不能劫持他人的在途上传。 */
+    fun save(root: File, target: LanBlobTarget, value: SyncBlobUploadReservationWire) {
+        val path = File(root, "${target.hash}.reservation")
         if (path.isFile) {
             val previous = json.decodeFromString<SavedBlobReservation>(path.readText())
-            check(previous.space == reservation.space && previous.peer == reservation.peer &&
-                previous.value.manifest.totalBytes == reservation.value.manifest.totalBytes) { "BLOB_STAGE_CONFLICT" }
+            check(previous.space == target.space && previous.peer == target.peer &&
+                previous.value.manifest.totalBytes == value.manifest.totalBytes) { "BLOB_STAGE_CONFLICT" }
         }
-        path.writeText(json.encodeToString(SavedBlobReservation(reservation.space, reservation.peer, reservation.value)))
+        AtomicUtf8File.write(path, json.encodeToString(SavedBlobReservation(target.space, target.peer, value)))
     }
 
-    /** 每块正文落盘前重新验证预约，直接 PUT 与暂停后的续传都会明确失败。 */
-    fun require(root: File, context: ReservationCheck) {
-        val path = File(root, "${context.hash}.reservation")
+    /** 恢复断点和写块都重新核对当前策略，返回认证声明中的总长度。 */
+    fun require(root: File, target: LanBlobTarget, policy: Map<String, String>): Long {
+        val path = File(root, "${target.hash}.reservation")
         check(path.isFile) { "AUTH_FORBIDDEN: authenticated Blob upload reservation is required" }
         val saved = json.decodeFromString<SavedBlobReservation>(path.readText())
-        check(saved.space == context.space && saved.peer == context.peer && saved.value.manifest.hash == context.hash &&
-            (context.totalBytes == null || saved.value.manifest.totalBytes == context.totalBytes)) {
+        check(saved.space == target.space && saved.peer == target.peer && saved.value.manifest.hash == target.hash) {
             "AUTH_FORBIDDEN: Blob reservation mismatch"
         }
-        validate(saved.value, context.policy)
+        validate(saved.value, policy)
+        return saved.value.manifest.totalBytes
     }
-
-    data class ReservationContext(val space: String, val peer: String, val value: SyncBlobUploadReservationWire,
-        val policy: Map<String, String>)
-    data class ReservationCheck(val space: String, val peer: String, val hash: String,
-        val policy: Map<String, String>, val totalBytes: Long? = null)
 }

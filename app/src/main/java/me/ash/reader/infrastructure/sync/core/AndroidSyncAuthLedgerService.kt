@@ -214,8 +214,8 @@ class AndroidSyncAuthLedgerService @Inject constructor(
     /** 已建立的 LAN 连接不能继承同一设备 ID 的新授权。早期无公钥的授权保留原配对身份。 */
     internal suspend fun isPairedMember(space: String, identity: SyncConfirmedIdentity): Boolean {
         val device = identity.deviceId
-        val paired = database.syncTrustedDeviceDao().find(space, device) ?: return false
-        if (paired.trustState != "TRUSTED" || paired.staticPublicKey != identity.publicKeySpkiBase64) return false
+        val paired = database.syncTrustedDeviceDao().findBoundPeer(space, device) ?: return false
+        if (paired.staticPublicKey != identity.publicKeySpkiBase64) return false
         val ordered = getAuthLedger(space).objects
         if (activeGrant(ordered, device) == null) return false
         val key = ordered.asReversed().firstNotNullOfOrNull { it.identityKey(device)?.second }

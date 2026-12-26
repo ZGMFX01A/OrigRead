@@ -41,7 +41,7 @@ internal class SyncLanConnectionPool(private val handle: (Socket, Boolean) -> Un
                 true
             }
         }
-        if (!admitted) { socket.close(); return }
+        if (!admitted) { closeSocket(socket); return }
         try {
             workers.execute {
                 try { handle(socket, tls) } finally { release(socket, host) }
@@ -54,7 +54,7 @@ internal class SyncLanConnectionPool(private val handle: (Socket, Boolean) -> Un
 
     /** 在同一个锁下释放同源计数，避免并发删除计数导致准入上限失效。 */
     private fun release(socket: Socket, host: String) {
-        socket.close()
+        closeSocket(socket)
         synchronized(sockets) {
             sockets.remove(socket)
             val count = checkNotNull(hosts[host]) - 1
@@ -62,8 +62,18 @@ internal class SyncLanConnectionPool(private val handle: (Socket, Boolean) -> Un
         }
     }
 
+    /** 个别连接回收异常不能遗失主机计数或阻止线程池停机。 */
+    private fun closeSocket(socket: Socket) {
+        try {
+            socket.close()
+        } catch (failure: java.io.IOException) {
+            // 已停止处理该连接，继续归还名额并保留底层关闭失败记录。
+            Log.e("SyncLan", "关闭连接失败", failure)
+        }
+    }
+
     override fun close() {
-        synchronized(sockets) { sockets.forEach { it.close() } }
+        synchronized(sockets) { sockets.forEach(::closeSocket) }
         acceptors.shutdownNow()
         workers.shutdownNow()
     }

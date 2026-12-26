@@ -4,9 +4,13 @@ import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** 输入内容校验不匹配时允许发送方重传；这与本机介质错误不是同一种失败。 */
+internal class SyncBlobContentMismatch(message: String) : IllegalArgumentException(message)
 
 /**
  * Device-local verified Blob byte store.
@@ -30,7 +34,7 @@ class SyncLocalBlobStore @Inject constructor(
     @Synchronized
     fun putVerified(hash: String, bytes: ByteArray) {
         require(hash.matches(Regex("[a-f0-9]{64}"))) { "Blob hash must be SHA-256 hex" }
-        require(sha256Hex(bytes) == hash) { "Blob bytes do not match declared hash" }
+        if (sha256Hex(bytes) != hash) throw SyncBlobContentMismatch("Blob bytes do not match declared hash")
         val target = File(root, hash)
         if (target.isFile) {
             if (target.length() == bytes.size.toLong() && sha256Hex(target) == hash) {
@@ -41,7 +45,7 @@ class SyncLocalBlobStore @Inject constructor(
         val temp = File(root, "$hash.tmp-${System.nanoTime()}")
         try {
             temp.writeBytes(bytes)
-            require(sha256Hex(temp) == hash) { "Persisted Blob verification failed" }
+            if (sha256Hex(temp) != hash) throw IOException("Persisted Blob verification failed")
             verification.invalidate(target)
             SyncDurableFiles.publish(temp, target)
         } finally {
@@ -97,7 +101,7 @@ class SyncLocalBlobStore @Inject constructor(
     fun installVerifiedFile(hash: String, stagedFile: File): Long {
         require(hash.matches(Regex("[a-f0-9]{64}"))) { "Blob hash must be SHA-256 hex" }
         require(stagedFile.isFile) { "Staged Blob file is missing" }
-        require(sha256Hex(stagedFile) == hash) { "Staged Blob bytes do not match declared hash" }
+        if (sha256Hex(stagedFile) != hash) throw SyncBlobContentMismatch("Staged Blob bytes do not match declared hash")
         val target = File(root, hash)
         if (target.isFile && verifyFile(hash, target)) {
             SyncDurableFiles.sync(target); SyncDurableFiles.syncDirectory(root)
@@ -106,7 +110,7 @@ class SyncLocalBlobStore @Inject constructor(
         }
         verification.invalidate(target)
         SyncDurableFiles.publish(stagedFile, target)
-        require(sha256Hex(target) == hash) { "Persisted Blob verification failed" }
+        if (sha256Hex(target) != hash) throw IOException("Persisted Blob verification failed")
         return target.length()
     }
 

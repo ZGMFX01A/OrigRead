@@ -60,7 +60,10 @@ class SyncLanSocketAuthTest {
 
         val store = SyncAuthLedgerStore(database, remoteApply, SyncValidatedAuthObjects())
         authLedgerService = AndroidSyncAuthLedgerService(database, keyStore, store)
-        listener = AndroidSyncLanSocketListener(database, remoteApply, keyStore, authLedgerService)
+        val auth = SyncLanRequestAuth(keyStore, authLedgerService, remoteApply)
+        val bootstrap = SyncLanBootstrap(keyStore, dagger.Lazy { error("Pairing is not used on the cleartext listener") })
+        val routes = SyncLanSpaceRoutes(database, remoteApply, authLedgerService)
+        listener = AndroidSyncLanSocketListener(database, keyStore, SyncLanRequests(auth, bootstrap, routes))
         listener.tlsServerIdentityProvider = {
             AndroidSyncLanServerIdentity(
                 sslContext = SSLContext.getInstance("TLS").apply { init(null, null, SecureRandom()) },

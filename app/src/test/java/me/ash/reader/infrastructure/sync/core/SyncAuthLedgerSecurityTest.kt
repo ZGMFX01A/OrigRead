@@ -238,6 +238,7 @@ class SyncAuthLedgerSecurityTest {
                 pairedAt = 1L, lastSeenAt = 1L,
             )
             whenever(f.trustedDevices.find("space", "member")).thenReturn(trusted)
+            whenever(f.trustedDevices.findBoundPeer("space", "member")).thenReturn(trusted)
             val endpoints = mock<SyncEndpointDao>()
             whenever(f.database.syncEndpointDao()).thenReturn(endpoints)
             whenever(endpoints.listAll()).thenReturn(emptyList())
