@@ -3,90 +3,82 @@ package me.ash.reader.infrastructure.sync.core
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import android.util.Log
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CompletableDeferred
 
-/**
- * DNS-SD advertisement counterpart to [AndroidNsdDiscoveryProvider]. Discovery metadata is kept
- * intentionally small and contains no access token; pairing/authentication happens after selection.
- */
-class AndroidNsdAdvertisementProvider(context: Context) {
-    private val nsdManager = context.applicationContext.getSystemService(NsdManager::class.java)
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    /** 当前广播的临时标识，仅用于从附近设备列表排除本机。 */
-    var discoveryId: String? = null
-        private set
+/** 只广播端口和临时发现标识。监听器代次持有唯一注册，回调只能完成自己的请求。 */
+@Singleton
+class AndroidNsdAdvertisementProvider @Inject constructor(@ApplicationContext context: Context) {
+    private val manager = context.getSystemService(NsdManager::class.java)
+    @Volatile private var current: Registration? = null
+    val discoveryId: String? get() = current?.id
 
-    suspend fun register(
-        port: Int,
-        deviceId: String,
-        displayName: String,
-        syncSpaceIds: List<String> = emptyList(),
-        tls: Boolean = false,
-        fingerprint: String? = null,
-    ): Boolean {
-        require(port in 1..65_535) { "LAN Sync port must be valid" }
-        require(deviceId.isNotBlank() && displayName.isNotBlank()) { "LAN Sync device metadata must not be blank" }
+    /** 系统受理后到回调返回之间取消，仍由本次注册负责注销。 */
+    internal suspend fun register(port: Int) {
+        require(port in LAN_PORT_RANGE) { "LAN Sync port must be valid" }
         unregister()
-        // 遵循 B23 规范：局域网广播仅广播匿名随机临时 discoveryId，不泄露稳定持久 deviceId 或 spaceId
-        val randomDiscoveryId = "and-" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
-        discoveryId = randomDiscoveryId
-        val genericName = "OrigRead Android"
-        return suspendCancellableCoroutine { continuation ->
-            val serviceInfo =
-                NsdServiceInfo().apply {
-                    serviceName = genericName
-                    serviceType = "_origread-sync._tcp"
-                    this.port = port
-                    setAttribute("deviceId", randomDiscoveryId)
-                    setAttribute("name", genericName)
-                    setAttribute("tls", if (tls) "1" else "0")
-                }
-            val listener = object : NsdManager.RegistrationListener {
-                override fun onServiceRegistered(info: NsdServiceInfo) {
-                    if (continuation.isActive) continuation.resume(true)
-                }
-
-                override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                    // 保留系统错误码，区分权限、接口不可用与服务注册冲突。
-                    android.util.Log.e("OrigReadSync", "NSD registration failed: $errorCode")
-                    if (registrationListener === this) registrationListener = null
-                    if (continuation.isActive) continuation.resume(false)
-                }
-
-                override fun onServiceUnregistered(info: NsdServiceInfo) {
-                    if (registrationListener === this) registrationListener = null
-                }
-                override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
-            }
-            registrationListener = listener
-            try {
-                nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
-            } catch (failure: SecurityException) {
-                // 权限失败必须保留原始原因，不能只留下笼统的注册失败提示。
-                android.util.Log.e("OrigReadSync", "NSD registration permission failure", failure)
-                registrationListener = null
-                if (continuation.isActive) continuation.resume(false)
-            } catch (failure: Throwable) {
-                // 系统 API 拒绝参数或注册异常时记录完整堆栈，调用方仍收到失败。
-                android.util.Log.e("OrigReadSync", "NSD registration failure", failure)
-                registrationListener = null
-                if (continuation.isActive) continuation.resume(false)
-            }
-            continuation.invokeOnCancellation {
-                if (registrationListener === listener) {
-                    runCatching { nsdManager.unregisterService(listener) }
-                    registrationListener = null
-                }
-            }
+        val nsd = checkNotNull(manager) { "NsdManager is not available on this device" }
+        val registration = Registration()
+        nsd.registerService(registration.service(port), NsdManager.PROTOCOL_DNS_SD, registration)
+        current = registration
+        try {
+            registration.result.await()
+        } catch (failure: Throwable) {
+            // 注册失败时系统已移除监听；主动取消则释放仍在系统内的注册。
+            withSyncRelease({ unregister() }) { throw failure }
         }
     }
 
+    /** 生命周期所有者串行调用；先解除本机标识，再向系统发送一次注销。 */
     fun unregister() {
-        discoveryId = null
-        registrationListener?.let { listener ->
-            runCatching { nsdManager.unregisterService(listener) }
+        val registration = current ?: return
+        current = null
+        if (!registration.rejected) checkNotNull(manager).unregisterService(registration)
+    }
+
+    /** 回调对象不持有管理器或协程作用域，旧回调不能写入后来启动的注册。 */
+    private class Registration : NsdManager.RegistrationListener {
+        val id = "and-" + UUID.randomUUID().toString().replace("-", "").take(ID_LENGTH)
+        val result = CompletableDeferred<Unit>()
+        @Volatile var rejected = false
+            private set
+
+        /** 广播中不携带稳定设备 ID、真实名称、空间和密钥。 */
+        fun service(bootstrapPort: Int): NsdServiceInfo = NsdServiceInfo().apply {
+            serviceName = GENERIC_NAME
+            serviceType = ORIGREAD_NSD_TYPE
+            port = bootstrapPort
+            setAttribute("deviceId", id)
+            setAttribute("name", GENERIC_NAME)
+            setAttribute("tls", "1")
         }
-        registrationListener = null
+
+        override fun onServiceRegistered(info: NsdServiceInfo) {
+            result.complete(Unit)
+        }
+
+        /** 失败码交给运行时显示，系统不接受对已拒绝注册再次注销。 */
+        override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+            rejected = true
+            result.completeExceptionally(IllegalStateException("Android NSD registration failed: code $errorCode"))
+        }
+
+        override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
+
+        /** 异步注销回调可能晚于下一代启动，仅记录本次错误。 */
+        override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+            Log.e("OrigReadSync", "NSD unregistration failed: $errorCode")
+        }
+    }
+
+    private companion object {
+        /** 匿名发现标识沿用原协议的随机十六进制位数。 */
+        const val ID_LENGTH = 12
+        /** 统一的设备展示名，避免暴露用户设置的名称。 */
+        const val GENERIC_NAME = "OrigRead Android"
     }
 }

@@ -223,9 +223,16 @@ internal fun SyncManagerState.withPairingSessions(sessions: List<ActivePairingSe
     val status = when {
         selected?.pending == true -> SyncStatusPhase.WAITING_CONFIRMATION
         selected?.status == "CONFIRMED" -> SyncStatusPhase.COMPLETED
-        isSyncing || isDiscovering -> phase
-        else -> SyncStatusPhase.IDLE
+        else -> phaseWithoutPairing()
     }
     val error = if (selected != null || activePairingSession != null) selected?.failureMessage else lastError
     return copy(activePairingSession = visible, phase = status, lastError = error)
+}
+
+/** 没有活动会话时把被配对打断的扫描阶段交还扫描者；其余在途操作保留自己的进度。 */
+private fun SyncManagerState.phaseWithoutPairing(): SyncStatusPhase = when {
+    isDiscovering && (phase == SyncStatusPhase.PAIRING || phase == SyncStatusPhase.WAITING_CONFIRMATION) ->
+        SyncStatusPhase.DISCOVERING
+    isSyncing || isDiscovering -> phase
+    else -> SyncStatusPhase.IDLE
 }

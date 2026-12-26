@@ -1,28 +1,24 @@
 package me.ash.reader.infrastructure.sync.core
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import android.os.Handler
-import android.os.Looper
 import android.os.Build
 import android.os.ext.SdkExtensions
-import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CompletableDeferred
+import android.util.Log
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
+
+/** 与桌面端约定的 DNS-SD 服务类型。 */
+internal const val ORIGREAD_NSD_TYPE = "_origread-sync._tcp"
+/** 手动扫描与重连沿用相同的默认发现窗口。 */
+internal const val DEFAULT_DISCOVERY_MS = 2_000L
+/** TCP 端口广播和解析共用的有效范围。 */
+internal val LAN_PORT_RANGE = 1..65_535
 
 data class AndroidSyncDiscoveredPeer(
     val endpointId: String,
@@ -41,269 +37,117 @@ data class AndroidSyncDiscoveryResult(
     val diagnosticMessage: String? = null,
 )
 
-/**
- * Android NSD/mDNS discovery provider.
- *
- * 遵循 R11-A 与 R11-B 规范：
- * 1. 发现仅作为候选节点发现，绝不等同于信任与授权；
- * 2. 串行调度 NsdManager.resolveService，防御 Android 旧版本并发解析触发 FAILURE_ALREADY_ACTIVE；
- * 3. 严格管理 DiscoveryListener 与 ResolveListener 生命周期，避免泄漏；
- * 4. 感知并检查 ACCESS_LOCAL_NETWORK 权限。
- */
-class AndroidNsdDiscoveryProvider(private val context: Context) {
-    private val nsdManager = context.applicationContext.getSystemService(NsdManager::class.java)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val activeGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    private val legacyResolveInFlight = AtomicBoolean(false)
-    private enum class ResolveAttempt { SUCCESS, FAILED, BLOCKED }
+/** 一次发现对应一个监听和一个串行解析循环，计时、解析均归调用协程所有。 */
+@Singleton
+class AndroidNsdDiscoveryProvider @Inject constructor(
+    @ApplicationContext context: Context,
+    private val network: LanNetworkMonitor,
+) {
+    private val manager = context.getSystemService(NsdManager::class.java)
+    private val resolver by lazy { NsdServiceResolver(checkNotNull(manager), canStopResolution()) }
 
-    private fun canStopServiceResolution(): Boolean =
+    /** 服务解析停止接口由 T 扩展提供，旧设备仍要等系统回调。 */
+    private fun canStopResolution(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= 7
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= STOP_RESOLUTION_EXTENSION
 
-    private fun checkPermission(): Boolean {
-        if (android.os.Build.VERSION.SDK_INT < 37 || context.applicationInfo.targetSdkVersion < 37) {
-            return true
-        }
+    /** 权限拒绝、服务缺失和平台调用故障各自保留原诊断，取消继续向上传播。 */
+    suspend fun discover(timeoutMs: Long = DEFAULT_DISCOVERY_MS): AndroidSyncDiscoveryResult {
+        if (!network.checkLocalNetworkPermission()) return permissionDenied(null)
+        val nsd = manager ?: return AndroidSyncDiscoveryResult(
+            emptyList(), "PEER_UNREACHABLE", "NsdManager is not available on this device",
+        )
+        val scan = NsdScan()
         return try {
-            val res = ContextCompat.checkSelfPermission(context, "android.permission.ACCESS_LOCAL_NETWORK")
-            res == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
+            nsd.discoverServices(ORIGREAD_NSD_TYPE, NsdManager.PROTOCOL_DNS_SD, scan)
+            withSyncRelease({ scan.stop(nsd) }) {
+                scan.collect(resolver, timeoutMs.coerceIn(DISCOVERY_WINDOW_MS))
+            }
+        } catch (error: SecurityException) {
+            // 权限可能在检查后被撤回，保留系统拒绝原因。
+            permissionDenied(error.message)
+        } catch (error: Exception) {
+            // 仅把系统故障转为扫描诊断，保留已解析的候选。
+            if (error is CancellationException) throw error
+            scan.result("PEER_UNREACHABLE", error.message ?: error.javaClass.simpleName)
         }
     }
 
-    suspend fun discover(timeoutMs: Long = 2_000L): AndroidSyncDiscoveryResult {
-        if (!checkPermission()) {
-            return AndroidSyncDiscoveryResult(
-                peers = emptyList(),
-                diagnosticCode = "PERMISSION_DENIED",
-                diagnosticMessage = "Local network permission (ACCESS_LOCAL_NETWORK) is denied",
-            )
-        }
+    private fun permissionDenied(message: String?) = AndroidSyncDiscoveryResult(
+        emptyList(), "PERMISSION_DENIED", message ?: "Local network permission (ACCESS_LOCAL_NETWORK) is denied",
+    )
 
-        if (nsdManager == null) {
-            return AndroidSyncDiscoveryResult(
-                peers = emptyList(),
-                diagnosticCode = "PEER_UNREACHABLE",
-                diagnosticMessage = "NsdManager is not available on this device",
-            )
-        }
+    private companion object {
+        /** Android NSD 开始支持停止单次解析的扩展版本。 */
+        const val STOP_RESOLUTION_EXTENSION = 7
+        /** 保留现有可配置扫描窗口，不给调用者叠加额外等待。 */
+        val DISCOVERY_WINDOW_MS = 300L..10_000L
+    }
+}
 
-        val currentGen = activeGeneration.incrementAndGet()
+/** 监听器只拥有本轮事件和候选，结束后没有悬挂的 Handler 定时任务或独立线程。 */
+internal class NsdScan : NsdManager.DiscoveryListener {
+    private val queue = Channel<NsdServiceInfo>(Channel.UNLIMITED)
+    private val services = NsdCandidates()
+    @Volatile private var startFailure: Int? = null
+    private var resolutionError: String? = null
 
-        return suspendCancellableCoroutine { continuation ->
-            val peers = ConcurrentHashMap<String, AndroidSyncDiscoveredPeer>()
-            val serviceNameToPeerKey = ConcurrentHashMap<String, String>()
-            val resolveQueue = Channel<NsdServiceInfo>(Channel.UNLIMITED)
-            val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val isFinished = AtomicBoolean(false)
-            var discoveryListener: NsdManager.DiscoveryListener? = null
-            var resolveWorkerJob: Job? = null
-
-            val finish = { code: String?, message: String? ->
-                if (isFinished.compareAndSet(false, true)) {
-                    discoveryListener?.let { listener ->
-                        runCatching { nsdManager.stopServiceDiscovery(listener) }
-                    }
-                    resolveQueue.close()
-                    resolveWorkerJob?.cancel()
-                    if (continuation.isActive) {
-                        continuation.resume(
-                            AndroidSyncDiscoveryResult(
-                                peers = peers.values.sortedBy { it.endpointId },
-                                diagnosticCode = code,
-                                diagnosticMessage = message,
-                            )
-                        )
-                    }
-                }
-            }
-
-            // 修复 C20: 串行 resolve worker 配合代际检查，防止并发与过期 resolve 回调冲突
-            resolveWorkerJob = workerScope.launch {
-                for (serviceInfo in resolveQueue) {
-                    if (isFinished.get() || activeGeneration.get() != currentGen) break
-                    if (!resolveSingleServiceWithRetry(serviceInfo, peers, serviceNameToPeerKey, currentGen)) break
-                }
-            }
-
-            discoveryListener = object : NsdManager.DiscoveryListener {
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                    // 修复 C21: 精准映射 NsdManager 错误码，杜绝将内部错误一律误报为 PERMISSION_DENIED
-                    val code = when (errorCode) {
-                        NsdManager.FAILURE_INTERNAL_ERROR -> "INTERNAL_ERROR"
-                        NsdManager.FAILURE_ALREADY_ACTIVE -> "ALREADY_ACTIVE"
-                        NsdManager.FAILURE_MAX_LIMIT -> "MAX_LIMIT_REACHED"
-                        else -> "DISCOVERY_FAILED"
-                    }
-                    finish(code, "Android NSD discovery failed to start: code $errorCode ($code)")
-                }
-
-                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-                override fun onDiscoveryStarted(serviceType: String) = Unit
-                override fun onDiscoveryStopped(serviceType: String) = Unit
-
-                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    if (isFinished.get() || activeGeneration.get() != currentGen) return
-                    val type = serviceInfo.serviceType.orEmpty().lowercase()
-                    if (type.contains("_origread-sync._tcp")) {
-                        resolveQueue.trySend(serviceInfo)
-                    }
-                }
-
-                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    serviceNameToPeerKey.remove(serviceInfo.serviceName.orEmpty())?.let { key ->
-                        if (serviceNameToPeerKey.values.none { it == key }) {
-                            peers.remove(key)
-                        }
-                    }
-                }
-            }
-
-            try {
-                nsdManager.discoverServices("_origread-sync._tcp", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-                mainHandler.postDelayed({
-                    if (peers.isEmpty()) {
-                        finish("DISCOVERY_EMPTY", "No OrigRead Sync peer was found on the local network")
-                    } else {
-                        finish(null, null)
-                    }
-                }, timeoutMs.coerceIn(300L, 10_000L))
-            } catch (error: SecurityException) {
-                finish("PERMISSION_DENIED", error.message ?: "Local network permission denied")
-            } catch (error: Throwable) {
-                finish("PEER_UNREACHABLE", error.message ?: "NSD discovery failed")
-            }
-
-            continuation.invokeOnCancellation {
-                finish("CANCELLED", "Discovery cancelled")
+    /** 同一时刻只解析一个服务，丢失或被替换的服务不能被迟到回调复活。 */
+    suspend fun collect(resolver: NsdServiceResolver, timeoutMs: Long): AndroidSyncDiscoveryResult {
+        withTimeoutOrNull(timeoutMs) {
+            for (service in queue) {
+                if (!services.present(service)) continue
+                val result = resolver.resolve(service)
+                if (result.info != null) services.resolved(service, result.info)
+                else resolutionError = result.error
+                if (result.blocked) break
             }
         }
+        startFailure?.let { return failedToStart(it) }
+        resolutionError?.let { return result("RESOLUTION_FAILED", it) }
+        val peers = services.peers()
+        return if (peers.isEmpty()) {
+            AndroidSyncDiscoveryResult(peers, "DISCOVERY_EMPTY", "No OrigRead Sync peer was found on the local network")
+        } else AndroidSyncDiscoveryResult(peers)
     }
 
-    private suspend fun resolveSingleServiceWithRetry(
-        serviceInfo: NsdServiceInfo,
-        peers: ConcurrentHashMap<String, AndroidSyncDiscoveredPeer>,
-        serviceNameToPeerKey: ConcurrentHashMap<String, String>,
-        generation: Int,
-    ): Boolean {
-        var attempts = 0
-        while (attempts < 2) {
-            attempts++
-            when (resolveSingleService(serviceInfo, peers, serviceNameToPeerKey, generation)) {
-                ResolveAttempt.SUCCESS -> return true
-                ResolveAttempt.BLOCKED -> return false
-                ResolveAttempt.FAILED -> Unit
-            }
-            if (activeGeneration.get() != generation) return false
-            delay(120L)
-        }
-        return true
+    /** 先封闭本地队列，失败启动的监听已由系统移除，不能再次停止。 */
+    fun stop(manager: NsdManager) {
+        queue.cancel()
+        if (startFailure == null) manager.stopServiceDiscovery(this)
     }
 
-    private suspend fun resolveSingleService(
-        serviceInfo: NsdServiceInfo,
-        peers: ConcurrentHashMap<String, AndroidSyncDiscoveredPeer>,
-        serviceNameToPeerKey: ConcurrentHashMap<String, String>,
-        generation: Int,
-    ): ResolveAttempt {
-        if (activeGeneration.get() != generation) return ResolveAttempt.BLOCKED
-        val legacyResolver = !canStopServiceResolution()
-        if (legacyResolver && !legacyResolveInFlight.compareAndSet(false, true)) {
-            // Pre-stopServiceResolution Android exposes one process-global resolver slot.
-            // Never start a second system resolve while a timed-out request may still own it.
-            return ResolveAttempt.BLOCKED
-        }
-        val deferred = CompletableDeferred<ResolveAttempt>()
-        val listener = object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                if (legacyResolver) legacyResolveInFlight.set(false)
-                deferred.complete(
-                    if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) ResolveAttempt.BLOCKED
-                    else ResolveAttempt.FAILED,
-                )
-            }
+    fun result(code: String, message: String) = AndroidSyncDiscoveryResult(services.peers(), code, message)
 
-            override fun onServiceResolved(info: NsdServiceInfo) {
-                if (legacyResolver) legacyResolveInFlight.set(false)
-                // 修复 C20: 若代际已过，主动丢弃迟到回调
-                if (activeGeneration.get() != generation) {
-                    deferred.complete(ResolveAttempt.BLOCKED)
-                    return
-                }
-                val host = info.host?.hostAddress ?: info.host?.hostName
-                if (!host.isNullOrBlank() && info.port in 1..65_535) {
-                    val attributes = info.attributes.mapValues { (_, value) -> value.toString(Charsets.UTF_8) }
-                    val deviceId = attributes["deviceId"] ?: info.serviceName
-                    val tls = attributes["tls"] == "1"
-                    val key = "nsd:$deviceId"
-                    val candidate = AndroidSyncDiscoveredPeer(
-                        endpointId = key,
-                        deviceId = deviceId,
-                        displayName = attributes["name"] ?: info.serviceName,
-                        host = host,
-                        port = info.port,
-                        tls = tls,
-                        syncSpaceIds = attributes["space"]?.split(',')?.filter(String::isNotBlank).orEmpty(),
-                        fingerprint = attributes["fingerprint"],
-                    )
-                    peers.compute(key) { _, existing ->
-                        if (existing == null || preferHost(candidate.host, existing.host)) candidate else existing
-                    }
-                    val serviceName = info.serviceName.orEmpty()
-                    val previousKey = serviceNameToPeerKey.put(serviceName, key)
-                    if (previousKey != null && previousKey != key && serviceNameToPeerKey.values.none { it == previousKey }) {
-                        peers.remove(previousKey)
-                    }
-                }
-                deferred.complete(ResolveAttempt.SUCCESS)
-            }
+    /** 诊断保留 Android 原错误码，内部错误不得误报为权限拒绝。 */
+    private fun failedToStart(errorCode: Int): AndroidSyncDiscoveryResult {
+        val code = when (errorCode) {
+            NsdManager.FAILURE_INTERNAL_ERROR -> "INTERNAL_ERROR"
+            NsdManager.FAILURE_ALREADY_ACTIVE -> "ALREADY_ACTIVE"
+            NsdManager.FAILURE_MAX_LIMIT -> "MAX_LIMIT_REACHED"
+            else -> "DISCOVERY_FAILED"
         }
-
-        return try {
-            nsdManager?.resolveService(serviceInfo, listener)
-            val result = withTimeoutOrNull(1_800L) {
-                deferred.await()
-            }
-            if (result != null) {
-                result
-            } else {
-                if (canStopServiceResolution()) {
-                    runCatching { nsdManager?.stopServiceResolution(listener) }
-                }
-                // Legacy Android has no cancellation API. Keep legacyResolveInFlight=true until
-                // the real callback arrives, so a later scan cannot overlap the still-live
-                // platform resolver and trigger FAILURE_ALREADY_ACTIVE.
-                ResolveAttempt.BLOCKED
-            }
-        } catch (error: CancellationException) {
-            if (!legacyResolver) {
-                runCatching { nsdManager?.stopServiceResolution(listener) }
-            }
-            // Legacy Android has no resolver cancellation API. Do not clear the in-flight guard:
-            // the platform callback must release it when the still-live resolver actually ends.
-            throw error
-        } catch (_: Throwable) {
-            if (!legacyResolver) {
-                runCatching { nsdManager?.stopServiceResolution(listener) }
-            }
-            if (legacyResolver) legacyResolveInFlight.set(false)
-            ResolveAttempt.FAILED
-        }
+        return result(code, "Android NSD discovery failed to start: code $errorCode ($code)")
     }
 
-    private fun preferHost(candidate: String, current: String): Boolean {
-        fun rank(host: String): Int =
-            when {
-                Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$").matches(host.substringBefore('%')) -> 0
-                !host.contains(':') -> 1
-                host.substringBefore('%').lowercase().startsWith("fe80:") -> 3
-                else -> 2
-            }
-        val candidateRank = rank(candidate)
-        val currentRank = rank(current)
-        return candidateRank < currentRank ||
-            (candidateRank == currentRank && candidate < current)
+    override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+        startFailure = errorCode
+        queue.close()
     }
+
+    override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+        Log.e("OrigReadSync", "NSD stop discovery failed: $errorCode")
+    }
+
+    override fun onDiscoveryStarted(serviceType: String) = Unit
+    override fun onDiscoveryStopped(serviceType: String) = Unit
+
+    /** 先登记服务，再交给串行解析循环，以便对端离开时立即作废其在途结果。 */
+    override fun onServiceFound(info: NsdServiceInfo) {
+        if (!info.serviceType.orEmpty().contains(ORIGREAD_NSD_TYPE, ignoreCase = true)) return
+        services.found(info)
+        queue.trySend(info)
+    }
+
+    override fun onServiceLost(info: NsdServiceInfo) = services.lost(info)
 }

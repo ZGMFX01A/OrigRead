@@ -2,6 +2,9 @@ package me.ash.reader.infrastructure.sync.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.net.ConnectException
+import java.net.Socket
+import javax.net.ssl.SSLContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -31,13 +34,13 @@ import me.ash.reader.ui.page.settings.sync.syncSettingsRecovery
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.kotlin.any
-import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.whenever
@@ -50,13 +53,25 @@ class AndroidSyncManagerTest {
     private val database = mock(AndroidDatabase::class.java)
     private val lanListener = mock(AndroidSyncLanSocketListener::class.java)
     private val registry = mock(AndroidSyncEndpointRegistry::class.java)
-    private val keyStore = mock(SyncDeviceSigningKeyStore::class.java)
+    private val monitor = mock(LanNetworkMonitor::class.java)
+    private val pairing = mock(AndroidSyncPairingCoordinator::class.java)
+    private val advertisement = mock(AndroidNsdAdvertisementProvider::class.java)
+    private val discovery = mock(AndroidNsdDiscoveryProvider::class.java)
+    private val probe = mock(SyncLanPeerProbe::class.java)
+    private val sessions = MutableStateFlow<List<ActivePairingSession>>(emptyList())
+    private val foreground = MutableStateFlow(true)
+    private val diagnostics = MutableStateFlow(LanNetworkDiagnostics(
+        networkType = "WIFI", isWifiOrEthernet = true, isLocalNetworkAvailable = true,
+        ipv4Addresses = listOf("192.168.1.1"), selectedInterface = "wlan0", networkHandles = listOf(1L),
+    ))
     private val runtimeDao = mock(SyncRuntimeDao::class.java)
 
     private val selection = MutableStateFlow(AccountSelection(1, 1L))
     private val initialTarget = AndroidSyncManager.GenesisTarget(AndroidSyncSettingsScope(1, null, 1L))
     private lateinit var syncManager: AndroidSyncManager
+    private lateinit var accounts: SyncManagerAccounts
 
+    /** 启动真实观察者之前完成所有流与依赖配置。 */
     @Before
     fun setup() {
         `when`(database.syncRuntimeDao()).thenReturn(runtimeDao)
@@ -70,7 +85,28 @@ class AndroidSyncManagerTest {
             whenever(it.currentAccountIdFlow).thenReturn(MutableStateFlow<Int?>(1))
             whenever(it.committedSelection).thenReturn(selection)
         }
-        syncManager = AndroidSyncManager(context, database, lanListener, registry, keyStore, accountService)
+        whenever(monitor.diagnostics).thenReturn(diagnostics)
+        whenever(monitor.appForeground).thenReturn(foreground)
+        whenever(pairing.activeSessionsFlow).thenReturn(sessions)
+        runBlocking {
+            // 观察者会在 IO 线程立即读取 diagnostics，所有桩必须在启动它之前完成注册。
+            whenever(monitor.updateDiagnostics()).thenAnswer { diagnostics.value }
+            whenever(probe.verify(any(), any())).thenReturn(emptyList())
+            accounts = SyncManagerAccounts(database, accountService, context)
+            syncManager = AndroidSyncManager(accounts, registry, runtime(lanListener))
+            syncManager.syncState.first { it.localAccountId != null && it.networkDiagnostics != null }
+        }
+    }
+
+    /** 正式装配与测试使用相同的解析器和监听所有权，支持传入真实双端口监听器。 */
+    private fun runtime(listener: AndroidSyncLanSocketListener): SyncLanRuntime {
+        val scans = SyncLanDiscovery(accounts, discovery, probe).also { it.advertisement = advertisement }
+        return SyncLanRuntime(monitor, listener, pairing).also {
+            it.accounts = accounts
+            it.registry = registry
+            it.discovery = scans
+            it.advertisement = advertisement
+        }
     }
 
     @Test
@@ -257,9 +293,7 @@ class AndroidSyncManagerTest {
         whenever(trusted.listBySpace(any())).thenReturn(emptyList())
         whenever(registry.observeCloudEndpoints(eq(1), any())).thenReturn(flowOf(emptyList()))
         whenever(registry.observeRunHistory(any(), any())).thenReturn(flowOf(emptyList()))
-        val discovery = mock(AndroidNsdDiscoveryProvider::class.java)
         whenever(discovery.discover(any())).thenReturn(AndroidSyncDiscoveryResult(emptyList()))
-        syncManager.discoveryProvider = discovery
         return binding
     }
 
@@ -369,7 +403,13 @@ class AndroidSyncManagerTest {
 
     /** 以真实管理器启动重连任务，便于验证切换时对运行者的取消和等待。 */
     private suspend fun startLan(): AndroidNsdAdvertisementProvider {
-        val advMock = mock(AndroidNsdAdvertisementProvider::class.java)
+        prepareLan()
+        syncManager.setLanSyncEnabled(true).join()
+        return advertisement
+    }
+
+    /** 已有绑定的业务数据与真实启动分开，便于在注册回调返回前发出关停。 */
+    private suspend fun prepareLan() {
         val trusted = mock(SyncTrustedDeviceDao::class.java)
         whenever(database.syncTrustedDeviceDao()).thenReturn(trusted)
         whenever(trusted.listBySpace("space-lan-test")).thenReturn(emptyList())
@@ -391,20 +431,6 @@ class AndroidSyncManagerTest {
             )
         )
         `when`(lanListener.start(0)).thenReturn(8888)
-        whenever(
-            advMock.register(
-                port = eq(8888),
-                deviceId = any(),
-                displayName = any(),
-                syncSpaceIds = any(),
-                tls = any(),
-                fingerprint = anyOrNull(),
-            )
-        ).thenReturn(true)
-        syncManager.advertisementProvider = advMock
-
-        syncManager.setLanSyncEnabled(true).join()
-        return advMock
     }
 
     /** 关停等待远端时再次开启，必须先释放旧监听，再用新端口落实最后一次意图。 */
@@ -436,29 +462,12 @@ class AndroidSyncManagerTest {
         }
     }
 
-    /** 管理器构造即在 IO 协程读取会话流，必须先完成同一配对对象的全部桩配置。 */
-    private suspend fun installPairingCoordinator(configure: suspend (AndroidSyncPairingCoordinator) -> Unit) {
-        val accounts = mock(AccountService::class.java)
-        whenever(accounts.getCurrentAccountId()).thenReturn(1)
-        whenever(accounts.currentAccountIdFlow).thenReturn(MutableStateFlow<Int?>(1))
-        whenever(accounts.committedSelection).thenReturn(MutableStateFlow(AccountSelection(1, 1L)))
-        val pairing = mock(AndroidSyncPairingCoordinator::class.java)
-        whenever(pairing.activeSessionsFlow).thenReturn(MutableStateFlow(emptyList()))
-        configure(pairing)
-        syncManager = AndroidSyncManager(
-            context = context, database = database, lanListener = lanListener, registry = registry,
-            keyStore = keyStore, accountService = accounts, pairingCoordinator = pairing,
-        )
-    }
-
     /** 取消发生在停止配对期间，也必须完成监听与广播关闭。 */
     @Test fun cancellationDuringPairingStopStillClosesListener(): Unit = runBlocking {
         val entered = CompletableDeferred<Unit>()
-        installPairingCoordinator { pairing ->
-            whenever(pairing.stop()).doSuspendableAnswer {
-                entered.complete(Unit)
-                awaitCancellation()
-            }
+        whenever(pairing.stop()).doSuspendableAnswer {
+            entered.complete(Unit)
+            awaitCancellation()
         }
         val advertisement = startLan()
         val stopping = syncManager.setLanSyncEnabled(false)
@@ -471,9 +480,7 @@ class AndroidSyncManagerTest {
 
     /** 手动入口在没有监听器时应给出诊断，不能自行启动 LAN。 */
     @Test fun manualPairingReportsAdmissionFailure(): Unit = runBlocking {
-        installPairingCoordinator { pairing ->
-            whenever(pairing.begin(1)).thenThrow(IllegalStateException("LAN_DISABLED"))
-        }
+        whenever(pairing.begin(1)).thenThrow(IllegalStateException("LAN_DISABLED"))
         syncManager.loadDeviceIdentity()
         val failure = runCatching { syncManager.connectManualPeer("127.0.0.1", 8787) }.exceptionOrNull()
         assertTrue(failure is IllegalStateException)
@@ -504,7 +511,6 @@ class AndroidSyncManagerTest {
     @Test
     fun `discoverLanPeers invokes discovery provider and updates peers`() {
         runBlocking {
-            val discMock = mock(AndroidNsdDiscoveryProvider::class.java)
             val peer = AndroidSyncDiscoveredPeer(
                 endpointId = "ep-peer-1",
                 deviceId = "dev-peer-1",
@@ -515,10 +521,9 @@ class AndroidSyncManagerTest {
                 syncSpaceIds = listOf("space-test-456"),
                 fingerprint = null,
             )
-            `when`(discMock.discover(any())).thenReturn(
+            `when`(discovery.discover(any())).thenReturn(
                 AndroidSyncDiscoveryResult(peers = listOf(peer))
             )
-            syncManager.discoveryProvider = discMock
 
             val peers = syncManager.discoverLanPeers(1000L)
 
@@ -526,6 +531,319 @@ class AndroidSyncManagerTest {
             assertEquals("dev-peer-1", peers[0].deviceId)
             assertEquals(listOf(peer), syncManager.syncState.value.discoveredPeers)
             assertFalse(syncManager.syncState.value.isDiscovering)
+        }
+    }
+
+    /** 注册回调不返回时，关闭意图仍能结束正在启动的监听和配对。 */
+    @Test fun shutdownCancelsPendingAdvertisement(): Unit = runBlocking {
+        prepareLan()
+        val entered = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        whenever(advertisement.register(any())).doSuspendableAnswer {
+            entered.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                released.complete(Unit)
+            }
+        }
+        val opening = syncManager.setLanSyncEnabled(true)
+        entered.await()
+        syncManager.setLanSyncEnabled(false).join()
+        opening.join()
+        assertTrue(released.isCompleted)
+        verify(pairing).stop()
+        verify(lanListener).stop()
+        assertFalse(syncManager.syncState.value.isLanEnabled)
+    }
+
+    /** 换网时手动扫描即使还在运行也必须退出，重连不复用旧端口。 */
+    @Test fun sameAddressNewNetworkCancelsScanAndReopens(): Unit = runBlocking {
+        startLan()
+        val entered = CompletableDeferred<Unit>()
+        whenever(discovery.discover(any())).doSuspendableAnswer {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        val scan = async { syncManager.discoverLanPeers() }
+        try {
+            entered.await()
+            whenever(lanListener.start(0)).thenReturn(9999)
+            diagnostics.value = diagnostics.value.copy(networkHandles = listOf(2L))
+            syncManager.syncState.first { it.lanPort == 9999 }
+            scan.join()
+            assertTrue(scan.isCancelled)
+            assertFalse(syncManager.syncState.value.isDiscovering)
+            verify(advertisement).unregister()
+            verify(lanListener).stop()
+        } finally {
+            syncManager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 后台暂停保留用户偏好，回前台恢复；不得向远端发送用户关闭才需要的快照暂停。 */
+    @Test fun foregroundResumesWithoutRewritingLanIntent(): Unit = runBlocking {
+        startLan()
+        try {
+            foreground.value = false
+            val paused = syncManager.syncState.first { !it.isLanEnabled }
+            assertTrue(paused.isLanRequested)
+            assertEquals(null, paused.lanPort)
+            foreground.value = true
+            syncManager.syncState.first { it.isLanEnabled }
+            verify(registry, org.mockito.Mockito.never()).pauseLanSnapshots()
+            verify(lanListener).stop()
+        } finally {
+            syncManager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 手动和重连共用发现临界区，自动发现不能抢占手动反熵进度。 */
+    @Test fun reconnectSerializesWithUserScanAndPreservesManualProgress(): Unit = runBlocking {
+        prepareLan()
+        val device = mock(SyncTrustedDeviceEntity::class.java)
+        whenever(device.trustState).thenReturn("TRUSTED")
+        whenever(database.syncTrustedDeviceDao().listBySpace("space-lan-test")).thenReturn(listOf(device))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val syncing = CompletableDeferred<AndroidSyncRunSummary>()
+        whenever(registry.syncAll(any(), any())).doSuspendableAnswer { syncing.await() }
+        whenever(registry.syncLan()).thenReturn(AndroidSyncRunSummary(0, 0, emptyList()))
+        whenever(discovery.discover(any())).doSuspendableAnswer {
+            entered.complete(Unit)
+            release.await()
+            AndroidSyncDiscoveryResult(emptyList())
+        }
+        val sync = async(start = CoroutineStart.UNDISPATCHED) { syncManager.syncNow() }
+        syncManager.setLanSyncEnabled(true).join()
+        try {
+            entered.await()
+            val manual = async(start = CoroutineStart.UNDISPATCHED) { syncManager.discoverLanPeers() }
+            verify(discovery).discover(any())
+            assertEquals(SyncStatusPhase.CONNECTING, syncManager.syncState.value.phase)
+            release.complete(Unit)
+            manual.await()
+            verify(discovery, org.mockito.Mockito.times(2)).discover(any())
+            assertEquals(SyncStatusPhase.CONNECTING, syncManager.syncState.value.phase)
+        } finally {
+            release.complete(Unit)
+            syncing.complete(AndroidSyncRunSummary(0, 0, emptyList()))
+            sync.await()
+            syncManager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 共享的第二个开启请求已经在等待系统注册；取消等待不应关闭第一个请求创建的端口。 */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun cancellingSecondEnableKeepsOriginalOpening() = runTest {
+        prepareLan()
+        val complete = CompletableDeferred<Unit>()
+        whenever(advertisement.register(any())).doSuspendableAnswer { complete.await() }
+        val runtime = runtime(lanListener)
+        runtime.observe(backgroundScope)
+        runCurrent()
+        val owner = runtime.setEnabled(true)
+        runCurrent()
+        val waiter = runtime.setEnabled(true)
+        runCurrent()
+        try {
+            verify(monitor, org.mockito.Mockito.times(2)).updateDiagnostics()
+            assertFalse(waiter.isCompleted)
+            waiter.cancelAndJoin()
+            verify(lanListener, org.mockito.Mockito.never()).stop()
+            complete.complete(Unit)
+            owner.join()
+            assertEquals(8888, syncManager.syncState.value.lanPort)
+            verify(advertisement).register(8888)
+        } finally {
+            complete.complete(Unit)
+            runtime.setEnabled(false).join()
+        }
+    }
+
+    /** 手动扫描等广播时发生切号，恢复后不得向新账户发布设备或探测新账户端点。 */
+    @Test fun accountSwitchWhileScanWaitsForAdvertisementDropsOriginalRequest(): Unit = runBlocking {
+        prepareLan()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        whenever(advertisement.register(any())).doSuspendableAnswer {
+            entered.complete(Unit)
+            release.await()
+        }
+        val peer = mock(AndroidSyncDiscoveredPeer::class.java)
+        whenever(discovery.discover(any())).thenReturn(AndroidSyncDiscoveryResult(listOf(peer)))
+        val opening = syncManager.setLanSyncEnabled(true)
+        entered.await()
+        try {
+            val scan = async(start = CoroutineStart.UNDISPATCHED) { syncManager.discoverLanPeers() }
+            selection.value = AccountSelection(2, 2L)
+            syncManager.loadDeviceIdentity()
+            release.complete(Unit)
+            opening.join()
+            scan.join()
+            assertTrue(scan.isCancelled)
+            verify(discovery, org.mockito.Mockito.never()).discover(any())
+            verify(probe, org.mockito.Mockito.never()).verify(any(), any())
+            assertTrue(syncManager.syncState.value.discoveredPeers.isEmpty())
+        } finally {
+            release.complete(Unit)
+            syncManager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 在会话登记前取消握手，没有会话流事件也必须恢复空闲。 */
+    @Test fun cancellingUnregisteredHandshakeClearsPairing(): Unit = runBlocking {
+        whenever(pairing.begin(1)).doSuspendableAnswer { awaitCancellation() }
+        val handshake = async(start = CoroutineStart.UNDISPATCHED) {
+            syncManager.initiatePairing("127.0.0.1", 8787)
+        }
+        assertEquals(SyncStatusPhase.PAIRING, syncManager.syncState.value.phase)
+        handshake.cancelAndJoin()
+        assertTrue(handshake.isCancelled)
+        assertEquals(SyncStatusPhase.IDLE, syncManager.syncState.value.phase)
+        assertEquals(null, syncManager.syncState.value.lastError)
+    }
+
+    /** 手动扫描的阶段被握手暂时接管，未登记成功就取消时要先恢复扫描，再回到空闲。 */
+    @Test fun interruptedPairingReturnsProgressToPendingScan(): Unit = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        whenever(discovery.discover(any())).doSuspendableAnswer {
+            entered.complete(Unit)
+            release.await()
+            AndroidSyncDiscoveryResult(emptyList())
+        }
+        whenever(pairing.begin(1)).doSuspendableAnswer { awaitCancellation() }
+        val scan = async { syncManager.discoverLanPeers() }
+        entered.await()
+        val handshake = async(start = CoroutineStart.UNDISPATCHED) {
+            syncManager.initiatePairing("127.0.0.1", 8787)
+        }
+        assertEquals(SyncStatusPhase.PAIRING, syncManager.syncState.value.phase)
+        handshake.cancelAndJoin()
+        assertEquals(SyncStatusPhase.DISCOVERING, syncManager.syncState.value.phase)
+        assertEquals(null, syncManager.syncState.value.activePairingSession)
+        release.complete(Unit)
+        scan.await()
+        assertFalse(syncManager.syncState.value.isDiscovering)
+        assertEquals(SyncStatusPhase.IDLE, syncManager.syncState.value.phase)
+    }
+
+    /** 第一次刷新停在身份查询；撤销配对后、下一次刷新前就不得再显示旧的 SAS。 */
+    @Test fun stalePairingRefreshCannotRepublishCodeAfterStop(): Unit = runBlocking {
+        prepareLan()
+        val trusted = database.syncTrustedDeviceDao()
+        val polling = CompletableDeferred<Unit>()
+        whenever(trusted.listBySpace("space-lan-test")).doSuspendableAnswer {
+            polling.complete(Unit)
+            emptyList()
+        }
+        syncManager.setLanSyncEnabled(true).join()
+        polling.await()
+        val suspended = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val observed = CompletableDeferred<ActivePairingSession?>()
+        val device = runtimeDao.findDeviceIdentity()
+        whenever(runtimeDao.findDeviceIdentity()).doSuspendableAnswer {
+            suspended.complete(Unit)
+            release.await()
+            device
+        }
+        whenever(trusted.listBySpace("space-lan-test")).doSuspendableAnswer {
+            observed.complete(syncManager.syncState.value.activePairingSession)
+            emptyList()
+        }
+        whenever(pairing.stop()).doSuspendableAnswer { sessions.value = emptyList() }
+        val pending = mock(ActivePairingSession::class.java)
+        whenever(pending.localAccountId).thenReturn(1)
+        whenever(pending.status).thenReturn("WAITING_CONFIRMATION")
+        sessions.value = listOf(pending)
+        suspended.await()
+        try {
+            syncManager.setLanSyncEnabled(false).join()
+            release.complete(Unit)
+            assertEquals(null, observed.await())
+            assertEquals(SyncStatusPhase.IDLE, syncManager.syncState.value.phase)
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    /** 注销系统广播失败时仍须停止端口并作废旧的同步票据。 */
+    @Test fun advertisementFailureStillPausesOutboundSessions(): Unit = runBlocking {
+        val message = "NSD unregister failed"
+        org.mockito.Mockito.doThrow(IllegalStateException(message)).doNothing().`when`(advertisement).unregister()
+        assertFailedStopInvalidatesTickets(message)
+    }
+
+    /** 端口释放本身出错同样不能跳过出站暂停。 */
+    @Test fun listenerFailureStillPausesOutboundSessions(): Unit = runBlocking {
+        val message = "Listener shutdown failed"
+        org.mockito.Mockito.doThrow(IllegalStateException(message)).doNothing().`when`(lanListener).stop()
+        assertFailedStopInvalidatesTickets(message)
+    }
+
+    /** 复用生产票据所有者，在登记作废后模拟远端暂停失败，核对错误和重新开启后的准入。 */
+    private suspend fun assertFailedStopInvalidatesTickets(localMessage: String) {
+        val outbound = SyncLanSessions { syncManager.syncState.value.isLanRequested }
+        val pauseMessage = "Remote pause failed"
+        whenever(registry.pauseLanSnapshots()).doSuspendableAnswer {
+            outbound.pause()
+            throw IllegalStateException(pauseMessage)
+        }
+        startLan()
+        val old = checkNotNull(outbound.ticket())
+        syncManager.setLanSyncEnabled(false).join()
+        val calls = org.mockito.Mockito.inOrder(lanListener, registry)
+        calls.verify(lanListener).stop()
+        calls.verify(registry).pauseLanSnapshots()
+        val diagnostic = checkNotNull(syncManager.syncState.value.lastError)
+        assertTrue(diagnostic.contains(localMessage))
+        assertTrue(diagnostic.contains(pauseMessage))
+        syncManager.setLanSyncEnabled(true).join()
+        try {
+            assertTrue(syncManager.syncState.value.isLanEnabled)
+            checkNotNull(outbound.ticket()).checkCurrent()
+            assertThrows(IllegalStateException::class.java) { old.checkCurrent() }
+        } finally {
+            syncManager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 暂停通知仍在等待时，真实 bootstrap 与 TLS 监听都已撤下，取消通知不会重新开放。 */
+    @Test fun remotePauseDoesNotKeepEitherInboundPortOpen() = runTest {
+        prepareLan()
+        whenever(database.syncTrustedDeviceDao().listTrustedForSyncBindings()).thenReturn(emptyList())
+        val listener = AndroidSyncLanSocketListener(
+            database, SyncDeviceSigningKeyStore(), mock(SyncLanRequests::class.java),
+        )
+        listener.tlsServerIdentityProvider = {
+            AndroidSyncLanServerIdentity(sslContext = SSLContext.getDefault(), certificateDerBase64 = "dGVzdC1jZXJ0")
+        }
+        val runtime = runtime(listener)
+        runtime.observe(backgroundScope)
+        val entered = CompletableDeferred<Unit>()
+        whenever(registry.pauseLanSnapshots()).doSuspendableAnswer {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        try {
+            runtime.setEnabled(true).join()
+            val ports = listOf(listener.boundPort, listener.tlsPort)
+            assertTrue(ports.all { it > 0 })
+            val stopping = runtime.setEnabled(false)
+            entered.await()
+            assertFalse(syncManager.syncState.value.isLanRequested)
+            assertEquals(null, syncManager.syncState.value.lanPort)
+            for (port in ports) {
+                assertThrows(ConnectException::class.java) { Socket("127.0.0.1", port).close() }
+            }
+            stopping.cancelAndJoin()
+            assertTrue(stopping.isCancelled)
+            assertEquals(0, listener.boundPort)
+            assertEquals(0, listener.tlsPort)
+        } finally {
+            listener.stop()
         }
     }
 
