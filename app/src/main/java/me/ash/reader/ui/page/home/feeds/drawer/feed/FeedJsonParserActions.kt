@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.home.feeds.drawer.feed
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.update
@@ -51,8 +52,7 @@ internal fun FeedOptionViewModel.performSetJsonRuleEnabled(rule: JsonRule, enabl
     applicationScope.launch(ioDispatcher) {
         syncMutations.captureJsonRulesMutation(
             accountId = feed.accountId,
-            readRules = jsonRuleRepository::listSyncRules,
-            replaceRules = jsonRuleRepository::replaceSyncRules,
+            store = LocalConfigStore(jsonRuleRepository::listSyncRules) { jsonRuleRepository.replaceSyncRules(it) },
         ) { jsonRuleRepository.setEnabled(rule.id, enabled) }
         withContext(mainDispatcher) {
             if (_feedOptionUiState.value.feed?.id != feed.id) return@withContext

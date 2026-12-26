@@ -93,6 +93,17 @@ class RssHubSubscriptionRepository private constructor(
     fun sourceUrl(feedId: String): String? =
         descriptor(feedId)?.originalInput
 
+    /** 批量清理只读一次命名空间；没有任何存储项时不写入也不触发通知。 */
+    internal fun removeFeeds(feedIds: Set<String>) {
+        val stored = preferences.all.keys
+        val keys = feedIds.flatMap { listOf(KEY_PREFIX + it, DESCRIPTOR_PREFIX + it) }.filter { it in stored }
+        if (keys.isEmpty()) return
+        val edit = preferences.edit()
+        keys.forEach { edit.remove(it) }
+        check(edit.commit()) { "Failed to remove RSSHub subscription sources" }
+        ConfigurationChangeNotifier.notifyChanged("rsshub_subscription")
+    }
+
     fun remove(feedId: String) {
         if (!preferences.contains(KEY_PREFIX + feedId) && !preferences.contains(DESCRIPTOR_PREFIX + feedId)) return
         check(preferences.edit()

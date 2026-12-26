@@ -1,5 +1,7 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.SyncLibrarySelection
+
 import androidx.work.ListenableWorker
 import androidx.work.workDataOf
 import java.util.Date
@@ -78,7 +80,7 @@ private suspend fun LocalRssService.syncLocalSource(feed: Feed, fetchedAt: Date)
             fetched.feedWithArticle.articles.filterNot { it.id in archivedIds || it.link in archivedLinks }, effectiveFeed.name,
         )
         // 网络与过滤在事务外完成；同一来源的增删及 validator 与 Outbox 一起提交。
-        val scope = me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(articleFeedIds = setOf(feed.id))
+        val scope = refreshScope(fetched, filtered)
         val newArticles = syncMutations.captureLibraryMutation(feed.accountId, scope) {
             if (!applyDetectedChanges(feed, fetched)) return@captureLibraryMutation emptyList()
             removeObsoleteWebsiteArticles(fetched)
@@ -98,6 +100,20 @@ private suspend fun LocalRssService.syncLocalSource(feed: Feed, fetchedAt: Date)
         // 保留来源名称和原始异常，用户可在现有同步日志中定位具体失败项。
         syncLogger.log(java.io.IOException("来源 [${feed.name}] 刷新失败：${error.message}", error))
         SourceSyncStatus.FAILED
+    }
+}
+
+/** RSS 只插入新 ID，JSON 和网站按链接更新；只有自动规则清理可能删除范围外的文章。 */
+private fun refreshScope(
+    fetched: LocalSourceService.SyncFetchResult, articles: List<me.ash.reader.domain.model.article.Article>,
+): SyncLibrarySelection {
+    val feed = fetched.feedWithArticle.feed
+    return when {
+        feed.sourceType == SourceType.RSS -> SyncLibrarySelection(
+            feedIds = setOf(feed.id), articleIds = articles.mapTo(linkedSetOf()) { it.id },
+        )
+        fetched.websiteCleanupRule != null -> SyncLibrarySelection(articleFeedIds = setOf(feed.id))
+        else -> SyncLibrarySelection(articleLinksByFeed = mapOf(feed.id to articles.map { it.link }))
     }
 }
 

@@ -71,7 +71,8 @@ class SyncPagedMetadataRestore @Inject constructor(
         for (record in store.records(SyncPagedSnapshotStore.RecordFilter(options.manifest.snapshotBundleId, options.lane, "ALIAS_EDGE"))) {
             val edge = json.decodeFromString<SyncAliasEdgePayloadV1>(record.value.toString())
             database.syncProjectionMutex.withLock {
-                aliases.reconcileDeleteWins(options.manifest.syncSpaceId, edge.targetEntityType, edge.leftSyncId, edge.leftGeneration, options.now)
+                val key = ReaderEntityKey(options.manifest.syncSpaceId, edge.targetEntityType, edge.leftSyncId, edge.leftGeneration)
+                aliases.reconcileDeleteWins(key, options.now)
             }
         }
     }
@@ -92,8 +93,7 @@ class SyncPagedMetadataRestore @Inject constructor(
                 )
                 database.syncProjectionMutex.withLock {
                     applyDeletion(deletion, record, extension)
-                    aliases.reconcileDeleteWins(syncSpaceId = deletion.space, entityType = type, syncId = id,
-                        generation = deletion.generation, now = options.now)
+                    aliases.reconcileDeleteWins(ReaderEntityKey(deletion.space, type, id, deletion.generation), options.now)
                 }
             }
         }

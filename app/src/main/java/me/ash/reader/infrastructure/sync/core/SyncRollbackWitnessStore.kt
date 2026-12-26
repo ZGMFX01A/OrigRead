@@ -29,7 +29,13 @@ data class SyncRollbackWitnessV1(
     }
 }
 
+/** 业务事务内连续的序号区间，起点必须紧接该域上一次已提交序号。 */
+data class SyncWriterReservation(val lane: String, val previous: Long, val last: Long)
+
 interface SyncRollbackWitnessStore {
+    /** 整批作一次比较并原子发布，任一域不连续都不能覆盖已有见证。 */
+    fun reserveBatch(context: SyncWritableActorContext, ranges: List<SyncWriterReservation>)
+
     fun snapshot(): SyncRollbackWitnessV1
 
     fun replaceDevice(deviceId: String, witnessId: String)
@@ -74,19 +80,28 @@ class AndroidSyncRollbackWitnessStore @Inject constructor(
             load().actorLaneHighWater[witnessKey(actorIncarnationId, replicationLaneId)]
         }
 
-    /** 序号先于业务提交持久化；崩溃留下的超前见证必须触发换代。 */
+    /** 单条见证用于独立写者，与批量入口共享持久化和连续性校验。 */
     override fun reserveSequence(actorIncarnationId: String, replicationLaneId: String, sequence: Long) {
-        require(sequence > 0) { "sequence must be positive" }
+        require(sequence > 0L) { "sequence must be positive" }
+        reserve(actorIncarnationId, null, listOf(SyncWriterReservation(replicationLaneId, sequence - 1L, sequence)))
+    }
+
+    /** 获取写入上下文后文件可能已经更换，不能把旧设备的序号写进新设备见证。 */
+    override fun reserveBatch(context: SyncWritableActorContext, ranges: List<SyncWriterReservation>) {
+        reserve(context.actorIncarnationId, context.deviceId, ranges)
+    }
+
+    /** 先持久化全部域的最高序号；随后 SQLite 回滚时必须由写者授权方换代。 */
+    private fun reserve(actor: String, device: String?, ranges: List<SyncWriterReservation>) {
         synchronized(lock) {
             val current = load()
-            // 获取写入上下文后见证可能已丢失，不能用一条新序号创建没有设备身份的文件。
             check(current.deviceId != null) { "Sync device witness missing before sequence reservation" }
-            val key = witnessKey(actorIncarnationId, replicationLaneId)
-            val existing = current.actorLaneHighWater[key] ?: 0L
-            check(sequence == existing + 1L) {
-                "Non-contiguous rollback witness reservation for $key: existing=$existing requested=$sequence"
+            check(device == null || current.deviceId == device) { "Sync rollback witness device changed" }
+            val updates = ranges.associate { range ->
+                val key = witnessKey(actor, range.lane)
+                key to range.checkedLast(current.actorLaneHighWater[key])
             }
-            write(current.copy(actorLaneHighWater = current.actorLaneHighWater + (key to sequence)))
+            write(current.copy(actorLaneHighWater = current.actorLaneHighWater + updates))
         }
     }
 
@@ -130,4 +145,13 @@ class AndroidSyncRollbackWitnessStore @Inject constructor(
             "Invalid Sync rollback witness actor/lane key"
         }
     }
+}
+
+/** 数据库和见证必须以同一高水位为起点，不能跳过已保留但未提交的 Dot。 */
+internal fun SyncWriterReservation.checkedLast(previousWitness: Long?): Long {
+    require(previous >= 0L && last > previous) { "Invalid Sync writer range" }
+    if ((previousWitness ?: 0L) != previous) {
+        throw SyncActorRollbackDetectedException("Actor/lane high-water mismatch: $lane db=$previous witness=$previousWitness")
+    }
+    return last
 }

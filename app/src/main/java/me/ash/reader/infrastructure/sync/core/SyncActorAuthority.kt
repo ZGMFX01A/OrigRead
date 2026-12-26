@@ -13,11 +13,11 @@ class SyncActorAuthority @Inject constructor(
      * 调用方持有投影屏障和 Reader 事务。屏障内只读各库的本地 writer，不把远端
      * Applied 或快照覆盖当成已分配的本地序号，也不在这里启动跨库写事务。
      */
-    suspend fun resolve(space: String, now: Long, rotate: Boolean = false): SyncActorIncarnationEntity {
+    suspend fun resolve(space: String, now: Long): SyncActorIncarnationEntity {
         val witness = witnesses.snapshot()
         val device = restoreDevice(witness, now)
         val active = runtime.findActiveActor(space)
-        if (active != null && !rotate && active.deviceId == device.deviceId && matches(active, witness)) {
+        if (active != null && active.deviceId == device.deviceId && matches(active, witness)) {
             return active
         }
         if (active != null) retire(active, now)

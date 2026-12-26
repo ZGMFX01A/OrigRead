@@ -63,6 +63,10 @@ interface ArticleDao :
     @Transaction
     suspend fun archiveAndDelete(articles: List<Article>) {
         if (articles.isEmpty()) return
+        // 取实际删除时的父映射与代次，文章已存在于首次 Genesis 时可能根本没有父寄存器。
+        for ((account, rows) in articles.groupBy { it.accountId }) {
+            rows.map { it.id }.chunked(ARTICLE_ID_QUERY_CHUNK_SIZE).forEach { retainArchivedParents(account, it) }
+        }
         insertArchives(articles.map { ArchivedArticle(feedId = it.feedId, link = it.link, articleId = it.id) })
         delete(*articles.toTypedArray())
     }

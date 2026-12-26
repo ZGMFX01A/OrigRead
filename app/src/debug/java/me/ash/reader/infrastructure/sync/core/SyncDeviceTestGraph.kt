@@ -3,6 +3,8 @@ package me.ash.reader.infrastructure.sync.core
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import me.ash.reader.infrastructure.json.JsonRuleRepository
+import me.ash.reader.infrastructure.json.JsonSourceHelper
 
 /** 仅调试设备回归使用，与正式应用共用签名、授权和快照执行器，不另建测试同步内核。 */
 @EntryPoint
@@ -16,4 +18,6 @@ interface SyncDeviceTestGraph {
     fun pages(): SyncPagedSnapshotStore
     fun keys(): SyncDeviceSigningKeyStore
     fun gc(): SyncStableGcCoordinator
+    fun jsonSources(): JsonSourceHelper
+    fun jsonRules(): JsonRuleRepository
 }

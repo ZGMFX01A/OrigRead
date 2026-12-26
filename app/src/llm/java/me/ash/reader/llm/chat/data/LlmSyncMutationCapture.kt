@@ -3,7 +3,6 @@ package me.ash.reader.llm.chat.data
 import javax.inject.Inject
 import javax.inject.Singleton
 import me.ash.reader.domain.service.AccountService
-import me.ash.reader.infrastructure.sync.core.SyncActorRollbackDetectedException
 import me.ash.reader.infrastructure.sync.core.SyncMutationType
 import me.ash.reader.infrastructure.sync.core.SyncRuntimeCoordinator
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
@@ -34,15 +33,9 @@ class LlmSyncMutationCapture @Inject constructor(
         mutate: suspend () -> T,
     ): T {
         val accountId = accountService.getCurrentAccountId()
-        suspend fun attempt(): T = coordinator.withLocalMutation(accountId) { context ->
+        // 写者授权已在回调前比对见证；回调中的任何失败都不能重放业务或关系准备逻辑。
+        return coordinator.withLocalMutation(accountId) { context ->
             if (context == null) mutate() else journal.commit(context, prepare(), mutate)
-        }
-        return try {
-            attempt()
-        } catch (error: SyncActorRollbackDetectedException) {
-            // 见证领先时原 Dot 不能再分配；换用新 actor 后重新读取当前关系，其他失败原样传播。
-            coordinator.rotateActor(accountId, "ai-history-outbox-witness-mismatch")
-            attempt()
         }
     }
 }

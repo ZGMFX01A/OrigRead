@@ -78,6 +78,11 @@ class LegacyAliasCaptureDeviceTest {
         assertEquals(incoming.acceptedOperationIds, applied.appliedOperationIds)
         assertEquals(latest, reader.files().read(mapping.localId, account))
         assertEquals(null, db.syncIdentityMappingDao().findBySyncId(space, "article", alias))
+        // 物理文章 A 重新抓取的正文恰好等于当前胜者 B；只能补齐 B，不能破坏 A 原正文的引用。
+        val physical = checkNotNull(db.articleDao().queryById(mapping.localId)).article
+        val before = db.syncOutboxDao().countBySpace(space)
+        reader.readerCache().writeContentToCache(latest, physical)
+        assertEquals(before, db.syncOutboxDao().countBySpace(space))
         val wire = capture(account, space)
         verifyBodies(wire, operations)
         reader.files().write(previous, mapping.localId, account)

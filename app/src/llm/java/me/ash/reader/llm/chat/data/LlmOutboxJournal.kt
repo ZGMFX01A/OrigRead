@@ -36,14 +36,13 @@ class LlmOutboxJournal @Inject constructor(
                 val owner = if (draft.mutationType == SyncMutationType.RELATION_SET) {
                     reattach(row, deletions[row.entityType to row.syncId])
                 } else row
-                allocator.allocate(
-                    dao = chat.syncOutboxDao(), context = context, lane = SyncReplicationLane.AI_HISTORY,
-                    additionalObservedFrontiers = frontiers,
-                    draft = SyncOutboxDraft(
-                        entityType = owner.entityType, entitySyncId = owner.syncId, entityGeneration = owner.generation,
-                        mutationType = draft.mutationType, payloadJson = draft.payloadJson,
-                    ),
+                // 关系重新附加会读取同事务内刚写入的删除，不能将映射解析移到整批之前。
+                val payload = SyncOutboxDraft(
+                    entityType = owner.entityType, entitySyncId = owner.syncId, entityGeneration = owner.generation,
+                    mutationType = draft.mutationType, payloadJson = draft.payloadJson,
                 )
+                val entry = SyncOutboxAllocator.Entry(SyncReplicationLane.AI_HISTORY, payload)
+                allocator.allocate(chat.syncOutboxDao(), context, SyncOutboxAllocator.Batch(listOf(entry), frontiers))
             }
             mutate()
         }

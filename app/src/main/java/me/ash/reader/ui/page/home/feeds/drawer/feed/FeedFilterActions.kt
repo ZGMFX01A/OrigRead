@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.home.feeds.drawer.feed
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import kotlinx.coroutines.flow.update
 import me.ash.reader.infrastructure.filter.ArticleFilterRule
 import me.ash.reader.infrastructure.filter.ArticleFilterRuleType
@@ -54,8 +55,7 @@ private suspend fun FeedOptionViewModel.captureFilterMutation(mutate: () -> Unit
     val feed = requireNotNull(_feedOptionUiState.value.feed)
     syncMutations.captureFilterRulesMutation(
         accountId = feed.accountId,
-        readRules = articleFilterRepository::getAll,
-        replaceRules = articleFilterRepository::replaceRules,
+        store = LocalConfigStore(articleFilterRepository::getAll) { articleFilterRepository.replaceRules(it) },
         mutate = mutate,
     )
 }

@@ -77,7 +77,7 @@ internal class RecoveryShardWriter(private val lane: RecoveryLanePair, graph: Re
             }
         }
         for ((id, member) in rows) epochs[id] = maxOf(epochs[id] ?: 0L, member.entity.key.generation)
-        for ((row) in deletions) {
+        for (row in deletions) {
             val key = "${row.entityType}:${row.entitySyncId}"
             epochs[key] = maxOf(epochs[key] ?: 0L, row.entityGeneration)
         }
@@ -85,13 +85,12 @@ internal class RecoveryShardWriter(private val lane: RecoveryLanePair, graph: Re
     }
 
     /** 删除由输入原始版本与时间证明，不将合并时间冒充删除时间。 */
-    private fun tombstone(deletion: LegacySnapshotLane.Deletion) = buildJsonObject {
-        val row = deletion.row
+    private fun tombstone(row: SyncTombstoneEntity) = buildJsonObject {
         put("entityType", row.entityType)
         put("entitySyncId", row.entitySyncId)
         // 摘要可能已经包含更高的复活代次；固定本次实际解释的删除代次，缺原始见证则不签发级联令牌。
         put("generation", row.entityGeneration)
-        if (deletion.witnessed) put("versionToken", row.versionToken)
+        if (row.hasDeleteWitness) put("versionToken", row.versionToken)
         put("deletedAt", row.updatedAt)
     }
 

@@ -27,6 +27,38 @@ class SyncInboxCommitDeviceTest {
     private val author = "commit-test"
     private val keys = SyncDeviceSigningKeyStore()
 
+    /** 同代真实删除优先于首版缺列的本机标记；两种到达顺序都不丢失真实见证。 */
+    @Test fun sameGenerationRetainsRealDeletionEvidence(): Unit = fixture { db, _, _ ->
+        val inbox = db.syncInboxDao()
+        for (id in listOf("old-first", "real-first")) {
+            val actual = SyncTombstoneEntity(space, "feed", id, 1L,
+                SyncVersionToken.operation(actor, lane, 1L), updatedAt = NOW)
+            val inferred = actual.copy(versionToken = "TOMBSTONE|snapshot|feed|$id")
+            val pair = listOf(actual, inferred)
+            for (row in if (id == "old-first") pair.reversed() else pair) inbox.upsertTombstone(row)
+            assertEquals(actual, inbox.findTombstone(space, "feed", id))
+        }
+    }
+
+    /** 旧删除经别名边传播后，另一成员补到的真实操作仍要成为整个同代组件的见证。 */
+    @Test fun aliasesPropagateTheRealWitnessInEitherOrder(): Unit = fixture { db, _, _ ->
+        val aliases = AndroidSyncAliasResolver(db)
+        val inbox = db.syncInboxDao()
+        val token = SyncVersionToken.operation(actor, lane, 1L)
+        for (order in listOf("old-first", "real-first")) {
+            val a = "$order-a"
+            val b = "$order-b"
+            aliases.applyEdge(space, SyncAliasEdgePayloadV1("group", a, 0L, b, 0L))
+            val members = if (order == "old-first") listOf(a, b) else listOf(b, a)
+            for (id in members) {
+                val version = if (id == a) "TOMBSTONE|old" else token
+                inbox.upsertTombstone(SyncTombstoneEntity(space, "group", id, 0L, version, updatedAt = NOW))
+                aliases.reconcileDeleteWins(ReaderEntityKey(space, "group", id, 0L), NOW)
+            }
+            for (id in members) assertEquals(token, inbox.findTombstone(space, "group", id)?.versionToken)
+        }
+    }
+
     /** 前缀写入失败时既不能返回成功回执，也不能留下孤立操作、actor 归属或 Inbox。 */
     @Test fun coverageFailureRollsBackEverything(): Unit = fixture { db, receiver, grant ->
         val operation = envelope(grant, 1L)

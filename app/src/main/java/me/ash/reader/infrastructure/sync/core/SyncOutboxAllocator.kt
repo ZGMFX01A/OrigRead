@@ -3,93 +3,76 @@ package me.ash.reader.infrastructure.sync.core
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/**
- * Allocates a Dot and writes an Outbox row. Caller must execute this inside the same SQLite transaction as
- * the business mutation.
- */
+/** 调用方持有业务库写事务；见证先于任何 Dot 落盘，回滚后交由下一次写者选择换代。 */
 @Singleton
-class SyncOutboxAllocator @Inject constructor(
-    private val witnessStore: SyncRollbackWitnessStore,
-) {
-    suspend fun allocate(
-        dao: SyncOutboxDao,
-        context: SyncWritableActorContext,
-        lane: SyncReplicationLane,
-        draft: SyncOutboxDraft,
-        additionalObservedFrontiers: List<SyncAppliedFrontierEntity> = emptyList(),
-        now: Long = System.currentTimeMillis(),
-    ): SyncOutboxEntity {
-        check(
-            context.lifecycleState in
-                setOf(
-                    SyncSpaceLifecycleState.GENESIS_CAPTURING,
-                    SyncSpaceLifecycleState.REBASE_PREPARE,
-                    SyncSpaceLifecycleState.STAGING,
-                    SyncSpaceLifecycleState.ACTIVE,
-                )
-        ) {
+class SyncOutboxAllocator @Inject constructor(private val witnessStore: SyncRollbackWitnessStore) {
+    data class Entry(val lane: SyncReplicationLane, val draft: SyncOutboxDraft)
+    data class Batch(
+        val entries: List<Entry>,
+        val observed: List<SyncAppliedFrontierEntity> = emptyList(),
+        val now: Long = System.currentTimeMillis(),
+    )
+
+    /** 同一事务只读取一次已提交前缀，按业务顺序推进各域，不把后续已预约序号当成观察。 */
+    suspend fun allocate(dao: SyncOutboxDao, context: SyncWritableActorContext, batch: Batch): List<SyncOutboxEntity> {
+        if (batch.entries.isEmpty()) return emptyList()
+        check(context.lifecycleState in WRITABLE_STATES) {
             "Outbox allocation is not allowed in ${context.lifecycleState}"
         }
-
-        val writerStates = dao.listWriterStates(context.syncSpaceId, context.actorIncarnationId)
-        val laneState = writerStates.firstOrNull { it.replicationLaneId == lane.wireName }
-        val databaseHighWater = laneState?.lastSequence ?: 0L
-        val witnessHighWater = witnessStore.highWater(context.actorIncarnationId, lane.wireName)
-
-        if (databaseHighWater == 0L && witnessHighWater != null) {
-            throw SyncActorRollbackDetectedException(
-                "Rollback witness is ahead of empty DB state for ${context.actorIncarnationId}/${lane.wireName}"
-            )
+        val committed = dao.committedWriters(context.syncSpaceId)
+        val (active, previousActors) = committed.partition { it.actorIncarnationId == context.actorIncarnationId }
+        val current = active.associateBy { it.replicationLaneId }.toMutableMap()
+        val frontiers = dao.listAppliedFrontiers(context.syncSpaceId) + batch.observed
+        val ranges = batch.entries.groupingBy { it.lane.wireName }.eachCount().map { (lane, count) ->
+            val previous = current[lane]?.lastSequence ?: 0L
+            SyncWriterReservation(lane, previous, Math.addExact(previous, count.toLong()))
         }
-        if (databaseHighWater > 0L && witnessHighWater != databaseHighWater) {
-            throw SyncActorRollbackDetectedException(
-                "Actor/lane high-water mismatch for ${context.actorIncarnationId}/${lane.wireName}: " +
-                    "db=$databaseHighWater witness=$witnessHighWater"
-            )
-        }
-
-        val nextSequence = databaseHighWater + 1L
-        val causalContext =
-            SyncCausalContextCodec.freeze(
-                writerStates = writerStates,
-                appliedFrontiers = dao.listAppliedFrontiers(context.syncSpaceId),
-                additionalFrontiers = additionalObservedFrontiers,
+        witnessStore.reserveBatch(context, ranges)
+        val rows = batch.entries.map { entry ->
+            val causal = SyncCausalContextCodec.freeze(
+                writerStates = previousActors + current.values,
+                appliedFrontiers = frontiers,
                 observedGenesisBaselinesByLane = context.observedGenesisBaselinesByLane,
             )
+            val lane = entry.lane.wireName
+            val sequence = (current[lane]?.lastSequence ?: 0L) + 1L
+            val writer = SyncLaneWriterStateEntity(syncSpaceId = context.syncSpaceId,
+                actorIncarnationId = context.actorIncarnationId, replicationLaneId = lane,
+                lastSequence = sequence, updatedAt = batch.now)
+            current[lane] = writer
+            outbox(writer, entry.draft, causal)
+        }
+        for (range in ranges) dao.upsertWriterState(current.getValue(range.lane))
+        dao.insertOutboxRows(rows)
+        return rows
+    }
 
-        // Persist first. A later SQLite rollback intentionally makes the old Actor unusable instead of
-        // allowing the same Dot to be produced with different content.
-        witnessStore.reserveSequence(context.actorIncarnationId, lane.wireName, nextSequence)
-
-        dao.upsertWriterState(
-            SyncLaneWriterStateEntity(
-                syncSpaceId = context.syncSpaceId,
-                actorIncarnationId = context.actorIncarnationId,
-                replicationLaneId = lane.wireName,
-                lastSequence = nextSequence,
-                updatedAt = now,
-            )
+    /** 业务数据与冻结因果保持分列，签名构建阶段继续使用原 Outbox 线格式。 */
+    private fun outbox(writer: SyncLaneWriterStateEntity, draft: SyncOutboxDraft, causal: String) =
+        SyncOutboxEntity(
+            outboxId = "${writer.actorIncarnationId}:${writer.replicationLaneId}:${writer.lastSequence}",
+            syncSpaceId = writer.syncSpaceId,
+            actorIncarnationId = writer.actorIncarnationId,
+            replicationLaneId = writer.replicationLaneId,
+            sequence = writer.lastSequence,
+            entityType = draft.entityType,
+            entitySyncId = draft.entitySyncId,
+            entityGeneration = draft.entityGeneration,
+            mutationType = draft.mutationType.name,
+            payloadSchemaVersion = draft.payloadSchemaVersion,
+            payloadJson = draft.payloadJson,
+            causalContextJson = causal,
+            observedEntityVersionJson = draft.observedEntityVersionJson,
+            status = SyncOutboxStatus.PENDING_BUILD.name,
+            createdAt = writer.updatedAt,
+            updatedAt = writer.updatedAt,
         )
-        val outbox =
-            SyncOutboxEntity(
-                outboxId = "${context.actorIncarnationId}:${lane.wireName}:$nextSequence",
-                syncSpaceId = context.syncSpaceId,
-                actorIncarnationId = context.actorIncarnationId,
-                replicationLaneId = lane.wireName,
-                sequence = nextSequence,
-                entityType = draft.entityType,
-                entitySyncId = draft.entitySyncId,
-                entityGeneration = draft.entityGeneration,
-                mutationType = draft.mutationType.name,
-                payloadSchemaVersion = draft.payloadSchemaVersion,
-                payloadJson = draft.payloadJson,
-                causalContextJson = causalContext,
-                observedEntityVersionJson = draft.observedEntityVersionJson,
-                status = SyncOutboxStatus.PENDING_BUILD.name,
-                createdAt = now,
-                updatedAt = now,
-            )
-        dao.insertOutbox(outbox)
-        return outbox
+
+    private companion object {
+        /** 普通写入和入组基线允许的生命周期，调用方仍负责验证具体操作来源。 */
+        val WRITABLE_STATES = setOf(
+            SyncSpaceLifecycleState.GENESIS_CAPTURING, SyncSpaceLifecycleState.REBASE_PREPARE,
+            SyncSpaceLifecycleState.STAGING, SyncSpaceLifecycleState.ACTIVE,
+        )
     }
 }

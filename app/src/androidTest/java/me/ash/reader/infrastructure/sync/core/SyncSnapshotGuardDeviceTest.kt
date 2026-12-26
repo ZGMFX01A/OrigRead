@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import me.ash.reader.domain.repository.EVICTED_ARTICLE_PARENT
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.db.LocalConfigStateEntity
 import org.junit.Assert.assertEquals
@@ -38,6 +39,62 @@ class SyncSnapshotGuardDeviceTest {
         } finally {
             db.close()
         }
+    }
+
+    /** A 的安装只阻断 A 自身的私有文章清理，B 的同一作者连续删除仍可提交。 */
+    @Test fun articleTombstonesOnlyClearTheirOwningSpace(): Unit = runBlocking(Dispatchers.IO) {
+        val db = Room.inMemoryDatabaseBuilder(context, AndroidDatabase::class.java)
+            .openHelperFactory(SyncSnapshotGuardFactory(context)).build()
+        try {
+            val sql = db.openHelper.writableDatabase
+            val open = "$space:second*"
+            for (id in listOf(space, open)) {
+                sql.execSQL("INSERT INTO local_config_state(`key`,value) VALUES('$EVICTED_ARTICLE_PARENT' || hex(?) || ':0:item',?)",
+                    arrayOf(id, id))
+            }
+            SyncSnapshotJobsDatabase(context).use { jobs ->
+                val control = jobs.writableDatabase
+                control.execSQL("INSERT INTO snapshot_install_fence VALUES(?,?,?,?,?)", arrayOf(space, BLOCKED, "root", "ARTICLE_STATE", 1))
+                try {
+                    checkTombstones(db, open)
+                    // 普通单键、任意前缀或带其他条件的删除都不能借用私有语句的空间权限。
+                    assertThrows(SyncSnapshotInstallingException::class.java) {
+                        sql.execSQL("DELETE FROM local_config_state WHERE `key`=?", arrayOf("ordinary"))
+                    }
+                    assertThrows(SyncSnapshotInstallingException::class.java) {
+                        sql.execSQL("DELETE FROM local_config_state WHERE `key` GLOB '$EVICTED_ARTICLE_PARENT' || hex(?) || ':*' OR value=?",
+                            arrayOf(open, space))
+                    }
+                } finally {
+                    control.delete("snapshot_install_fence", "space=?", arrayOf(space))
+                }
+            }
+            sql.query("SELECT value FROM local_config_state WHERE `key` GLOB '$EVICTED_ARTICLE_PARENT*'").use {
+                assertEquals(1, it.count)
+                assertTrue(it.moveToFirst())
+                assertEquals(space, it.getString(0))
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    /** 交替执行同一 Room 模板，运行时绑定必须胜过计划缓存。 */
+    private suspend fun checkTombstones(db: AndroidDatabase, open: String) {
+        val inbox = db.syncInboxDao()
+        val first = SyncTombstoneEntity(syncSpaceId = open, entityType = "article", entitySyncId = "item",
+            entityGeneration = 0L, versionToken = SyncVersionToken.operation("writer", "ARTICLE_STATE", 1L), updatedAt = NOW)
+        inbox.upsertTombstone(first)
+        val blocked = runCatching { inbox.upsertTombstone(first.copy(syncSpaceId = space)) }.exceptionOrNull()
+        assertTrue(blocked.toString(), blocked is SyncSnapshotInstallingException)
+        val next = first.copy(entitySyncId = "next", versionToken = SyncVersionToken.operation("writer", "ARTICLE_STATE", 2L))
+        inbox.upsertTombstone(next)
+        assertEquals(first, inbox.findTombstone(open, "article", "item"))
+        assertEquals(next, inbox.findTombstone(open, "article", "next"))
+        assertEquals(null, inbox.findTombstone(space, "article", "item"))
+        val detach = runCatching { inbox.forgetClearedArticles(space) }.exceptionOrNull()
+        assertTrue(detach.toString(), detach is SyncSnapshotInstallingException)
+        inbox.forgetClearedArticles("$open:no-rows")
     }
 
     /** 两类维护键均须按完整空间身份判断；同前缀的另一账户不受影响。 */

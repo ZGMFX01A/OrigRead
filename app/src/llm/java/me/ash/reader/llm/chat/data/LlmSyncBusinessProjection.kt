@@ -8,6 +8,7 @@ import dagger.hilt.components.SingletonComponent
 import dagger.multibindings.IntoSet
 import java.util.UUID
 import javax.inject.Inject
+import me.ash.reader.infrastructure.sync.core.SyncOutboxAllocator
 import javax.inject.Singleton
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -114,12 +115,12 @@ class LlmSyncBusinessProjection @Inject constructor(
             val journalId = "join-baseline:$baselineId"
             val journal = chatDatabase.syncProjectionGenesisCutDao()
             if (journal.listForCut(context.syncSpaceId, journalId).isNotEmpty()) return@withTransaction
-            drafts.forEach { draft ->
+            val entries = drafts.map { draft ->
                 check(owns(draft.entityType)) { "Join baseline entity is outside AI_HISTORY" }
-                joinOutboxAllocator.allocate(dao = chatDatabase.syncOutboxDao(), context = context,
-                    lane = me.ash.reader.infrastructure.sync.core.SyncReplicationLane.AI_HISTORY, draft = draft,
-                    additionalObservedFrontiers = observed)
+                SyncOutboxAllocator.Entry(me.ash.reader.infrastructure.sync.core.SyncReplicationLane.AI_HISTORY, draft)
             }
+            // 同一基线只持久化一次见证，入组回执仍与 Chat Outbox 同事务。
+            joinOutboxAllocator.allocate(chatDatabase.syncOutboxDao(), context, SyncOutboxAllocator.Batch(entries, observed))
             val writer = checkNotNull(chatDatabase.syncOutboxDao().findWriterState(
                 context.syncSpaceId, context.actorIncarnationId, "AI_HISTORY"))
             journal.insertAll(listOf(SyncProjectionGenesisCutEntity(syncSpaceId = context.syncSpaceId,

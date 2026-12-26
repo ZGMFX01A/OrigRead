@@ -7,6 +7,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 
 /** 调度分页只需 Dot 和主键；大载荷留给真正到达可投影位置的操作。 */
 data class SyncInboxPosition(
@@ -149,8 +150,15 @@ data class SyncTombstoneEntity(
     val updatedAt: Long,
 )
 
+/** 首版缺失代次或来源时生成的本地记号只表示本行已删除，不能拿来派生其他行的删除。 */
+internal val SyncTombstoneEntity.hasDeleteWitness: Boolean get() = !versionToken.startsWith("TOMBSTONE|")
+
+/** 同代先保留真实来源；相同来源等级按既有版本令牌排序，与桌面端持久化选择一致。 */
+internal val tombstonePriority = compareBy(SyncTombstoneEntity::entityGeneration,
+    SyncTombstoneEntity::hasDeleteWitness, SyncTombstoneEntity::versionToken)
+
 @Dao
-interface SyncInboxDao {
+interface SyncInboxDao : LocalMutationQueries {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertApplyJournal(journal: SyncApplyJournalEntity)
 
@@ -353,42 +361,18 @@ interface SyncInboxDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertTombstoneIgnore(tombstone: SyncTombstoneEntity): Long
 
-    @Query(
-        """
-        UPDATE sync_tombstone
-        SET entityGeneration = :generation,
-            versionToken = :versionToken,
-            sourceOperationId = :sourceOperationId,
-            updatedAt = :updatedAt
-        WHERE syncSpaceId = :syncSpaceId AND entityType = :entityType AND entitySyncId = :entitySyncId
-          AND (
-            entityGeneration < :generation OR
-            (entityGeneration = :generation AND versionToken < :versionToken)
-          )
-        """,
-    )
-    suspend fun updateTombstoneIfNewer(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
-        versionToken: String,
-        sourceOperationId: String?,
-        updatedAt: Long,
-    ): Int
+    @Update
+    suspend fun replaceTombstone(tombstone: SyncTombstoneEntity)
 
+    /** 首次写入只做一次插入。冲突时在同一写事务比较完整证据，而非仅按合成令牌的字典序覆盖。 */
     @Transaction
     suspend fun upsertTombstone(tombstone: SyncTombstoneEntity) {
+        if (tombstone.entityType == "article") {
+            forgetClearedArticle(tombstone.syncSpaceId, tombstone.entitySyncId, tombstone.entityGeneration)
+        }
         if (insertTombstoneIgnore(tombstone) != -1L) return
-        updateTombstoneIfNewer(
-            syncSpaceId = tombstone.syncSpaceId,
-            entityType = tombstone.entityType,
-            entitySyncId = tombstone.entitySyncId,
-            generation = tombstone.entityGeneration,
-            versionToken = tombstone.versionToken,
-            sourceOperationId = tombstone.sourceOperationId,
-            updatedAt = tombstone.updatedAt,
-        )
+        val previous = with(tombstone) { checkNotNull(findTombstone(syncSpaceId, entityType, entitySyncId)) }
+        if (tombstonePriority.compare(tombstone, previous) > 0) replaceTombstone(tombstone)
     }
 
     @Query(

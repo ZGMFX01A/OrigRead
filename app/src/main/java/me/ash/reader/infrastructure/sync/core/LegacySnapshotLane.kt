@@ -88,15 +88,6 @@ internal class LegacySnapshotLane(val shard: SyncSnapshotShardEntity) {
     /** Reader 先删除子实体，再删除 Feed、Group；跨库阶段复用相同的删除见证。 */
     fun deletions(now: Long): List<SyncTombstoneEntity> = deletionRows().map { tombstone(it, now) }
 
-    /** 兼容旧墓碑缺列只限该身份本身；派生子删除必须有原始代次与令牌。 */
-    fun recoveryDeletions(now: Long): List<Deletion> = deletionRows().map { row ->
-        val token = row.stringValue("versionToken")
-        val signed = !token.isNullOrBlank() && !token.startsWith("TOMBSTONE|")
-        Deletion(tombstone(row, now), row.longValue("generation") != null && signed)
-    }
-
-    data class Deletion(val row: SyncTombstoneEntity, val witnessed: Boolean)
-
     /** 旧格式能从同一摘要读取删除代次，但这些补齐值不能成为跨实体的签名证明。 */
     private fun tombstone(row: JsonObject, now: Long): SyncTombstoneEntity {
         val type = row.stringValue("entityType") ?: throw SnapshotCorruptedError("Tombstone entityType is missing")
@@ -104,10 +95,12 @@ internal class LegacySnapshotLane(val shard: SyncSnapshotShardEntity) {
         if (SyncSnapshotRecordLane.entityLane(type) != lane) {
             throw SnapshotCorruptedError("Snapshot tombstone $type/$id does not belong to $lane")
         }
+        val stated = row.longValue("generation")
+        val token = row.stringValue("versionToken")?.takeIf { stated != null && it.isNotBlank() }
         return SyncTombstoneEntity(
             syncSpaceId = shard.syncSpaceId, entityType = type, entitySyncId = id,
-            entityGeneration = row.longValue("generation") ?: (summarized(type, id) ?: generation(type, id)).coerceAtLeast(1L),
-            versionToken = row.stringValue("versionToken") ?: "TOMBSTONE|${shard.snapshotBundleId}|$type|$id",
+            entityGeneration = stated ?: (summarized(type, id) ?: generation(type, id)).coerceAtLeast(1L),
+            versionToken = token ?: "TOMBSTONE|${shard.snapshotBundleId}|$type|$id",
             sourceOperationId = null, updatedAt = row.longValue("deletedAt") ?: now,
         )
     }

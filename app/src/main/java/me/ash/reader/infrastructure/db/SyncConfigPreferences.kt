@@ -59,6 +59,11 @@ class SyncConfigPreferences(private val options: Options) : SharedPreferences by
 
         /** 同步键不会写回外部文件，进程死亡时业务值与 Outbox 一起提交或一起回滚。 */
         override fun commit(): Boolean {
+            // 实例成功记录与冷却历史仅属于本机，持仓库锁时无需等待 Reader 写连接。
+            if (!clear && changes.isEmpty()) {
+                check(legacy.commit()) { "Failed to persist device-local RSSHub history" }
+                return true
+            }
             transaction {
                 if (clear) sql.execSQL("DELETE FROM local_config_state WHERE `key` LIKE ? AND `key`<>?", arrayOf(prefix + "%", prefix + "@migrated"))
                 changes.forEach { (key, value) ->

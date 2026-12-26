@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.settings.rsshub
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -121,8 +122,7 @@ class RssHubSettingsViewModel @Inject constructor(
     private suspend fun <T> captureSettingsMutation(mutate: () -> T): T =
         syncMutations.captureRssHubSettingsMutation(
             accountId = accountService.getCurrentAccountId(),
-            readSettings = repository::current,
-            replaceSettings = { repository.replaceSyncSettings(it) },
+            store = LocalConfigStore(repository::current) { repository.replaceSyncSettings(it) },
             mutate = mutate,
         )
 }

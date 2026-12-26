@@ -64,8 +64,9 @@ class SyncSpaceJoinBaselineCapture @Inject constructor(
             if (receipt != null) {
                 check(receipt.rootHash == root) { "JOIN_BASELINE_INPUT_CHANGED" }; return@withTransaction
             }
-            val outbox = allocator.allocate(dao = database.syncOutboxDao(), context = options.context, lane = options.lane,
-                draft = draft, additionalObservedFrontiers = observed)
+            val entry = SyncOutboxAllocator.Entry(options.lane, draft)
+            val outbox = allocator.allocate(database.syncOutboxDao(), options.context,
+                SyncOutboxAllocator.Batch(listOf(entry), observed)).single()
             persistFieldVersions(outbox, fields)
             receipts.save(SyncSnapshotInstallProgress(options.baselineId, phase, root, outbox.outboxId))
         }

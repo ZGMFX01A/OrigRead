@@ -9,7 +9,7 @@ import kotlinx.serialization.json.put
 internal class RecoveryLanePair(val local: RecoveryLane, val target: RecoveryLane, val now: Long) {
     val name = local.name
     val core = name == "AUTH" || name == "CORE_META"
-    val deletions = local.source.recoveryDeletions(now) + target.source.recoveryDeletions(now)
+    val deletions = local.source.deletions(now) + target.source.deletions(now)
     val observed = (local.observed + target.observed +
         listOfNotNull(local.bundle.genesisBaselineId, target.bundle.genesisBaselineId)).toSortedSet()
 
@@ -78,10 +78,12 @@ internal class RecoveryLanePair(val local: RecoveryLane, val target: RecoveryLan
 
 /** 整个选区共用一份关系图。旧包和分页沿用相同的强依赖与父优先顺序。 */
 internal class RecoveryGraph(private val lanes: List<RecoveryLanePair>) {
+    // 相同原始令牌在不同设备的落库时间可不同，输出摘要须与输入顺序无关。
+    private val deletionOrder = tombstonePriority.thenBy { it.updatedAt }
     private val selected = lanes.mapTo(mutableSetOf()) { it.name }
-    private val history = lanes.flatMap { it.deletions }.groupBy { "${it.row.entityType}:${it.row.entitySyncId}" }
-    private val deleted = history.mapValues { (_, rows) -> rows.map { it.row }.maxWith(deletionOrder) }.toMutableMap()
-    private val witnessed = history.mapValues { (_, rows) -> rows.filter { it.witnessed }.map { it.row } }.toMutableMap()
+    private val history = lanes.flatMap { it.deletions }.groupBy { "${it.entityType}:${it.entitySyncId}" }
+    private val deleted = history.mapValues { (_, rows) -> rows.maxWith(deletionOrder) }.toMutableMap()
+    private val witnessed = history.mapValues { (_, rows) -> rows.filter { it.hasDeleteWitness } }.toMutableMap()
     private val live = lanes.associate { it.name to it.members(deleted).toMutableMap() }
 
     /** 父域不在本次协商范围内时保留原关系；只有确切删除证据才能删除当前子代。 */
@@ -135,21 +137,7 @@ internal class RecoveryGraph(private val lanes: List<RecoveryLanePair>) {
 
     fun members(lane: String): Map<String, RecoveryMember> = live.getValue(lane)
 
-    /** 恢复包只复述原始证据。由可信父删除派生的记录具有完整代次和令牌。 */
-    private fun original(row: SyncTombstoneEntity): LegacySnapshotLane.Deletion {
-        val id = "${row.entityType}:${row.entitySyncId}"
-        val records = history[id].orEmpty().filter { it.row == row }
-        if (records.isEmpty()) return LegacySnapshotLane.Deletion(row, true)
-        return records.firstOrNull { it.witnessed } ?: records.first()
-    }
-
     /** 只将当前域自身的删除及由父删除传播而来的见证序列化。 */
     fun tombstones(lane: String) = deleted.values.filter { SyncSnapshotRecordLane.entityLane(it.entityType) == lane }
-        .sortedWith(compareBy(SyncTombstoneEntity::entityType, SyncTombstoneEntity::entitySyncId)).map(::original)
-
-    companion object {
-        /** 同代删除时间及令牌决定稳定顺序，不能按设备输入顺序覆盖。 */
-        private val deletionOrder = compareBy(SyncTombstoneEntity::entityGeneration, SyncTombstoneEntity::updatedAt,
-            SyncTombstoneEntity::versionToken)
-    }
+        .sortedWith(compareBy(SyncTombstoneEntity::entityType, SyncTombstoneEntity::entitySyncId))
 }

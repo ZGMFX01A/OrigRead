@@ -84,7 +84,6 @@ class WebsiteParsePreferenceRepository private constructor(
     }
 
     /** 只导出当前账户实际订阅对应的来源解析偏好。 */
-    @Synchronized
     fun exportBackup(feedIds: Set<String>): String =
         json.encodeToString(
             WebsiteParsePreferenceBundle(
@@ -93,7 +92,6 @@ class WebsiteParsePreferenceRepository private constructor(
         )
 
     /** 校验完整配置备份中的来源解析偏好格式。 */
-    @Synchronized
     fun validateBackup(content: String) {
         json.decodeFromString<WebsiteParsePreferenceBundle>(content)
     }
@@ -110,8 +108,7 @@ class WebsiteParsePreferenceRepository private constructor(
     /**
      * 恢复来源解析偏好。只替换本次备份涉及且已成功映射的订阅，不影响设备上额外存在的来源。
      */
-    @Synchronized
-    fun restoreBackup(content: String, feedIdMap: Map<String, String>) {
+    fun restoreBackup(content: String, feedIdMap: Map<String, String>): Unit = documents.edit {
         val incoming = json.decodeFromString<WebsiteParsePreferenceBundle>(content)
         val restored =
             incoming.items.mapNotNull { item ->
@@ -135,11 +132,9 @@ class WebsiteParsePreferenceRepository private constructor(
         get() = context.filesDir.resolve("website-parse-preferences.json")
 
     /** 查询指定来源的解析偏好。 */
-    @Synchronized
     fun get(feedId: String): WebsiteParsePreference? = load().firstOrNull { it.feedId == feedId }
 
     /** R10 CONFIG 读取用户可同步字段；全默认值视为不存在，用 GLOBAL_DELETE 表示清空偏好。 */
-    @Synchronized
     fun getUserSyncState(feedId: String): WebsiteParsePreferenceUserSyncState? {
         val current = get(feedId) ?: return null
         return WebsiteParsePreferenceUserSyncState(
@@ -150,7 +145,6 @@ class WebsiteParsePreferenceRepository private constructor(
     }
 
     /** Genesis/Snapshot 只枚举当前 Local Account 中真正存在用户偏好的 Feed。 */
-    @Synchronized
     fun listUserSyncStates(feedIds: Set<String>): Map<String, WebsiteParsePreferenceUserSyncState> =
         load()
             .asSequence()
@@ -167,10 +161,9 @@ class WebsiteParsePreferenceRepository private constructor(
             .toMap()
 
     /** Remote CONFIG apply merges user fields while preserving all device-local automatic detector state. */
-    @Synchronized
-    fun applyUserSyncState(feedId: String, state: WebsiteParsePreferenceUserSyncState?) {
+    fun applyUserSyncState(feedId: String, state: WebsiteParsePreferenceUserSyncState?): Unit = documents.edit {
         val existing = get(feedId)
-        if (existing == null && state == null) return
+        if (existing == null && state == null) return@edit
         val current = existing ?: WebsiteParsePreference(feedId = feedId)
         save(
             current.copy(
@@ -181,16 +174,29 @@ class WebsiteParsePreferenceRepository private constructor(
         )
     }
 
-    /** Feed deletion removes both user preference and device-local detector cache. */
-    @Synchronized
-    fun delete(feedId: String) {
-        val remaining = load().filterNot { it.feedId == feedId }
-        writeAll(remaining)
+    /** 移除来源时先同步清空用户选择；自动历史等这一步提交成功后再清理。 */
+    internal fun clearUserChoices(feedIds: Set<String>): Unit = documents.edit {
+        val before = load()
+        val after = before.map { row ->
+            if (row.feedId !in feedIds) row else row.copy(
+                dynamicRenderingEnabled = false, preferredRuleId = null, preferredRuleName = null,
+            )
+        }
+        if (after != before) writeAll(after)
     }
 
+    /** 来源已删除时连同本机自动历史一起移除，历史墓碑复查不会重复写整份文档。 */
+    internal fun deleteFeeds(feedIds: Set<String>): Unit = documents.edit {
+        val before = load()
+        val remaining = before.filterNot { it.feedId in feedIds }
+        if (remaining.size != before.size) writeAll(remaining)
+    }
+
+    /** 删除来源及该来源的设备自动历史。 */
+    fun delete(feedId: String) = deleteFeeds(setOf(feedId))
+
     /** 设置固定规则；传入 null 表示恢复自动选择。 */
-    @Synchronized
-    fun setPreferredRule(feedId: String, ruleId: String?, ruleName: String? = null) {
+    fun setPreferredRule(feedId: String, ruleId: String?, ruleName: String? = null): Unit = documents.edit {
         val current = get(feedId) ?: WebsiteParsePreference(feedId = feedId)
         save(
             current.copy(
@@ -202,16 +208,14 @@ class WebsiteParsePreferenceRepository private constructor(
     }
 
     /** 设置来源级动态渲染开关；旧配置默认关闭，不影响现有静态来源。 */
-    @Synchronized
-    fun setDynamicRenderingEnabled(feedId: String, enabled: Boolean) {
+    fun setDynamicRenderingEnabled(feedId: String, enabled: Boolean): Unit = documents.edit {
         val current = get(feedId) ?: WebsiteParsePreference(feedId = feedId)
         save(current.copy(dynamicRenderingEnabled = enabled))
         ConfigurationChangeNotifier.notifyChanged("website_parse_preferences")
     }
 
     /** 保存来源级自动 DOM 规则，不加入用户手动规则列表。 */
-    @Synchronized
-    fun saveAutomaticRule(feedId: String, rule: WebsiteRule, updatedAt: Long = System.currentTimeMillis()) {
+    fun saveAutomaticRule(feedId: String, rule: WebsiteRule, updatedAt: Long = System.currentTimeMillis()): Unit = documents.edit {
         require(rule.id.startsWith(AutomaticWebsiteListDetector.RULE_ID_PREFIX)) {
             "只能缓存自动 DOM 规则"
         }
@@ -225,9 +229,8 @@ class WebsiteParsePreferenceRepository private constructor(
     }
 
     /** 自动规则失效后立即删除，下次解析会重新分析页面结构。 */
-    @Synchronized
-    fun clearAutomaticRule(feedId: String) {
-        val current = get(feedId) ?: return
+    fun clearAutomaticRule(feedId: String): Unit = documents.edit {
+        val current = get(feedId) ?: return@edit
         save(
             current.copy(
                 cachedAutomaticRule = null,
@@ -241,14 +244,13 @@ class WebsiteParsePreferenceRepository private constructor(
      * 记录一次自动 DOM 规则选择。
      * 完整扫描会更新所有候选的出现或连续缺失状态；缓存快速复用只累计当前规则成功次数。
      */
-    @Synchronized
     fun recordAutomaticSelection(
         feedId: String,
         selectedRuleId: String,
         observedRuleIds: Set<String>,
         fullScan: Boolean,
         observedAt: Long = System.currentTimeMillis(),
-    ) {
+    ): Unit = documents.edit {
         require(selectedRuleId.startsWith(AutomaticWebsiteListDetector.RULE_ID_PREFIX)) {
             "只能记录自动 DOM 规则历史"
         }
@@ -256,42 +258,8 @@ class WebsiteParsePreferenceRepository private constructor(
         val automaticObservedRuleIds = observedRuleIds
             .filterTo(linkedSetOf()) { it.startsWith(AutomaticWebsiteListDetector.RULE_ID_PREFIX) }
             .apply { add(selectedRuleId) }
-        val history = current.automaticRuleHistory.associateByTo(linkedMapOf(), AutomaticRuleHistoryEntry::ruleId)
-
-        if (fullScan) {
-            history.keys.toList().forEach { ruleId ->
-                val item = history.getValue(ruleId)
-                history[ruleId] =
-                    if (ruleId in automaticObservedRuleIds) {
-                        item.copy(
-                            fullScanAppearances = item.fullScanAppearances.incrementHistoryCounter(),
-                            consecutiveFullScanMisses = 0,
-                            lastSeenAt = observedAt,
-                        )
-                    } else {
-                        item.copy(
-                            consecutiveFullScanMisses =
-                                (item.consecutiveFullScanMisses + 1).coerceAtMost(MAX_CONSECUTIVE_MISSES),
-                        )
-                    }
-            }
-            automaticObservedRuleIds.forEach { ruleId ->
-                if (ruleId !in history) {
-                    history[ruleId] = AutomaticRuleHistoryEntry(
-                        ruleId = ruleId,
-                        fullScanAppearances = 1,
-                        lastSeenAt = observedAt,
-                    )
-                }
-            }
-        }
-
-        val selectedHistory = history[selectedRuleId] ?: AutomaticRuleHistoryEntry(ruleId = selectedRuleId)
-        history[selectedRuleId] = selectedHistory.copy(
-            successfulSelections = selectedHistory.successfulSelections.incrementHistoryCounter(),
-            lastSeenAt = observedAt,
-        )
-
+        val selection = Observation(automaticObservedRuleIds, fullScan, observedAt)
+        val history = updateHistory(current, selectedRuleId, selection)
         val continuingSelection = current.automaticLastSelectedRuleId == selectedRuleId
         save(
             current.copy(
@@ -322,9 +290,53 @@ class WebsiteParsePreferenceRepository private constructor(
         )
     }
 
+    private data class Observation(val ids: Set<String>, val fullScan: Boolean, val at: Long)
+
+    /** 完整扫描才会更新未命中计数；快速复用不应误判其他候选为失效。 */
+    private fun updateHistory(
+        current: WebsiteParsePreference, selectedRuleId: String, observed: Observation,
+    ): Map<String, AutomaticRuleHistoryEntry> {
+        val history = current.automaticRuleHistory.associateByTo(linkedMapOf(), AutomaticRuleHistoryEntry::ruleId)
+
+        if (observed.fullScan) {
+            history.keys.toList().forEach { ruleId ->
+                val item = history.getValue(ruleId)
+                history[ruleId] =
+                    if (ruleId in observed.ids) {
+                        item.copy(
+                            fullScanAppearances = item.fullScanAppearances.incrementHistoryCounter(),
+                            consecutiveFullScanMisses = 0,
+                            lastSeenAt = observed.at,
+                        )
+                    } else {
+                        item.copy(
+                            consecutiveFullScanMisses =
+                                (item.consecutiveFullScanMisses + 1).coerceAtMost(MAX_CONSECUTIVE_MISSES),
+                        )
+                    }
+            }
+            observed.ids.forEach { ruleId ->
+                if (ruleId !in history) {
+                    history[ruleId] = AutomaticRuleHistoryEntry(
+                        ruleId = ruleId,
+                        fullScanAppearances = 1,
+                        lastSeenAt = observed.at,
+                    )
+                }
+            }
+        }
+
+        val selectedHistory = history[selectedRuleId] ?: AutomaticRuleHistoryEntry(ruleId = selectedRuleId)
+        history[selectedRuleId] = selectedHistory.copy(
+            successfulSelections = selectedHistory.successfulSelections.incrementHistoryCounter(),
+            lastSeenAt = observed.at,
+        )
+
+        return history
+    }
+
     /** 保存本次实际采用的规则及评分，供来源设置页面展示。 */
-    @Synchronized
-    fun saveLastSelection(feedId: String, candidate: WebsiteParseCandidate) {
+    fun saveLastSelection(feedId: String, candidate: WebsiteParseCandidate): Unit = documents.edit {
         val current = get(feedId) ?: WebsiteParsePreference(feedId = feedId)
         save(
             current.copy(
@@ -335,7 +347,6 @@ class WebsiteParsePreferenceRepository private constructor(
         )
     }
 
-    @Synchronized
     private fun save(item: WebsiteParsePreference) {
         val merged = (load().filterNot { it.feedId == item.feedId } + item).sortedBy { it.feedId }
         writeAll(merged)
@@ -355,6 +366,5 @@ class WebsiteParsePreferenceRepository private constructor(
         )
     }
 
-    @Synchronized
     private fun Int.incrementHistoryCounter(): Int = (this + 1).coerceAtMost(MAX_HISTORY_COUNTER)
 }

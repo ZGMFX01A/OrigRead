@@ -45,7 +45,7 @@ class SyncArticleBodySelection @Inject constructor(
     private suspend fun selected(mapping: SyncIdentityMappingEntity, referenced: String? = null): String? {
         if (!allowed(mapping, mapping.syncId)) return null
         val members = aliases.componentMembers(mapping.syncSpaceId, mapping.entityType, mapping.syncId, mapping.generation)
-        val value = winner(mapping, members)
+        val value = winner(mapping, members)?.let { if (it.entityGeneration == mapping.generation) it.valueJson else JsonNull.toString() }
         // 逐哈希投影已从真实引用表读取本条记录，独立身份有胜者时不再重复查询拥有者列表。
         if (referenced != null && members.size == 1 && value != null) {
             return referenced.takeIf { Json.parseToJsonElement(value) == kotlinx.serialization.json.JsonPrimitive(it) }
@@ -80,13 +80,19 @@ class SyncArticleBodySelection @Inject constructor(
         return !eviction.isEvicted(mapping.syncSpaceId, mapping.entityType, id, mapping.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
     }
 
+    /** 同哈希重新抓取只补齐真实胜者的引用；不得把 B 的正文挪到物理行 A 并覆盖 A 的旧引用。 */
+    internal suspend fun publishedOwner(mapping: SyncIdentityMappingEntity, hash: String): ReaderEntityKey? {
+        val members = aliases.componentMembers(mapping.syncSpaceId, mapping.entityType, mapping.syncId, mapping.generation)
+        val selected = winner(mapping, members) ?: return null
+        if (selected.entityGeneration != mapping.generation) return null
+        if (Json.parseToJsonElement(selected.valueJson) != kotlinx.serialization.json.JsonPrimitive(hash)) return null
+        return ReaderEntityKey(selected)
+    }
+
     /** 独立身份直接查当前寄存器；共享业务行按与分页安装相同的因果规则裁决。 */
-    private fun winner(mapping: SyncIdentityMappingEntity, members: Set<String>): String? {
+    private fun winner(mapping: SyncIdentityMappingEntity, members: Set<String>): SyncFieldVersionEntity? {
         val field = SyncFieldStateRows.Field(mapping.syncSpaceId, mapping.entityType, mapping.syncId, SYNC_ARTICLE_FULL_CONTENT_FIELD)
-        if (members.size == 1) {
-            val current = fields.find(field) ?: return null
-            return if (current.entityGeneration == mapping.generation) current.valueJson else JsonNull.toString()
-        }
+        if (members.size == 1) return fields.find(field)
         val candidates = {
             members.asSequence().flatMap { id ->
                 fields.candidates(SyncFieldStateRows.Candidates(field.copy(entitySyncId = id), mapping.generation))
@@ -94,6 +100,6 @@ class SyncArticleBodySelection @Inject constructor(
         }
         if (candidates().none()) return null
         val winner = resolver.resolveRecords(SYNC_ARTICLE_FULL_CONTENT_FIELD, candidates)
-        return winner.value.getValue("valueJson").jsonPrimitive.content
+        return fields.selected(winner)
     }
 }

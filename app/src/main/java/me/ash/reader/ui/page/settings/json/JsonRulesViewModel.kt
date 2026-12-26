@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.settings.json
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -245,8 +246,7 @@ class JsonRulesViewModel @Inject constructor(
     private suspend fun <T> captureRulesMutation(mutate: () -> T): T =
         syncMutations.captureJsonRulesMutation(
             accountId = accountService.getCurrentAccountId(),
-            readRules = repository::listSyncRules,
-            replaceRules = repository::replaceSyncRules,
+            store = LocalConfigStore(repository::listSyncRules) { repository.replaceSyncRules(it) },
             mutate = mutate,
         )
 }

@@ -100,6 +100,33 @@ class LegacyRecoveryGraphTest {
         }
     }
 
+    /** 经过安装、再捕获与再次合并，原始令牌若缺少明确的代次不能升级为级联见证。 */
+    @Test fun unprovenDeletionRetainsOnlyItsOwnGeneration() {
+        val input = shard("LIBRARY", group).copy(
+            deletionSummaryJson = """[{"entityType":"feed","entitySyncId":"f","versionToken":"writer"}]""",
+            generationSummaryJson = """{"f":3}""",
+        )
+        val lane = LegacySnapshotLane(SyncSnapshotWireCodec.toInternalShard("cut", "space", input))
+        val installed = lane.deletions(1L).single()
+        assertEquals(3L, installed.entityGeneration)
+        assertEquals(false, installed.hasDeleteWitness)
+        val real = input.copy(deletionSummaryJson = deleted.replace("\"generation\":0", "\"generation\":3"))
+        val merged = merge(listOf(input), listOf(real)).single()
+        val row = Json.parseToJsonElement(requireNotNull(merged.deletionSummaryJson)).jsonArray.single().jsonObject
+        assertEquals("deleted-feed", row.getValue("versionToken").jsonPrimitive.content)
+    }
+
+    /** 相同 Dot 从两个设备转发，较晚物化时间使两种到达顺序生成相同摘要。 */
+    @Test fun deleteTimestampIsIndependentOfInputOrder() {
+        val first = shard("LIBRARY", group).copy(deletionSummaryJson = deleted)
+        val second = first.copy(deletionSummaryJson = deleted.replace("\"deletedAt\":10", "\"deletedAt\":20"))
+        val forward = merge(listOf(first), listOf(second)).single()
+        val reverse = merge(listOf(second), listOf(first)).single()
+        assertEquals(forward.deletionSummaryJson, reverse.deletionSummaryJson)
+        val row = Json.parseToJsonElement(requireNotNull(forward.deletionSummaryJson)).jsonArray.single().jsonObject
+        assertEquals("20", row.getValue("deletedAt").jsonPrimitive.content)
+    }
+
     /** 同一裸 ID 可分别代表订阅和分组。旧表的取值必须与声明的实体类型一致。 */
     @Test fun legacyTokenTableRespectsTypeWhenIdsCollide() {
         val g = group.replace("\"g\"", "\"f\"").replace("News", "Group")

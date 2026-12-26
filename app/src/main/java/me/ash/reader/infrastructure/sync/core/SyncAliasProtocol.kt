@@ -169,7 +169,7 @@ class AndroidSyncAliasResolver @Inject constructor(
         now: Long = System.currentTimeMillis(),
     ) {
         recordSnapshotEdge(SnapshotEdge(syncSpaceId, payload, sourceOperationId, now))
-        reconcileDeleteWins(syncSpaceId, payload.targetEntityType, payload.leftSyncId, payload.leftGeneration, now)
+        reconcileDeleteWins(ReaderEntityKey(syncSpaceId, payload.targetEntityType, payload.leftSyncId, payload.leftGeneration), now)
     }
 
     data class SnapshotEdge(val space: String, val payload: SyncAliasEdgePayloadV1, val sourceOperationId: String?, val now: Long, val deferProjection: Boolean = false)
@@ -265,69 +265,12 @@ class AndroidSyncAliasResolver @Inject constructor(
         return null
     }
 
-    suspend fun applyGlobalDelete(
-        operation: SyncOperationEntity,
-        now: Long = System.currentTimeMillis(),
-    ) {
-        val token = SyncVersionToken.operation(
-            operation.actorIncarnationId,
-            operation.replicationLaneId,
-            operation.sequence,
-        )
-        val members = componentMembers(
-            operation.syncSpaceId,
-            operation.entityType,
-            operation.entitySyncId,
-            operation.entityGeneration,
-        )
-        val binding = database.syncRuntimeDao().findBindingBySpace(operation.syncSpaceId)
-        for (member in members) {
-            database.syncInboxDao().upsertTombstone(
-                SyncTombstoneEntity(
-                    syncSpaceId = operation.syncSpaceId,
-                    entityType = operation.entityType,
-                    entitySyncId = member,
-                    entityGeneration = operation.entityGeneration,
-                    versionToken = token,
-                    sourceOperationId = operation.operationId,
-                    updatedAt = now,
-                )
-            )
-            if (operation.entityType == SyncEntityType.ARTICLE.wireName) {
-                blobState.removeOwnerReferences(
-                    syncSpaceId = operation.syncSpaceId,
-                    lane = SyncReplicationLane.ARTICLE_STATE.wireName,
-                    ownerEntityType = SyncEntityType.ARTICLE.wireName,
-                    ownerEntitySyncId = member,
-                    ownerEntityGeneration = operation.entityGeneration,
-                )
-            }
-            val mapping = database.syncIdentityMappingDao().findBySyncId(
-                operation.syncSpaceId,
-                operation.entityType,
-                member,
-            ) ?: continue
-            if (mapping.generation != operation.entityGeneration || binding == null) continue
-            ensureDeleteDependenciesCleared(
-                binding.localAccountId,
-                operation.entityType,
-                mapping.localId,
-            )
-            when (operation.entityType) {
-                SyncEntityType.ARTICLE.wireName -> deleteArticleIdentity(mapping.localId, binding.localAccountId)
-                SyncEntityType.FEED.wireName -> {
-                    val feed = database.feedDao().queryById(mapping.localId)
-                    if (feed == null) {
-                        onFeedDeleted(mapping.localId)
-                    } else if (feed.accountId == binding.localAccountId) {
-                        database.feedDao().delete(feed)
-                        onFeedDeleted(mapping.localId)
-                    }
-                }
-                SyncEntityType.GROUP.wireName -> database.groupDao().queryById(mapping.localId)
-                    ?.takeIf { it.accountId == binding.localAccountId }?.let { database.groupDao().delete(it) }
-            }
-        }
+    /** 增量删除保留签名 Dot，物化与补到的别名边共用同一条组件删除路径。 */
+    suspend fun applyGlobalDelete(operation: SyncOperationEntity, now: Long = System.currentTimeMillis()) {
+        val (space, type, id, generation) = ReaderEntityKey(operation)
+        val token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
+        val deletion = SyncTombstoneEntity(space, type, id, generation, token, operation.operationId, now)
+        projectDelete(deletion, componentMembers(space, type, id, generation))
     }
 
     fun payloadJson(payload: SyncAliasEdgePayloadV1): String =
@@ -346,53 +289,46 @@ class AndroidSyncAliasResolver @Inject constructor(
         return "alias:v1:" + SyncOperationCanonicalizer.sha256Hex(material)
     }
 
-    suspend fun reconcileDeleteWins(
-        syncSpaceId: String,
-        entityType: String,
-        syncId: String,
-        generation: Long,
-        now: Long,
-    ) {
-        val members = componentMembers(syncSpaceId, entityType, syncId, generation)
-        val witness = members.mapNotNull {
-            database.syncInboxDao().findTombstone(syncSpaceId, entityType, it)
-                ?.takeIf { tombstone -> tombstone.entityGeneration == generation }
-        }.maxByOrNull { it.versionToken } ?: return
-        val binding = database.syncRuntimeDao().findBindingBySpace(syncSpaceId)
+    /** 墓碑和别名边可以任意顺序到达，组件按与活库相同的同代证据优先级收敛。 */
+    internal suspend fun reconcileDeleteWins(key: ReaderEntityKey, now: Long) {
+        val (space, type, id, generation) = key
+        val members = componentMembers(space, type, id, generation)
+        val witness = members.mapNotNull { member ->
+            database.syncInboxDao().findTombstone(space, type, member)?.takeIf { it.entityGeneration == generation }
+        }.maxWithOrNull(tombstonePriority) ?: return
+        projectDelete(witness.copy(updatedAt = now), members)
+    }
+
+    /** 同代全部身份都留存来源并释放各自正文，只有仍属于本账户的业务映射需要清理。 */
+    private suspend fun projectDelete(witness: SyncTombstoneEntity, members: Set<String>) {
+        val (space, type, _, generation) = witness
+        val account = database.syncRuntimeDao().findBindingBySpace(space)?.localAccountId
         for (member in members) {
-            database.syncInboxDao().upsertTombstone(
-                witness.copy(entitySyncId = member, updatedAt = now)
-            )
-            if (entityType == SyncEntityType.ARTICLE.wireName) {
-                blobState.removeOwnerReferences(
-                    syncSpaceId = syncSpaceId,
-                    lane = SyncReplicationLane.ARTICLE_STATE.wireName,
-                    ownerEntityType = SyncEntityType.ARTICLE.wireName,
-                    ownerEntitySyncId = member,
-                    ownerEntityGeneration = generation,
-                )
+            database.syncInboxDao().upsertTombstone(witness.copy(entitySyncId = member))
+            if (type == SyncEntityType.ARTICLE.wireName) {
+                blobState.removeOwnerReferences(syncSpaceId = space, lane = SyncReplicationLane.ARTICLE_STATE.wireName,
+                    ownerEntityType = type, ownerEntitySyncId = member, ownerEntityGeneration = generation)
             }
-            val mapping = database.syncIdentityMappingDao().findBySyncId(syncSpaceId, entityType, member) ?: continue
-            if (mapping.generation != generation || binding == null) continue
-            ensureDeleteDependenciesCleared(
-                binding.localAccountId,
-                entityType,
-                mapping.localId,
-            )
-            when (entityType) {
-                SyncEntityType.ARTICLE.wireName -> deleteArticleIdentity(mapping.localId, binding.localAccountId)
-                SyncEntityType.FEED.wireName -> {
-                    val feed = database.feedDao().queryById(mapping.localId)
-                    if (feed == null) {
-                        onFeedDeleted(mapping.localId)
-                    } else if (feed.accountId == binding.localAccountId) {
-                        database.feedDao().delete(feed)
-                        onFeedDeleted(mapping.localId)
-                    }
-                }
-                SyncEntityType.GROUP.wireName -> database.groupDao().queryById(mapping.localId)
-                    ?.takeIf { it.accountId == binding.localAccountId }?.let { database.groupDao().delete(it) }
+            if (account == null) continue
+            val mapping = database.syncIdentityMappingDao().findBySyncId(space, type, member) ?: continue
+            if (mapping.generation == generation) removeBusinessRow(mapping, account)
+        }
+    }
+
+    /** 外键级联前先证实子项均已收到删除；重复删除 Feed 也要完成外部配置清理。 */
+    private suspend fun removeBusinessRow(mapping: SyncIdentityMappingEntity, account: Int) {
+        val id = mapping.localId
+        ensureDeleteDependenciesCleared(account, mapping.entityType, id)
+        when (mapping.entityType) {
+            SyncEntityType.ARTICLE.wireName -> deleteArticleIdentity(id, account)
+            SyncEntityType.FEED.wireName -> {
+                val feed = database.feedDao().queryById(id)
+                if (feed != null && feed.accountId != account) return
+                if (feed != null) database.feedDao().delete(feed)
+                onFeedDeleted(id)
             }
+            SyncEntityType.GROUP.wireName -> database.groupDao().queryById(id)
+                ?.takeIf { it.accountId == account }?.let { database.groupDao().delete(it) }
         }
     }
 
@@ -481,39 +417,26 @@ class SyncAliasMutationCapture @Inject constructor(
             rssHubSubscriptionRepository.replaceSyncSource(localFeedId, null)
         }
 
+    /** 本地别名与删除投影同事务捕获；业务清理失败时原样回滚，不重放回调。 */
     suspend fun capture(
         accountId: Int,
         payload: SyncAliasEdgePayloadV1,
         now: Long = System.currentTimeMillis(),
     ): SyncOutboxEntity? {
-        val edgeSyncId = resolver.edgeSyncId(payload)
-
-        suspend fun attempt(): SyncOutboxEntity? =
-            coordinator.withLocalMutation(accountId) { context ->
-                if (context == null) return@withLocalMutation null
-                database.withTransaction {
-                    resolver.applyEdge(context.syncSpaceId, payload, sourceOperationId = null, now = now)
-                    allocator.allocate(
-                        dao = database.syncOutboxDao(),
-                        context = context,
-                        lane = SyncReplicationLane.CORE_META,
-                        draft = SyncOutboxDraft(
-                            entityType = SyncEntityType.ALIAS_EDGE.wireName,
-                            entitySyncId = edgeSyncId,
-                            entityGeneration = payload.leftGeneration,
-                            mutationType = SyncMutationType.UPSERT,
-                            payloadJson = resolver.payloadJson(payload),
-                        ),
-                        now = now,
-                    )
-                }
+        val draft = SyncOutboxDraft(
+            entityType = SyncEntityType.ALIAS_EDGE.wireName,
+            entitySyncId = resolver.edgeSyncId(payload),
+            entityGeneration = payload.leftGeneration,
+            mutationType = SyncMutationType.UPSERT,
+            payloadJson = resolver.payloadJson(payload),
+        )
+        return coordinator.withLocalMutation(accountId) { context ->
+            if (context == null) return@withLocalMutation null
+            database.withTransaction {
+                resolver.applyEdge(context.syncSpaceId, payload, sourceOperationId = null, now = now)
+                val entry = SyncOutboxAllocator.Entry(SyncReplicationLane.CORE_META, draft)
+                allocator.allocate(database.syncOutboxDao(), context, SyncOutboxAllocator.Batch(listOf(entry), now = now)).single()
             }
-
-        return try {
-            attempt()
-        } catch (_: SyncActorRollbackDetectedException) {
-            coordinator.rotateActor(accountId, "alias-edge-outbox-witness-mismatch", now)
-            attempt()
         }
     }
 }

@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.home.feeds.drawer.feed
 
+import me.ash.reader.infrastructure.sync.core.LocalFeedConfigStore
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -62,10 +63,13 @@ internal fun FeedOptionViewModel.performSelectWebsiteRule(ruleId: String?) {
         }
     applicationScope.launch(ioDispatcher) {
         val preferences = localRssService.websiteParsePreferenceRepository
-        syncMutations.captureWebsiteParsePreferenceMutation(
-            accountId = feed.accountId, feedId = feed.id,
-            readState = { preferences.getUserSyncState(feed.id) },
-            replaceState = { preferences.applyUserSyncState(feed.id, it) },
+        syncMutations.captureWebsiteParsePreferencesMutation(
+            accountId = feed.accountId,
+            store = LocalFeedConfigStore(
+                feedIds = setOf(feed.id),
+                read = { mapOf(feed.id to preferences.getUserSyncState(feed.id)) },
+                replace = { preferences.applyUserSyncState(feed.id, it[feed.id]) },
+            ),
         ) { websiteHelper.setPreferredRule(feed.id, ruleId, selectedRuleName) }
         _feedOptionUiState.update {
             it.copy(

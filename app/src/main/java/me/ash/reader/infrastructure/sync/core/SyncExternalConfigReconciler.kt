@@ -1,171 +1,93 @@
 package me.ash.reader.infrastructure.sync.core
 
+import androidx.room.withTransaction
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonObject
 import me.ash.reader.infrastructure.db.AndroidDatabase
-import me.ash.reader.infrastructure.json.JsonRule
 import me.ash.reader.infrastructure.json.JsonRuleRepository
 import me.ash.reader.infrastructure.rsshub.RssHubSettingsRepository
 import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionRepository
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 import me.ash.reader.infrastructure.website.WebsiteParsePreferenceRepository
-import me.ash.reader.infrastructure.website.WebsiteRule
 import me.ash.reader.infrastructure.website.WebsiteRuleRepository
 
-/**
- * Reconciles syncable CONFIG that is persisted outside the Reader Room database.
- *
- * Local CONFIG writes cannot be made ACID with the Room Outbox when their durable store is a JSON
- * file or SharedPreferences. Every sync opportunity therefore compares the durable external fact
- * with the current CONFIG FieldVersion/Tombstone state and emits any missing local mutation before
- * new operations are built. Remote Inbox replay must run before this reconciler to avoid echoing a
- * partially materialized remote operation as a new local change.
- */
+/** Inbox 回放后对账。实际配置与字段寄存器在同一个投影屏障内比较，不能回放上一次绑定的旧值。 */
 @Singleton
 class SyncExternalConfigReconciler @Inject constructor(
     private val database: AndroidDatabase,
-    private val websiteRuleRepository: WebsiteRuleRepository,
-    private val jsonRuleRepository: JsonRuleRepository,
-    private val rssHubSettingsRepository: RssHubSettingsRepository,
-    private val websiteParsePreferenceRepository: WebsiteParsePreferenceRepository,
-    private val rssHubSubscriptionRepository: RssHubSubscriptionRepository,
-    private val syncMutations: LibrarySyncMutationCapture,
+    private val coordinator: SyncRuntimeCoordinator,
+    private val journal: LocalMutationJournal,
 ) {
-    private val json = Json { encodeDefaults = true }
+    @Inject lateinit var websites: WebsiteRuleRepository
+    @Inject lateinit var jsonRules: JsonRuleRepository
+    @Inject lateinit var settings: RssHubSettingsRepository
+    @Inject lateinit var preferences: WebsiteParsePreferenceRepository
+    @Inject lateinit var sources: RssHubSubscriptionRepository
+    @Inject lateinit var identities: LocalMutationIdentities
+    @Inject lateinit var config: LocalConfigMutations
+    @Inject lateinit var feeds: LocalFeedConfigProjection
 
+    /** 一次会话只登记实际发布的变化，已调度的会话不另排后台任务。 */
     suspend fun reconcile(syncSpaceId: String): Int {
-        val binding = database.syncRuntimeDao().findBindingBySpace(syncSpaceId) ?: return 0
+        val runtime = database.syncRuntimeDao()
+        val binding = runtime.findBindingBySpace(syncSpaceId) ?: return 0
         if (binding.lifecycleState != SyncSpaceLifecycleState.ACTIVE.name) return 0
-        if (database.syncRuntimeDao().findActiveActor(syncSpaceId) == null) return 0
-
-        var changed = 0
-        changed +=
-            syncMutations.reconcileAtomicConfigState(
-                accountId = binding.localAccountId,
-                entityType = SyncEntityType.WEBSITE_RULE,
-                fieldId = "rule",
-                actual =
-                    websiteRuleRepository.listSyncRules()
-                        .associate { rule ->
-                            rule.id to encodeWebsiteRule(rule)
-                        },
-            )
-        changed +=
-            syncMutations.reconcileAtomicConfigState(
-                accountId = binding.localAccountId,
-                entityType = SyncEntityType.JSON_RULE,
-                fieldId = "rule",
-                actual =
-                    jsonRuleRepository.listSyncRules()
-                        .associate { rule ->
-                            rule.id to encodeJsonRule(rule)
-                        },
-            )
-        changed +=
-            syncMutations.reconcileAtomicConfigState(
-                accountId = binding.localAccountId,
-                entityType = SyncEntityType.RSSHUB_SETTINGS,
-                fieldId = "settings",
-                actual = mapOf("rsshub-settings" to encodeRssHubSettings()),
-            )
-
-        val feedMappings =
-            database.feedDao().queryAll(binding.localAccountId)
-                .associate { feed ->
-                    val mapping =
-                        database.syncIdentityMappingDao().findByLocalId(
-                            syncSpaceId,
-                            SyncEntityType.FEED.wireName,
-                            feed.id,
-                        ) ?: throw IllegalStateException(
-                            "Active Feed has no Sync mapping during CONFIG reconciliation: ${feed.id}"
-                        )
-                    feed.id to mapping
-                }
-
-        val websitePreferences = linkedMapOf<String, JsonElement>()
-        feedMappings.forEach { (localFeedId, feedMapping) ->
-            websiteParsePreferenceRepository.getUserSyncState(localFeedId)?.let { state ->
-                websitePreferences[feedMapping.syncId] =
-                    buildJsonObject {
-                        put("feedSyncId", feedMapping.syncId)
-                        put("feedGeneration", feedMapping.generation)
-                        put("dynamicRenderingEnabled", state.dynamicRenderingEnabled)
-                        put(
-                            "preferredRuleId",
-                            state.preferredRuleId?.let(::JsonPrimitive) ?: JsonNull,
-                        )
-                        put(
-                            "preferredRuleName",
-                            state.preferredRuleName?.let(::JsonPrimitive) ?: JsonNull,
-                        )
-                    }
+        if (runtime.findActiveActor(syncSpaceId) == null) return 0
+        return coordinator.withLocalMutation(binding.localAccountId) { context ->
+            if (context?.syncSpaceId != syncSpaceId || context.lifecycleState != SyncSpaceLifecycleState.ACTIVE) {
+                return@withLocalMutation 0
+            }
+            // 仍持有投影屏障，但尚未占用 Reader 写连接，外部仓库可先完成自身事务。
+            val snapshot = read(context.localAccountId)
+            database.withTransaction {
+                val changes = rules(syncSpaceId, snapshot) + feedSettings(syncSpaceId, snapshot)
+                journal.append(context, changes)
+                changes.size
             }
         }
-        changed +=
-            syncMutations.reconcileAtomicConfigState(
-                accountId = binding.localAccountId,
-                entityType = SyncEntityType.WEBSITE_PARSE_PREFERENCE,
-                fieldId = "preference",
-                actual = websitePreferences,
-            )
-
-        val rssHubSources = linkedMapOf<String, JsonElement>()
-        feedMappings.forEach { (localFeedId, feedMapping) ->
-            rssHubSubscriptionRepository.sourceUrl(localFeedId)?.let { sourceUrl ->
-                rssHubSources[feedMapping.syncId] =
-                    buildJsonObject {
-                        put("feedSyncId", feedMapping.syncId)
-                        put("feedGeneration", feedMapping.generation)
-                        put("sourceUrl", sourceUrl)
-                    }
-            }
-        }
-        changed +=
-            syncMutations.reconcileAtomicConfigState(
-                accountId = binding.localAccountId,
-                entityType = SyncEntityType.RSSHUB_SUBSCRIPTION_SOURCE,
-                fieldId = "source",
-                actual = rssHubSources,
-            )
-        return changed
     }
 
-    private fun encodeWebsiteRule(rule: WebsiteRule): JsonElement =
-        json.parseToJsonElement(json.encodeToString(WebsiteRule.serializer(), rule))
+    private data class Snapshot(
+        val rules: Map<SyncEntityType, ConfigValues>,
+        val ids: Set<String>,
+        val preferences: Map<String, JsonObject>,
+        val sources: Map<String, JsonObject>,
+    )
 
-    private fun encodeJsonRule(rule: JsonRule): JsonElement =
-        json.parseToJsonElement(json.encodeToString(JsonRule.serializer(), rule))
+    /** 两种来源配置共用当前账户的轻量 ID；持投影锁只读一遍仓库，避免 Room 与文档监视器倒序。 */
+    private suspend fun read(account: Int): Snapshot {
+        val ids = database.syncInboxDao().accountFeedIds(account).toSet()
+        val rules = mapOf(
+            SyncEntityType.WEBSITE_RULE to LocalConfigValues.websites(websites.listSyncRules()),
+            SyncEntityType.JSON_RULE to LocalConfigValues.jsonRules(jsonRules.listSyncRules()),
+            SyncEntityType.RSSHUB_SETTINGS to LocalConfigValues.settings(settings.current()),
+        )
+        return Snapshot(
+            rules = rules,
+            ids = ids,
+            preferences = preferences.listUserSyncStates(ids).mapValues { checkNotNull(LocalConfigValues.preference(it.value)) },
+            sources = sources.listSyncSources(ids).mapValues { checkNotNull(LocalConfigValues.source(it.value)) },
+        )
+    }
 
-    private fun encodeRssHubSettings(): JsonElement {
-        val settings = rssHubSettingsRepository.current()
-        return buildJsonObject {
-            put("enabled", settings.enabled)
-            put(
-                "instances",
-                buildJsonArray {
-                    settings.instances.forEach { instance ->
-                        add(
-                            buildJsonObject {
-                                put("id", instance.id)
-                                put("url", instance.url)
-                                put("location", instance.location)
-                                put("maintainer", instance.maintainer)
-                                put("enabled", instance.enabled)
-                                put("builtIn", instance.builtIn)
-                            }
-                        )
-                    }
-                },
-            )
+    /** 规则和 RSSHub 开关按独立逻辑配置比较。 */
+    private suspend fun rules(space: String, snapshot: Snapshot): List<LocalMutation> {
+        return snapshot.rules.flatMap { (type, values) ->
+            val before = feeds.active(space, type).entries.associate { (owner, value) ->
+                owner.localId to LocalConfigValues.projectedRule(type, value)
+            }
+            config.changes(space, ConfigDelta(type, before, values))
         }
+    }
+
+    /** 在同一事务核对当前代次与别名寄存器，写入对应配置的差分。 */
+    private suspend fun feedSettings(space: String, snapshot: Snapshot): List<LocalMutation> {
+        val ids = snapshot.ids
+        val parents = identities.feeds(space, ids)
+        check(parents.keys == ids) { "Unmapped Feed during CONFIG reconciliation: ${ids - parents.keys}" }
+        val scope = feeds.scope(space, parents)
+        return config.publish(space, feeds.reconcile(scope, SyncEntityType.WEBSITE_PARSE_PREFERENCE, snapshot.preferences)) +
+            config.publish(space, feeds.reconcile(scope, SyncEntityType.RSSHUB_SUBSCRIPTION_SOURCE, snapshot.sources))
     }
 }

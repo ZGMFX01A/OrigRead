@@ -73,9 +73,7 @@ class SyncRetainedFieldMerge @Inject constructor(
         if (active.size <= 1) return patch
         for (member in active) {
             if (member == entity) continue
-            val prior = fields.current(member, patch.values.keys)
-            if (prior.isNotEmpty()) database.syncInboxDao().upsertFieldCandidates(prior.values.map(::SyncFieldCandidateEntity))
-            history.retain(member, patch.values.keys)
+            retain(member, patch.values.keys)
         }
         val winners = patch.values.keys.mapNotNull { field ->
             val scopes = active.map { it.candidates(field) }
@@ -85,6 +83,25 @@ class SyncRetainedFieldMerge @Inject constructor(
             patch.values + winners.mapValues { Json.parseToJsonElement(it.value.valueJson) },
             patch.tokens + winners.mapValues { it.value.versionToken },
             winners.mapValues { ReaderEntityKey(it.value) })
+    }
+
+    /** 已清空的共享文章要按全部同代成员重新选择父关系，不能把任一历史父项当作现行归属。 */
+    internal suspend fun articleParent(entity: ReaderEntityKey): ReaderParent? {
+        val names = setOf("feedSyncId", "feedGeneration")
+        val active = component(entity, names)
+        for (member in active) retain(member, names)
+        val selected = select(active.map { it.candidates("feedSyncId") }) ?: return null
+        val source = ReaderEntityKey(selected)
+        val paired = fields.findPaired(source.candidates("feedGeneration"), selected.versionToken)
+        val generation = paired?.let { Json.parseToJsonElement(it.valueJson) }.readerGeneration("feedGeneration")
+        return ReaderParent(Json.parseToJsonElement(selected.valueJson).jsonPrimitive.content, generation)
+    }
+
+    /** 跨别名选胜与原业务物化读取相同的当前值、历史和待签名操作。 */
+    private suspend fun retain(member: ReaderEntityKey, names: Set<String>) {
+        val prior = fields.current(member, names)
+        if (prior.isNotEmpty()) database.syncInboxDao().upsertFieldCandidates(prior.values.map(::SyncFieldCandidateEntity))
+        history.retain(member, names)
     }
 
     /** 没有直接映射时，别名可借同代业务行；墓碑和已复活的新代次都不能参与旧代裁决。 */

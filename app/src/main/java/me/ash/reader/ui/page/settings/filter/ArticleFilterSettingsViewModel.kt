@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.settings.filter
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -101,8 +102,7 @@ class ArticleFilterSettingsViewModel @Inject constructor(
     private suspend fun <T> captureRuleMutation(mutate: () -> T): T =
         syncMutations.captureFilterRulesMutation(
             accountId = accountService.getCurrentAccountId(),
-            readRules = repository::getAll,
-            replaceRules = repository::replaceRules,
+            store = LocalConfigStore(repository::getAll) { repository.replaceRules(it) },
             mutate = mutate,
         )
 

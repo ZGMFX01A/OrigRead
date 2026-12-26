@@ -48,7 +48,7 @@ internal suspend fun AbstractRssRepository.deleteStoredGroup(group: Group, onlyD
         ) {
             return false
         }
-        deleteArticles(group = group, includeStarred = true)
+        articleStore.deleteByGroupId(accountId, group.id, includeStarred = true)
         feedStore.deleteByGroupId(accountId, group.id)
         groupStore.delete(group)
         return true
@@ -66,7 +66,7 @@ internal suspend fun AbstractRssRepository.deleteStoredFeed(feed: Feed, onlyDele
         ) {
             return false
         }
-        deleteArticles(feed = feed, includeStarred = true)
+        articleStore.deleteByFeedId(feed.accountId, feed.id, includeStarred = true)
         feedStore.delete(feed)
         return true
     }
@@ -79,14 +79,14 @@ internal suspend fun AbstractRssRepository.deleteStoredArticles(
     ) {
         when {
             group != null ->
-                articleStore.deleteByGroupId(
+                articleStore.clearGroupArticles(
                     group.accountId,
                     group.id,
                     includeStarred,
                 )
 
             feed != null ->
-                articleStore.deleteByFeedId(
+                articleStore.clearFeedArticles(
                     feed.accountId,
                     feed.id,
                     includeStarred,

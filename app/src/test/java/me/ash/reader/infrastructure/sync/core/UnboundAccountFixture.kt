@@ -24,5 +24,4 @@ fun unboundCoordinator(): SyncRuntimeCoordinator {
 /** 启用业务层真实捕获入口，未启用同步的测试不应分配 Outbox 序号。 */
 fun unboundMutations(): LibrarySyncMutationCapture = LibrarySyncMutationCapture(
     applicationContext = mock(), database = mock(), coordinator = unboundCoordinator(),
-    allocator = mock(), localBlobStore = mock(), blobState = mock(), localEviction = mock(),
 )

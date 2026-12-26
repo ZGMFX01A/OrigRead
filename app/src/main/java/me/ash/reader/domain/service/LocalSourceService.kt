@@ -9,6 +9,7 @@ import me.ash.reader.domain.model.feed.normalizeRssReadingMode
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
+import me.ash.reader.infrastructure.json.JsonRebindRequest
 import me.ash.reader.infrastructure.json.JsonSourceHelper
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.rss.RssHttpCache
@@ -48,15 +49,19 @@ class LocalSourceService @Inject constructor(
     fun bindJsonSubscription(feedId: String, sourcePageUrl: String, result: me.ash.reader.infrastructure.json.JsonSourceProbeResult) =
         jsonSourceHelper.bindSubscription(feedId, sourcePageUrl, result)
 
-    /** 修复只更新经过用户确认的已有 JSON 来源，不经普通重复订阅入口改写绑定。 */
-    suspend fun rebindJsonSubscription(request: me.ash.reader.infrastructure.json.JsonRebindRequest) {
-        val current = requireNotNull(feedDao.queryById(request.feed.id)) { "JSON 来源已不存在" }
-        require(current.accountId == request.feed.accountId && current.sourceType == SourceType.JSON) {
-            "JSON 来源归属或类型已改变"
-        }
-        require(current.url == request.feed.url) { "JSON 来源地址已改变，请重新打开来源设置" }
-        jsonSourceHelper.replaceSubscription(request) {
-            check(feedDao.updateSourceUrl(current.id, request.probe.endpointUrl) == 1) { "JSON 来源已不存在" }
+    /** 先等待同源抓取和旧绑定恢复结束，再进入投影屏障；提交前在原 Room 线程检查真实来源。 */
+    internal suspend fun rebindJsonSubscription(request: JsonRebindRequest, capture: suspend (suspend () -> Unit) -> Unit) {
+        jsonSourceHelper.withSubscriptionLock(request.feed.id) {
+            capture {
+                val current = requireNotNull(feedDao.queryById(request.feed.id)) { "JSON 来源已不存在" }
+                require(current.accountId == request.feed.accountId && current.sourceType == SourceType.JSON) {
+                    "JSON 来源归属或类型已改变"
+                }
+                require(current.url == request.feed.url) { "JSON 来源地址已改变，请重新打开来源设置" }
+                jsonSourceHelper.replaceLocked(request) {
+                    check(feedDao.updateSourceUrl(current.id, request.probe.endpointUrl) == 1) { "JSON 来源已不存在" }
+                }
+            }
         }
         ConfigurationChangeNotifier.notifyChanged("json_subscription")
     }

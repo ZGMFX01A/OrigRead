@@ -36,10 +36,9 @@ class ReaderCacheLifecycleTest {
         val coordinator: SyncRuntimeCoordinator = mock()
         val selection = SyncArticleBodySelection(db, aliases, eviction).also { it.fields = mock() }
         val rss: RssHelper = mock()
-        val mutations = LibrarySyncMutationCapture(
-            applicationContext = mock(), database = db, coordinator = coordinator, allocator = mock(),
-            localBlobStore = store, blobState = SyncBlobStateService(db), localEviction = eviction,
-        )
+        val mutations = LibrarySyncMutationCapture(mock(), db, coordinator).also {
+            it.bodies = LocalArticleBodyMutations(db, store, eviction)
+        }
         val helper = ReaderCacheHelper(
             contentCache = cache, ioDispatcher = Dispatchers.IO, rssHelper = rss, syncMutations = mutations,
             database = db, syncBlobStore = store, bodySelection = selection,

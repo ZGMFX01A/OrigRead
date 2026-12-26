@@ -159,6 +159,7 @@ class SyncRuntimeCoordinator @Inject constructor(
                     actors.detach(binding.syncSpaceId, now)
                     // 解绑只收回本机投影工作，保留同步历史及其他空间引用。
                     database.syncBlobDao().forgetArticleProjections(binding.syncSpaceId)
+                    database.syncInboxDao().forgetClearedArticles(binding.syncSpaceId)
                     database.syncRuntimeDao().deleteBinding(localAccountId)
                 }
                 block()
@@ -180,6 +181,7 @@ class SyncRuntimeCoordinator @Inject constructor(
                     actors.detach(binding.syncSpaceId, now)
                     // 解绑只收回本机投影工作，保留同步历史及其他空间引用。
                     database.syncBlobDao().forgetArticleProjections(binding.syncSpaceId)
+                    database.syncInboxDao().forgetClearedArticles(binding.syncSpaceId)
                     database.syncRuntimeDao().deleteBinding(binding.localAccountId)
                 }
                 orphans.size
@@ -313,27 +315,12 @@ class SyncRuntimeCoordinator @Inject constructor(
             block(session)
         }
 
-    /** 已证实本机分配序号与持久见证不一致时，原子退役旧 actor，业务实体身份不变。 */
-    suspend fun rotateActor(
-        localAccountId: Int,
-        reason: String,
-        now: Long = System.currentTimeMillis(),
-    ): SyncWritableActorContext = mutex.withLock {
-        require(reason.isNotBlank())
-        database.withTransaction {
-            requirePhaseALocalAccount(localAccountId)
-            val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
-            writerContext(binding, now, rotate = true)
-        }
-    }
-
     /** 绑定和观察知识必须与本次实际使用的 actor 处于同一个 Reader 视图。 */
     private suspend fun writerContext(
         binding: SyncLocalSpaceBindingEntity,
         now: Long,
-        rotate: Boolean = false,
     ): SyncWritableActorContext {
-        val actor = actors.resolve(binding.syncSpaceId, now, rotate)
+        val actor = actors.resolve(binding.syncSpaceId, now)
         return SyncWritableActorContext(
             localAccountId = binding.localAccountId,
             syncSpaceId = binding.syncSpaceId,

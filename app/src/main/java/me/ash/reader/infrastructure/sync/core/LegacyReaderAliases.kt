@@ -22,10 +22,8 @@ internal class LegacyReaderAliases private constructor(
     /** 完成倒序删除后才将新别名边关联到已存在的删除见证，避免在子实体删除前触发父级清理。 */
     suspend fun reconcile(scope: LegacyInstallScope, resolver: AndroidSyncAliasResolver) {
         for (edge in edges) {
-            resolver.reconcileDeleteWins(
-                syncSpaceId = scope.space, entityType = edge.targetEntityType,
-                syncId = edge.leftSyncId, generation = edge.leftGeneration, now = scope.now,
-            )
+            val key = ReaderEntityKey(scope.space, edge.targetEntityType, edge.leftSyncId, edge.leftGeneration)
+            resolver.reconcileDeleteWins(key, scope.now)
         }
     }
 

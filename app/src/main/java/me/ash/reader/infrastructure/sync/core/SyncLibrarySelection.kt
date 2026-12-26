@@ -1,46 +1,68 @@
 package me.ash.reader.infrastructure.sync.core
 
+import javax.inject.Inject
 import me.ash.reader.domain.model.article.Article
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.group.Group
+import me.ash.reader.domain.repository.ArticleIdentityLink
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
-/** 导入可保留整账户模式；日常编辑通过确定的实体/来源范围捕获。 */
-data class SyncLibrarySelection(val groupIds: Set<String> = emptySet(), val feedIds: Set<String> = emptySet(),
-    val articleIds: Set<String> = emptySet(), val articleFeedIds: Set<String> = emptySet(),
-    val subscriptionsOnly: Boolean = false, val cascade: Boolean = false)
+/** 导入保留整账户模式；日常编辑只读指定实体及其父关系。 */
+data class SyncLibrarySelection(
+    val groupIds: Set<String> = emptySet(),
+    val feedIds: Set<String> = emptySet(),
+    val articleIds: Set<String> = emptySet(),
+    val articleFeedIds: Set<String> = emptySet(),
+    val subscriptionsOnly: Boolean = false,
+    val cascade: Boolean = false,
+    val articleLinksByFeed: Map<String, List<String>> = emptyMap(),
+)
 
-internal data class SyncLibraryRows(val groups: List<Group>, val feeds: List<Feed>, val articles: List<Article>)
+internal data class SyncLibraryRows(
+    val groups: Map<String, Group>,
+    val feeds: Map<String, Feed>,
+    val articles: Map<String, Article>,
+    val links: Map<String, ArticleIdentityLink> = articles.mapValues { (_, row) ->
+        ArticleIdentityLink(row.id, row.feedId, row.link)
+    },
+)
 
-/** 业务行是否真实删除与读取范围是否变化分别判定，避免移动父关系时误发全局删除。 */
-internal fun libraryRowExists(database: AndroidDatabase, key: SyncLibraryRowKey): Boolean {
-    val table = when (key.type) {
-        "group" -> "\"group\""
-        "feed" -> "feed"
-        "article" -> "article"
-        else -> error("Unsupported captured entity ${key.type}")
+/** 业务事务内保留旧选择的主键。移动后的 Feed 仍能捕获新父关系，不能误发全局删除。 */
+class LocalLibrarySelection @Inject constructor(private val database: AndroidDatabase) {
+    /** 整库导入和仅订阅导入保持原有范围，按键编辑不会扫描无关账户或来源。 */
+    internal suspend fun read(account: Int, scope: SyncLibrarySelection?, before: SyncLibraryRows? = null): SyncLibraryRows {
+        if (scope == null || scope.subscriptionsOnly) {
+            return SyncLibraryRows(
+                database.groupDao().queryAll(account).associateBy { it.id },
+                database.feedDao().queryAll(account).associateBy { it.id },
+                if (scope == null) database.articleDao().queryAllByAccountId(account).associateBy { it.id } else emptyMap(),
+            )
+        }
+        val children = scope.groupIds.chunked(LOCAL_MUTATION_KEYS).flatMap { database.syncInboxDao().childFeeds(account, it) }
+        val articles = articles(account, scope, before)
+        val ids = scope.feedIds + scope.articleFeedIds + children + scope.articleLinksByFeed.keys +
+            articles.values.map { it.feedId } + before?.feeds.orEmpty().keys
+        val feeds = ids.chunked(LOCAL_MUTATION_KEYS).flatMap { database.feedDao().queryByIds(it) }
+            .filter { it.accountId == account }.associateBy { it.id }
+        val groupIds = scope.groupIds + feeds.values.map { it.groupId } + before?.groups.orEmpty().keys
+        val groups = groupIds.chunked(LOCAL_MUTATION_KEYS).flatMap { database.groupDao().queryByIds(it) }
+            .filter { it.accountId == account }.associateBy { it.id }
+        if (!scope.cascade) return SyncLibraryRows(groups, feeds, articles)
+        // 删除整组或来源只需身份和链接，不能将全部历史正文复制两次。
+        val links = ids.chunked(LOCAL_MUTATION_KEYS).flatMap { database.syncInboxDao().childArticleLinks(account, it) }
+            .associateBy { it.id }
+        return SyncLibraryRows(groups, feeds, articles, links)
     }
-    return database.openHelper.writableDatabase.query(
-        "SELECT 1 FROM $table WHERE id=? AND accountId=? LIMIT 1", arrayOf(key.id, key.accountId),
-    ).use { it.moveToFirst() }
-}
 
-internal data class SyncLibraryRowKey(val accountId: Int, val type: String, val id: String)
-
-/** 先查询轻量依赖 ID，父行与受影响业务行共同进入同一个 before/after 事务。 */
-internal suspend fun selectedLibraryRows(database: AndroidDatabase, account: Int, scope: SyncLibrarySelection?): SyncLibraryRows {
-    if (scope == null) return SyncLibraryRows(database.groupDao().queryAll(account), database.feedDao().queryAll(account),
-        database.articleDao().queryAllByAccountId(account))
-    if (scope.subscriptionsOnly) return SyncLibraryRows(database.groupDao().queryAll(account), database.feedDao().queryAll(account), emptyList())
-    val direct = scope.articleIds.mapNotNull { database.articleDao().queryById(it)?.article }.filter { it.accountId == account }
-    val children = scope.groupIds.flatMap { id -> database.openHelper.writableDatabase.query(
-        "SELECT id FROM feed WHERE accountId=? AND groupId=?", arrayOf(account, id)).use { cursor ->
-        buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
-    } }
-    val feedIds = scope.feedIds + scope.articleFeedIds + direct.map { it.feedId } + children
-    val feeds = database.feedDao().queryByIds(feedIds.toList()).filter { it.accountId == account }
-    val articleFeeds = if (scope.cascade) feedIds else scope.articleFeedIds
-    val articles = (direct + articleFeeds.flatMap { database.articleDao().queryAllByFeedId(account, it) }).distinctBy { it.id }
-    val groupIds = scope.groupIds + feeds.map { it.groupId }
-    return SyncLibraryRows(database.groupDao().queryByIds(groupIds.toList()).filter { it.accountId == account }, feeds, articles)
+    /** RSS 新增按 ID、JSON 和网站覆盖按链接，只有全来源刷新才需要完整来源范围。 */
+    private suspend fun articles(account: Int, scope: SyncLibrarySelection, before: SyncLibraryRows?): Map<String, Article> {
+        val inbox = database.syncInboxDao()
+        val byFeed = scope.articleFeedIds.chunked(LOCAL_MUTATION_KEYS).flatMap { inbox.feedArticles(account, it) }
+        val byLink = scope.articleLinksByFeed.flatMap { (feed, links) ->
+            database.articleDao().queryArticlesByLinksChunked(links, feed, account)
+        }
+        val selected = (byFeed + byLink).associateBy { it.id }
+        val direct = (scope.articleIds + before?.articles.orEmpty().keys) - selected.keys
+        return selected + direct.chunked(LOCAL_MUTATION_KEYS).flatMap { inbox.selectedArticles(account, it) }.associateBy { it.id }
+    }
 }

@@ -105,10 +105,8 @@ class SyncLegacyReader @Inject constructor(
             for (row in plan.deletions.getValue(lane)) {
                 database.syncInboxDao().upsertTombstone(row)
                 if (!plan.owned(row.entityType)) projectDeletion(scope, identities, row)
-                aliasResolver.reconcileDeleteWins(
-                    syncSpaceId = scope.space, entityType = row.entityType, syncId = row.entitySyncId,
-                    generation = row.entityGeneration, now = scope.now,
-                )
+                val key = ReaderEntityKey(scope.space, row.entityType, row.entitySyncId, row.entityGeneration)
+                aliasResolver.reconcileDeleteWins(key, scope.now)
             }
         }
     }

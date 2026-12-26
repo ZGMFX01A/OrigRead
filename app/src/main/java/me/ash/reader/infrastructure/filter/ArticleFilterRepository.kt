@@ -214,6 +214,13 @@ class ArticleFilterRepository @Inject constructor(
         cachedHistory = history
     }
 
+    /** 整组删除和孤儿修复按文档提交一次，保留现有统计且不重写未变化的规则。 */
+    internal fun deleteByFeeds(feedIds: Set<String>): Unit = withRuleTransaction {
+        val before = cachedBundle
+        val retained = before.rules.filterNot { it.feedId != null && it.feedId in feedIds }
+        if (retained.size != before.rules.size) update(before.copy(rules = retained))
+    }
+
     fun deleteByFeed(feedId: String): Unit = withRuleTransaction {
         update(cachedBundle.copy(rules = cachedBundle.rules.filterNot { it.feedId == feedId }))
     }

@@ -136,6 +136,14 @@ interface SyncOutboxDao {
         actorIncarnationId: String,
     ): List<SyncLaneWriterStateEntity>
 
+    /** 退役写者尚未构建的 Outbox 也已提交，不能仅靠 Applied 前缀追踪本机历史。 */
+    @Query("SELECT * FROM sync_lane_writer_state WHERE syncSpaceId=:space")
+    suspend fun committedWriters(space: String): List<SyncLaneWriterStateEntity>
+
+    /** 同一业务批次只准备一次插入语句。 */
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertOutboxRows(rows: List<SyncOutboxEntity>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertWriterState(state: SyncLaneWriterStateEntity)
 
@@ -151,16 +159,14 @@ interface SyncOutboxDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAppliedFrontier(frontier: SyncAppliedFrontierEntity)
 
-    @Insert(onConflict = OnConflictStrategy.ABORT)
-    suspend fun insertOutbox(outbox: SyncOutboxEntity)
-
+    /** 同一批共用创建时间，按实际插入顺序构建，保留跨域父子依赖顺序。 */
     @Query(
         """
         SELECT * FROM sync_outbox
         WHERE syncSpaceId = :syncSpaceId
           AND status = 'PENDING_BUILD'
           AND genesisIncludedAt IS NULL
-        ORDER BY createdAt ASC, actorIncarnationId ASC, replicationLaneId ASC, sequence ASC
+        ORDER BY createdAt ASC, rowid ASC
         LIMIT :limit
         """
     )

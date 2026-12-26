@@ -1,5 +1,7 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.LocalFeedConfigStore
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import android.content.Context
 import androidx.work.ListenableWorker
 import androidx.work.WorkManager
@@ -89,9 +91,10 @@ constructor(
         val selection = ReadSelection(accountService.getCurrentAccountId(), groupId, feedId, articleId, before, isUnread)
         syncMutations.captureArticleField(
             accountId = selection.accountId,
-            changedArticleIds = { articleDao.changedReadIds(selection) },
-            field = "isUnread",
-            value = isUnread,
+            field = LibrarySyncMutationCapture.ArticleField(
+                name = "isUnread", value = isUnread,
+                changedArticleIds = { articleDao.changedReadIds(selection) },
+            ),
             mutate = { articleDao.markReadSelection(selection) },
         )
     }
@@ -104,13 +107,14 @@ constructor(
         val chunks = articleIds.chunked(READ_CHANGE_BATCH_SIZE)
         syncMutations.captureArticleField(
             accountId = accountId,
-            changedArticleIds = {
-                chunks.flatMap { chunk ->
-                    articleDao.queryIdsForReadChangeByIds(accountId, chunk, isUnread)
-                }
-            },
-            field = "isUnread",
-            value = isUnread,
+            field = LibrarySyncMutationCapture.ArticleField(
+                name = "isUnread", value = isUnread,
+                changedArticleIds = {
+                    chunks.flatMap { chunk ->
+                        articleDao.queryIdsForReadChangeByIds(accountId, chunk, isUnread)
+                    }
+                },
+            ),
             mutate = {
                 chunks.forEach { chunk ->
                     articleDao.markAsReadByIdSet(accountId, chunk.toSet(), isUnread)
@@ -123,11 +127,12 @@ constructor(
         val accountId = requireNotNull(account.id)
         syncMutations.captureArticleField(
             accountId = accountId,
-            changedArticleIds = {
-                articleDao.queryIdsForStarredChangeByIds(accountId, listOf(articleId), isStarred)
-            },
-            field = "isStarred",
-            value = isStarred,
+            field = LibrarySyncMutationCapture.ArticleField(
+                name = "isStarred", value = isStarred,
+                changedArticleIds = {
+                    articleDao.queryIdsForStarredChangeByIds(accountId, listOf(articleId), isStarred)
+                },
+            ),
             mutate = { articleDao.markAsStarredByArticleId(accountId, articleId, isStarred) },
         )
     }
@@ -181,45 +186,42 @@ constructor(
 
         syncMutations.captureFilterRulesMutation(
             accountId = accountId,
-            readRules = articleFilterRepository::getAll,
-            replaceRules = articleFilterRepository::replaceRules,
+            store = LocalConfigStore(articleFilterRepository::getAll) { articleFilterRepository.replaceRules(it) },
         ) {
-            feedIds.forEach(articleFilterRepository::deleteByFeed)
+            articleFilterRepository.deleteByFeeds(feedIds)
         }
 
         syncMutations.captureWebsiteParsePreferencesMutation(
             accountId = accountId,
-            feedIds = feedIds,
-            readStates = {
-                feedIds.associateWith(websiteParsePreferenceRepository::getUserSyncState)
-            },
-            replaceStates = { states ->
-                states.forEach { (feedId, state) ->
-                    websiteParsePreferenceRepository.applyUserSyncState(feedId, state)
-                }
-            },
+            store = LocalFeedConfigStore(
+                feedIds = feedIds,
+                read = { websiteParsePreferenceRepository.listUserSyncStates(feedIds) },
+                replace = { states ->
+                    states.forEach { (feedId, state) ->
+                        websiteParsePreferenceRepository.applyUserSyncState(feedId, state)
+                    }
+                },
+            ),
         ) {
-            feedIds.forEach { feedId ->
-                websiteParsePreferenceRepository.applyUserSyncState(feedId, null)
-            }
+            websiteParsePreferenceRepository.clearUserChoices(feedIds)
         }
         // Feed lifetime has ended locally. Tombstone the syncable user fields first, then
         // remove the device-local automatic detector cache that must never be synchronized.
-        feedIds.forEach(websiteParsePreferenceRepository::delete)
+        websiteParsePreferenceRepository.deleteFeeds(feedIds)
 
         syncMutations.captureRssHubSubscriptionSourcesMutation(
             accountId = accountId,
-            feedIds = feedIds,
-            readStates = {
-                feedIds.associateWith(rssHubSubscriptionRepository::sourceUrl)
-            },
-            replaceStates = { states ->
-                states.forEach { (feedId, sourceUrl) ->
-                    rssHubSubscriptionRepository.replaceSyncSource(feedId, sourceUrl)
-                }
-            },
+            store = LocalFeedConfigStore(
+                feedIds = feedIds,
+                read = { rssHubSubscriptionRepository.listSyncSources(feedIds) },
+                replace = { states ->
+                    states.forEach { (feedId, sourceUrl) ->
+                        rssHubSubscriptionRepository.replaceSyncSource(feedId, sourceUrl)
+                    }
+                },
+            ),
         ) {
-            feedIds.forEach(rssHubSubscriptionRepository::remove)
+            rssHubSubscriptionRepository.removeFeeds(feedIds)
         }
     }
 
@@ -238,7 +240,8 @@ constructor(
             .mapTo(hashSetOf(), me.ash.reader.domain.model.article.Article::link)
         val matchedArticles = fetchedArticles.filter { it.link in existingLinks }
         // 重新解析修改正文和元数据，也必须同步文章而非仅捕获订阅配置。
-        withLibraryMutation(feed.accountId, SyncLibrarySelection(articleFeedIds = setOf(feed.id))) {
+        val scope = SyncLibrarySelection(articleLinksByFeed = mapOf(feed.id to matchedArticles.map { it.link }))
+        withLibraryMutation(feed.accountId, scope) {
             updateWebsiteArticlesAndInsertNew(feed = feed, fetchedArticles = matchedArticles)
         }
         return WebsiteReparseResult(

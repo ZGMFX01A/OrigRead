@@ -278,7 +278,7 @@ abstract class AbstractRssRepository(
         deleteStoredArticles(group, feed, includeStarred)
 
     suspend fun deleteAccountArticles(accountId: Int) {
-        articleDao.deleteByAccountId(accountId)
+        articleDao.clearAccountArticles(accountId)
     }
 
     suspend fun groupParseFullContent(group: Group, isFullContent: Boolean) {

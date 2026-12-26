@@ -32,13 +32,18 @@ class SettingsTestEnvironment(initial: Map<String, Any> = emptyMap()) {
         whenever(editor.putLong(any(), any())).thenAnswer { pending[it.getArgument(0)] = it.getArgument<Long>(1); editor }
         whenever(editor.remove(any())).thenAnswer { pending[it.getArgument(0)] = null; editor }
         whenever(editor.clear()).thenAnswer { clear = true; editor }
-        doAnswer {
+        // 真实 Editor 的 apply 与 commit 都提交整批写入；同步写入还必须将结果返回给调用方。
+        fun publish() {
             synchronized(values) {
                 if (clear) values.clear()
                 pending.forEach { (key, value) -> if (value == null) values.remove(key) else values[key] = value }
             }
-            null
-        }.whenever(editor).apply()
+        }
+        doAnswer { publish(); null }.whenever(editor).apply()
+        whenever(editor.commit()).thenAnswer {
+            publish()
+            true
+        }
         return editor
     }
 }

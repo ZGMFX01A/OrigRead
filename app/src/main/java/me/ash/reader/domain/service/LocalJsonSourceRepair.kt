@@ -7,7 +7,8 @@ import me.ash.reader.infrastructure.sync.core.SyncLibrarySelection
 internal suspend fun LocalRssService.rebindJsonSource(request: JsonRebindRequest) =
     withSubscriptionLock(request.feed.accountId) { accountId ->
         val scope = SyncLibrarySelection(feedIds = setOf(request.feed.id))
-        syncMutations.captureLibraryMutation(accountId, scope) {
-            localSourceService.rebindJsonSubscription(request)
+        // 锁顺序为账户订阅、同一 JSON 来源、投影屏障、Room，等待网络抓取期间不占用数据库。
+        localSourceService.rebindJsonSubscription(request) { change ->
+            syncMutations.captureLibraryMutation(accountId, scope, change)
         }
     }

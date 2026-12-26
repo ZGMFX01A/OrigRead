@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -52,7 +53,13 @@ class JsonSourceHelper @Inject constructor(
     private val subscriptionLocks = ConcurrentHashMap<String, Mutex>()
 
     /** 仅协调同一 feedId 的配置和网络快照，避免旧刷新覆盖刚确认的新绑定。 */
-    private fun subscriptionLock(feedId: String): Mutex = subscriptionLocks.computeIfAbsent(feedId) { Mutex() }
+    internal suspend fun <T> withSubscriptionLock(feedId: String, action: suspend () -> T): T {
+        val lock = subscriptionLocks.computeIfAbsent(feedId) { Mutex() }
+        return lock.withLock {
+            currentCoroutineContext().ensureActive()
+            action()
+        }
+    }
 
     /** 每条规则都验证真实响应，取消后不再尝试下一条规则。 */
     suspend fun probe(inputUrl: String): JsonSourceProbeResult? = withContext(ioDispatcher) {
@@ -84,18 +91,13 @@ class JsonSourceHelper @Inject constructor(
         }
     }
 
-    /** 重绑失败的补偿只作用于这个来源，避免恢复整个规则文件覆盖并发配置。 */
-    suspend fun replaceSubscription(request: JsonRebindRequest, updateSource: suspend () -> Unit) {
+    /** 同源锁由调用者在捕获前取得。确认提交不可中途取消，但不能切到另一线程等待自己的 Room 写连接。 */
+    internal suspend fun replaceLocked(request: JsonRebindRequest, updateSource: suspend () -> Unit) {
         currentCoroutineContext().ensureActive()
-        subscriptionLock(request.feed.id).withLock {
-            currentCoroutineContext().ensureActive()
-            withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
-                persistReplacement(request, updateSource)
-            }
-        }
+        withContext(NonCancellable) { persistReplacement(request, updateSource) }
     }
 
-    /** 短提交区只包括规则文件和地址更新，不包含网络探测。 */
+    /** 短提交区只包括绑定和地址更新，不包含网络探测。 */
     private suspend fun persistReplacement(request: JsonRebindRequest, updateSource: suspend () -> Unit) {
         val previous = ruleRepository.subscriptionBinding(request.feed.id)
         ruleRepository.writeSubscriptionBinding(request.feed.id, request.sourcePageUrl, request.probe)
@@ -106,7 +108,8 @@ class JsonSourceHelper @Inject constructor(
             try {
                 ruleRepository.restoreSubscriptionBinding(request.feed.id, previous)
             } catch (restoreError: Exception) {
-                error.addSuppressed(restoreError)
+                // 补偿失败与地址写入失败一同交给调用方。
+                if (restoreError !== error) error.addSuppressed(restoreError)
             }
             throw error
         }
@@ -114,7 +117,7 @@ class JsonSourceHelper @Inject constructor(
 
     /** 来源绑定优先于旧订阅的唯一精确匹配，不能按域名猜测成功规则。 */
     suspend fun fetch(feed: Feed, preDate: Date = Date()): FeedWithArticle = withContext(ioDispatcher) {
-        subscriptionLock(feed.id).withLock {
+        withSubscriptionLock(feed.id) {
             val boundRule = ruleRepository.subscriptionRule(feed.id, feed.url)
             val articles = if (boundRule != null) executeRule(JsonExecutionRequest(feed.url, boundRule, feed, preDate))
                 else fetchLegacySubscription(feed, preDate)
