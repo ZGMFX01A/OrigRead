@@ -31,7 +31,7 @@ class SyncApplyFairnessTest {
         whenever(inbox.listActorOperations(any(), any(), any())).thenReturn(emptyList())
         whenever(inbox.listCoverage("space")).thenReturn(emptyList())
         whenever(inbox.listRevokedRejected("space")).thenReturn(emptyList())
-        SyncRemoteApplyCoordinator(db, mock(), mock()).applyPending("space", SyncRemoteApplyHandler {}, limit = 2)
+        SyncRemoteApplyCoordinator(db, mock(), mock()).applyPending(SyncProjectionRequest(space = "space", limit = 2), SyncRemoteApplyHandler {})
         // z1 reaches validation even though the preceding actor cannot make progress.
         verify(operations).findById("z1")
     }

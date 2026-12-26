@@ -104,7 +104,7 @@ class AndroidSyncSessionCoordinatorTest {
                 whenever(builder.buildPending(any(), any(), any())).thenReturn(0)
                 whenever(applier.buildExtensionPendingOperations(any(), any(), any())).thenReturn(0)
                 whenever(signer.signPending(any(), any(), any())).thenReturn(0)
-                whenever(remote.applyPendingWithBusinessApplier(eq("space"), any(), any(), any()))
+                whenever(remote.applyPendingWithBusinessApplier(argThat { space == "space" }))
                     .thenReturn(SyncApplyResult(emptyList(), emptyList(), emptyList()))
             }
         }
@@ -170,7 +170,7 @@ class AndroidSyncSessionCoordinatorTest {
     @Test fun pendingInboxIsRetriedEvenWithoutNetworkChanges(): Unit = runBlocking {
         val f = Fixture()
         f.coordinator.run("space", f.session)
-        verify(f.remote, atLeastOnce()).applyPendingWithBusinessApplier(eq("space"), any(), any(), any())
+        verify(f.remote, atLeastOnce()).applyPendingWithBusinessApplier(argThat { space == "space" })
     }
 
     @Test fun newSessionActivatesPersistedStagingBaseline(): Unit = runBlocking {
@@ -292,7 +292,7 @@ class AndroidSyncSessionCoordinatorTest {
             actorIncarnationId = op.actorIncarnationId, replicationLaneId = op.replicationLaneId,
             sequence = op.sequence, state = "PENDING", operationJson = SyncOperationWireCodec.encode(op), receivedAt = 1L)
         whenever(f.inbox.listPending(eq("space"), any())).thenAnswer { if (installed) emptyList() else listOf(pending) }
-        whenever(f.remote.applyPendingWithBusinessApplier(eq("space"), any(), any(), any())).thenAnswer {
+        whenever(f.remote.applyPendingWithBusinessApplier(argThat { space == "space" })).thenAnswer {
             SyncApplyResult(emptyList(), if (installed) emptyList() else listOf(op.operationId), emptyList())
         }
         assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)

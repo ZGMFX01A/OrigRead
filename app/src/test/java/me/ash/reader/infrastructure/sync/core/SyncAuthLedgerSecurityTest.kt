@@ -31,8 +31,7 @@ class SyncAuthLedgerSecurityTest {
                 whenever(inbox.listCoverage("space")).thenReturn(emptyList())
                 whenever(dao.list("space")).thenAnswer { rows.toList() }
                 whenever(dao.upsertAll(any())).thenAnswer { call -> rows.addAll(call.getArgument<List<SyncAuthLedgerEntity>>(0)); Unit }
-                whenever(remote.applyRevocationRollback(eq("space"), any(), any(), any())).thenReturn(emptyList())
-                whenever(remote.applyEpochTransitionRollback(eq("space"), any(), any(), any())).thenReturn(emptyList())
+                whenever(remote.rollbackAuthorization(any(), any())).thenReturn(emptyList())
                 whenever(remote.promoteStableAuthorization(eq("space"), any())).thenReturn(0)
             }
         }
@@ -142,6 +141,6 @@ class SyncAuthLedgerSecurityTest {
         assertThrows(IllegalStateException::class.java) {
             runBlocking { f.service.appendAuthObjects("space", listOf(revoke)) }
         }
-        verify(f.remote, never()).applyRevocationRollback(eq("space"), eq("member"), any(), any())
+        verify(f.remote, never()).rollbackAuthorization(eq(revoke), any())
     }
 }

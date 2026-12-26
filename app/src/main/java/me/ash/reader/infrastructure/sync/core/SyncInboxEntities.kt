@@ -390,13 +390,16 @@ interface SyncInboxDao {
 
     @Query(
         """
-        SELECT * FROM sync_inbox_operation
-        WHERE syncSpaceId = :syncSpaceId AND state = 'APPLIED'
-          AND authorizationState = 'PROVISIONAL_AUTHORIZED'
-        ORDER BY receivedAt ASC
+        SELECT i.operationId,i.actorIncarnationId,i.replicationLaneId,i.sequence,
+            o.operationType,o.authorDeviceId,o.authEpoch
+        FROM sync_inbox_operation i
+        LEFT JOIN sync_operation_log o ON i.operationId = o.operationId AND i.syncSpaceId = o.syncSpaceId
+        WHERE i.syncSpaceId = :syncSpaceId AND i.state = 'APPLIED'
+          AND i.authorizationState = 'PROVISIONAL_AUTHORIZED'
+        ORDER BY i.receivedAt ASC
         """,
     )
-    suspend fun listAppliedProvisionalInbox(syncSpaceId: String): List<SyncInboxOperationEntity>
+    suspend fun listAppliedProvisionalInbox(syncSpaceId: String): List<SyncProvisionalEffect>
 
     @Query(
         """

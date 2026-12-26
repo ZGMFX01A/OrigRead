@@ -23,9 +23,16 @@ class SyncVerifiedOperationDecoder @Inject constructor(private val keys: SyncDev
             arrayOf(sourceKey, keyDigest, SIGNATURE_VALIDATOR_VERSION.toString())).use { it.moveToFirst() }
         if (proved) return SyncOperationWireCodec.fromVerifiedWire(envelope, receivedAt)
         // fromWire 完整校验 canonical payload、hash、Dot 和 signingDigest，然后验证原作者签名。
-        val operation = SyncOperationWireCodec.fromWire(envelope, receivedAt)
-        check(keys.verifyBase64(publicKey, SyncOperationCanonicalizer.signingMaterial(operation).toByteArray(Charsets.UTF_8),
-            envelope.authorSignature)) { "AUTH_FAILED: invalid author signature" }
+        val operation = try {
+            SyncOperationWireCodec.fromWire(envelope, receivedAt)
+        } catch (failure: IllegalArgumentException) {
+            // 仅转换网络载荷解析和规范校验错误；证明索引的读写故障须中止整次接收。
+            throw SyncInputRefusal("INVALID_OPERATION", failure.message ?: failure.javaClass.simpleName)
+        }
+        if (!keys.verifyBase64(publicKey, SyncOperationCanonicalizer.signingMaterial(operation).toByteArray(Charsets.UTF_8),
+                envelope.authorSignature)) {
+            throw SyncInputRefusal("AUTH_FAILED", "AUTH_FAILED: invalid author signature")
+        }
         SyncSnapshotTrace.add(SyncSnapshotTrace.Work(signatureChecks = 1L))
         previous = Verified(envelope, publicKey, operation)
         // 证明仅随真实来源保存，来源回收或修改会由同库触发器使它失效。

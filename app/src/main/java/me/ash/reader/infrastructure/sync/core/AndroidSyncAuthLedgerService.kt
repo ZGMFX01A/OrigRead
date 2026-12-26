@@ -433,27 +433,10 @@ class AndroidSyncAuthLedgerService @Inject constructor(
                 }
             }
         }
-        when (obj.objectType) {
-            SyncAuthObjectType.MEMBER_REVOKE -> {
-                val target = checkNotNull(obj.targetDeviceId) { "MEMBER_REVOKE requires targetDeviceId" }
-                remoteApply.applyRevocationRollback(
-                    syncSpaceId = syncSpaceId,
-                    targetDeviceId = target,
-                    revokeCutoffByActorLane = checkNotNull(obj.revokeCutoffByActorLane),
-                    now = now,
-                )
-            }
-            SyncAuthObjectType.OWNER_TRANSFER,
-            SyncAuthObjectType.OWNER_RECOVERY,
-            -> {
-                remoteApply.applyEpochTransitionRollback(
-                    syncSpaceId = syncSpaceId,
-                    previousEpochFinalAcceptedPrefixByActorLane = obj.previousEpochFinalAcceptedPrefixByActorLane,
-                    newAuthEpoch = obj.authEpoch,
-                    now = now,
-                )
-            }
-            else -> Unit
+        // 回滚与新增账本行同事务，传递原签名对象以保持空间、世代和授权切点一致。
+        if (obj.objectType in setOf(SyncAuthObjectType.MEMBER_REVOKE,
+                SyncAuthObjectType.OWNER_TRANSFER, SyncAuthObjectType.OWNER_RECOVERY)) {
+            remoteApply.rollbackAuthorization(obj, now)
         }
         // 5. 校验通过，持久化写入数据库
         val entity = SyncAuthLedgerEntity(

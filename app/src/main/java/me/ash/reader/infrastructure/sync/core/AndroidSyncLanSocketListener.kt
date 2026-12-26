@@ -29,6 +29,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
+/** LAN 单批拉取、接收和投影共用已有协议上限。 */
+private const val LAN_OPERATION_BATCH = 500
 private val CHALLENGE_NONCE = Regex("^[A-Za-z0-9._~-]{16,128}$")
 private const val MAX_UNREFERENCED_BLOB_BYTES = 256L * 1024L * 1024L
 private const val MAX_STAGED_BLOB_BYTES_PER_PEER = 512L * 1024L * 1024L
@@ -492,19 +494,19 @@ class AndroidSyncLanSocketListener @Inject constructor(
             ?.let { URLDecoder.decode(it, StandardCharsets.UTF_8.name()) }
             ?: "[]"
         val ranges = json.decodeFromString(ListSerializer(SyncRangeWire.serializer()), rangesJson)
-        require(ranges.size <= 500) { "Too many operation ranges" }
+        require(ranges.size <= LAN_OPERATION_BATCH) { "Too many operation ranges" }
         val operations = linkedMapOf<String, SyncOperationEnvelope>()
         for (range in ranges) {
             require(policy(syncSpaceId)[range.replicationLaneId] == "ENABLED") { "Replication lane is not enabled" }
             require(range.fromSequence > 0L && range.toSequence >= range.fromSequence) { "Invalid operation range" }
-            if (operations.size >= 500) break
+            if (operations.size >= LAN_OPERATION_BATCH) break
             val rows = database.syncOperationDao().listRelayRange(
                 syncSpaceId,
                 range.actorIncarnationId,
                 range.replicationLaneId,
                 range.fromSequence,
                 range.toSequence,
-                500 - operations.size,
+                LAN_OPERATION_BATCH - operations.size,
             )
             rows.forEach { operation ->
                 operations[operation.operationId] = SyncOperationWireCodec.toWire(operation)
@@ -515,7 +517,7 @@ class AndroidSyncLanSocketListener @Inject constructor(
 
     private suspend fun pushOperations(syncSpaceId: String, body: String): HttpResponse {
         val request = json.decodeFromJsonElement(OperationBatch.serializer(), SyncStrictJson.parse(body))
-        require(request.operations.size <= 500) { "Too many operations" }
+        require(request.operations.size <= LAN_OPERATION_BATCH) { "Too many operations" }
         val localPolicy = policy(syncSpaceId)
         val earlyRejected = mutableListOf<SyncRejectedOperation>()
         val acceptedForIngest = mutableListOf<SyncOperationEnvelope>()
@@ -542,9 +544,7 @@ class AndroidSyncLanSocketListener @Inject constructor(
         authLedgerService.issueStabilityCheckpoint(syncSpaceId)
         while (true) {
             val applied = remoteApply.applyPendingWithBusinessApplier(
-                syncSpaceId = syncSpaceId,
-                limit = 500,
-                policyByLane = localPolicy,
+                SyncProjectionRequest(space = syncSpaceId, limit = LAN_OPERATION_BATCH, policy = localPolicy),
             )
             check(applied.failedOperationIds.isEmpty()) {
                 "Sync business application failed: ${applied.failedOperationIds}"

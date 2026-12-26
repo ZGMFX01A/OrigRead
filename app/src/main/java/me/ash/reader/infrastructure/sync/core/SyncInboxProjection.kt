@@ -1,0 +1,179 @@
+package me.ash.reader.infrastructure.sync.core
+
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import me.ash.reader.infrastructure.db.AndroidDatabase
+
+/** 普通会话沿用原本的投影批量，LAN 监听器使用协商的协议上限。 */
+private const val DEFAULT_PROJECTION_LIMIT = 100
+
+/** 本轮固定的账户空间、通道政策和处理时钟。 */
+data class SyncProjectionRequest(
+    val space: String,
+    val limit: Int = DEFAULT_PROJECTION_LIMIT,
+    val now: Long = System.currentTimeMillis(),
+    val policy: Map<String, String> = emptyMap(),
+)
+
+/** 一次投影的状态只存在本轮，后续页面不因前面整页都在等待依赖而饥饿。 */
+internal class SyncInboxProjection(
+    private val database: AndroidDatabase,
+    private val authority: SyncOperationAuthority,
+    private val request: SyncProjectionRequest,
+) {
+    private val space = request.space
+    private val now = request.now
+    private val inbox = database.syncInboxDao()
+    private val paused = request.policy.filterValues { it != "ENABLED" }.keys.toList()
+    private val applied = mutableListOf<String>()
+    private val deferred = mutableListOf<String>()
+    private val failed = mutableListOf<String>()
+
+    /** 由调用方持有投影屏障；每条业务投影和对应 Reader 回执在同一事务完成。 */
+    suspend fun run(handler: SyncRemoteApplyHandler): SyncApplyResult {
+        require(request.limit > 0)
+        var after: SyncInboxOperationEntity? = null
+        while (applied.size < request.limit) {
+            val page = inbox.listPendingPage(space, after?.replicationLaneId.orEmpty(),
+                after?.actorIncarnationId.orEmpty(), after?.sequence ?: 0L, paused, request.limit)
+            if (page.isEmpty()) break
+            after = page.last()
+            for (row in page) {
+                if (applied.size == request.limit) break
+                project(row, handler)
+            }
+        }
+        return SyncApplyResult(applied.toList(), deferred.toList(), failed.toList())
+    }
+
+    /** actor 有缺口时不读载荷和授权历史；丢失日志不能当成已经应用。 */
+    private suspend fun project(row: SyncInboxOperationEntity, handler: SyncRemoteApplyHandler) {
+        val id = row.operationId
+        val isolated = database.syncIntegrityDao().isolation(space, row.actorIncarnationId) != null
+        if (isolated || row.sequence != SyncCoverageProgress.processed(database, scope(row)) + 1L) {
+            deferred += id
+            return
+        }
+        val op = database.syncOperationDao().findById(id)
+        if (op == null) {
+            inbox.markFailure(id, "Operation log row is missing")
+            failed += id
+            return
+        }
+        try {
+            if (database.withTransaction { commit(row, op, handler) }) applied += id
+        } catch (waiting: SyncApplyDeferredException) {
+            // 缺依赖时事务已经回滚，单独记录待办原因；不得提前推进前缀。
+            recordFailure(id, "DEFERRED", waiting)
+            deferred += id
+        } catch (error: Exception) {
+            // 取消由会话处理。实际投影失败必须留下可定位的错误，不伪装成依赖延迟。
+            if (error is CancellationException) throw error
+            recordFailure(id, "FAILED", error)
+            failed += id
+        }
+    }
+
+    /** 状态检查、业务写入、前缀和正式回执在同一次提交里；撤销不计作成功应用。 */
+    private suspend fun commit(row: SyncInboxOperationEntity, op: SyncOperationEntity, handler: SyncRemoteApplyHandler): Boolean {
+        val id = row.operationId
+        if (inbox.findState(id) != "PENDING") return false
+        if (database.syncIntegrityDao().isolation(space, row.actorIncarnationId) != null) {
+            throw SyncApplyDeferredException("DOT_COLLISION: actor remains isolated")
+        }
+        if (!isLegacyEmptyUpsertWithLaterRepair(op)) {
+            if (!materialize(op, handler)) {
+                SyncCoverageProgress.advanceLocked(database, scope(row))
+                return false
+            }
+        }
+        check(inbox.markApplied(id, now) == 1) { "Pending Inbox operation changed during projection: $id" }
+        SyncCoverageProgress.advanceLocked(database, scope(row))
+        inbox.upsertApplyJournal(SyncApplyJournalEntity(id, space, "COMMITTED", now, now))
+        return true
+    }
+
+    /** 一条操作只读取一份事务内账本，授权切点和稳定性证明不得来自不同修订。 */
+    private suspend fun materialize(op: SyncOperationEntity, handler: SyncRemoteApplyHandler): Boolean {
+        if (database.syncRuntimeDao().findBindingBySpace(space)?.lifecycleState == SyncSpaceLifecycleState.GENESIS_CAPTURING.name) {
+            throw SyncApplyDeferredException("Genesis fixed-view capture is in progress; remote Apply is deferred")
+        }
+        requireDependencies(op)
+        authority.requireAuthor(op)
+        val decision = authority.history(space).decide(op)
+        val code = decision.rejection
+        if (code != null) {
+            check(inbox.markRejected(op.operationId, code, "rejected:${op.operationId}:$code", now) == 1) {
+                "Pending Inbox operation changed before rejection: ${op.operationId}"
+            }
+            return false
+        }
+        requireSupported(op)
+        if (decision.checkpoint == null && !handler.canApplyProvisionally(op)) {
+            throw SyncApplyDeferredException("AUTH_PROVISIONAL: effect requires AuthStabilityCheckpoint before materialization")
+        }
+        decision.checkpoint?.let { inbox.markAuthorizationStable(op.operationId, it) }
+        inbox.upsertApplyJournal(SyncApplyJournalEntity(op.operationId, space, "STARTED", now))
+        handler.apply(op)
+        return true
+    }
+
+    /** 空依赖不枚举任何 actor；其余复用固定视图对已应用前缀和本机写者的单次聚合。 */
+    private suspend fun requireDependencies(op: SyncOperationEntity) {
+        if (op.dependencyDotsJson == "[]") return
+        val prefixes = database.syncRuntimeDao().readerCutPrefixes(space)
+        val knowledge = prefixes.groupBy { it.lane }.mapValues { (_, rows) -> rows.associate { it.actor to it.sequence } }
+        if (!SyncApplyDependencies.satisfied(op.dependencyDotsJson, knowledge)) {
+            throw SyncApplyDeferredException("Awaiting explicit operation dependencies")
+        }
+    }
+
+    /** 未知版本的操作仍保留到支持该版本的客户端，不能写为已处理。 */
+    private fun requireSupported(op: SyncOperationEntity) {
+        if (op.schemaVersion != OPERATION_SCHEMA || op.payloadSchemaVersion != OPERATION_SCHEMA ||
+            SyncMutationType.entries.none { it.name == op.operationType }) {
+            throw SyncApplyDeferredException("Unsupported operation schema; retained for a compatible client")
+        }
+    }
+
+    /** 覆盖只属于当前空间和 actor 的一条 lane。 */
+    private fun scope(row: SyncInboxOperationEntity) = SyncCoverageProgress.Scope(
+        space = space, lane = row.replicationLaneId, actor = row.actorIncarnationId, now = now,
+    )
+
+    /** 状态和诊断使用同一事务。记录错误本身失败时，保留最初的业务异常。 */
+    private suspend fun recordFailure(id: String, state: String, error: Exception) {
+        val message = (error.message ?: error.javaClass.name).take(DIAGNOSTIC_LENGTH)
+        try {
+            database.withTransaction {
+                inbox.markFailure(id, message)
+                inbox.upsertApplyJournal(SyncApplyJournalEntity(id, space, state, now, now, message))
+            }
+        } catch (journalFailure: Exception) {
+            // 诊断失败同样不能吞掉，且保留原始业务错误供定位。
+            journalFailure.addSuppressed(error)
+            throw journalFailure
+        }
+    }
+
+    /** 已知旧版空 UPSERT 仅在同代后续操作可完整修复时消费。 */
+    private suspend fun isLegacyEmptyUpsertWithLaterRepair(operation: SyncOperationEntity): Boolean {
+        if (operation.operationType != SyncMutationType.UPSERT.name || operation.payloadJson != "{\"fields\":{}}") return false
+        return database.syncOperationDao().hasLaterNonEmptyUpsert(
+            syncSpaceId = operation.syncSpaceId,
+            actor = operation.actorIncarnationId,
+            lane = operation.replicationLaneId,
+            entityType = operation.entityType,
+            entitySyncId = operation.entitySyncId,
+            entityGeneration = operation.entityGeneration,
+            sequence = operation.sequence,
+        )
+    }
+
+    private companion object {
+        /** 当前可投影的操作及其载荷结构版本。 */
+        const val OPERATION_SCHEMA = 1
+        /** 沿用原有 Inbox 错误记录长度。 */
+        const val DIAGNOSTIC_LENGTH = 2_000
+    }
+}

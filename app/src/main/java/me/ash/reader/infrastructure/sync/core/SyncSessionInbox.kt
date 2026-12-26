@@ -17,12 +17,13 @@ class SyncSessionInbox @Inject constructor(
 
     /** 业务失败直接中止，不将失败操作当作待依赖操作。 */
     internal suspend fun project(peer: SyncSessionPeer, policy: Map<String, String>, progress: SyncSessionProgressLog) {
+        val request = SyncProjectionRequest(space = peer.space, limit = peer.limit, now = peer.now, policy = policy)
         repeat(SYNC_SESSION_BATCHES) {
             val handler = peer.options.applyHandler
             val batch = if (handler == null) {
-                remote.applyPendingWithBusinessApplier(peer.space, peer.limit, peer.now, policy)
+                remote.applyPendingWithBusinessApplier(request)
             } else {
-                remote.applyPending(peer.space, handler, peer.limit, peer.now, policy)
+                remote.applyPending(request, handler)
             }
             progress.projected(batch)
             check(batch.failedOperationIds.isEmpty()) { "Sync business application failed: ${batch.failedOperationIds}" }
