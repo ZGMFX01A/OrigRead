@@ -20,6 +20,7 @@ interface ReaderBodyTestGraph {
     fun pages(): SyncPagedSnapshotStore
     fun export(): SyncPagedSnapshotExport
     fun installer(): SyncPagedSnapshotInstaller
+    fun legacyInstaller(): AndroidSnapshotInstallService
     fun applier(): AndroidSyncBusinessApplier
     fun aliasProjection(): SyncPagedAliasProjection
 }

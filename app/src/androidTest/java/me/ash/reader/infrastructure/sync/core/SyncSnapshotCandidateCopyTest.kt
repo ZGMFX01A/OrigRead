@@ -55,7 +55,7 @@ class SyncSnapshotCandidateCopyTest {
         repeat(CANDIDATES - 2) { writeField(store, Group("changed", 1, "history-$it"), "source-$it") }
         val tombstone = buildJsonObject {
             put("entityType", "group"); put("entitySyncId", "deleted"); put("generation", 1)
-            put("deletedAt", 1); put("versionToken", SyncVersionToken.genesis(index.targetId, lane, "deleted", "name"))
+            put("deletedAt", 1); put("versionToken", SyncVersionToken.genesis(SyncVersionToken.Genesis(index.targetId, lane), "deleted", "name"))
         }
         store.writeRecord(index.targetId, lane, record("TOMBSTONE", tombstone))
     }
@@ -77,7 +77,7 @@ class SyncSnapshotCandidateCopyTest {
         val fields = buildJsonObject {
             put("entityType", "group"); put("entitySyncId", group.id); put("entityGeneration", group.generation)
             put("fieldId", "name"); put("valueJson", JsonPrimitive(group.name).toString())
-            put("versionToken", SyncVersionToken.genesis(baseline, lane, group.id, "name"))
+            put("versionToken", SyncVersionToken.genesis(SyncVersionToken.Genesis(baseline, lane), group.id, "name"))
         }
         val source = if (baseline == index.localId) index.localId else index.targetId
         store.writeRecord(source, lane, record("FIELD_VERSION", fields))

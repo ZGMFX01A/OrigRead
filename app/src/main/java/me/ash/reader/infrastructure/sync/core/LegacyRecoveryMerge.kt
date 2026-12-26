@@ -12,10 +12,13 @@ class LegacyRecoveryMerge @Inject constructor(
     private val database: AndroidDatabase,
     private val export: LegacySnapshotExport,
 ) {
-    data class Input(val source: String, val target: SyncSnapshotBundleWire, val lanes: Set<String>, val now: Long, val authorize: suspend () -> Unit)
+    internal data class Input(
+        val source: String, val target: SyncSnapshotBundleWire, val lanes: Set<String>, val now: Long,
+        val authorize: suspend () -> Unit, val verified: VerifiedRecoveryFields,
+    )
 
     /** 合并后覆盖双方是恢复成功的前提；写入前不能推进任何接收回执。 */
-    suspend fun persist(input: Input): String {
+    internal suspend fun persist(input: Input): String {
         input.authorize()
         val (source, target, lanes, now) = input
         val dao = database.syncGenesisDao()
@@ -27,7 +30,7 @@ class LegacyRecoveryMerge @Inject constructor(
         val cut = requireNotNull(session.crossDbCutId) { "Genesis session has no cross-database cut for recovery Snapshot merge" }
         check(cut == base.crossDbCutId) { "SNAPSHOT_CONFLICT: recovery source no longer matches its published cut" }
         val local = export.wire(source, lanes)
-        val merged = SyncSnapshotRecoveryMergeEngine.merge(local = local, target = target, selectedLanes = lanes, now = now)
+        val merged = SyncSnapshotRecoveryMergeEngine.merge(local, target, SyncSnapshotRecoveryMergeEngine.Selection(lanes, now, input.verified))
         require(coverageDominates(merged.coverage, local.coverage)) {
             "REBASE_UNSAFE: merged recovery Snapshot does not dominate local recovery state"
         }

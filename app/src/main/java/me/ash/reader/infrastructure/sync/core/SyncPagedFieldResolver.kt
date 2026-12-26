@@ -52,16 +52,7 @@ class SyncPagedFieldResolver @Inject constructor(private val store: SyncPagedSna
             index.add(light, causalFacts.read(light.causalContextJson))
         }
         val maximal = candidates.values.filterNot(index::dominated)
-        val preference = mergePolicy ?: when (fieldId) {
-            "isUnread" -> SyncGenesisMergePolicy.READ_WINS
-            "isStarred" -> SyncGenesisMergePolicy.STARRED_WINS
-            else -> SyncGenesisMergePolicy.DETERMINISTIC
-        }
-        val policy = if (maximal.all { it.source == SyncVersionSource.GENESIS }) preference else SyncGenesisMergePolicy.DETERMINISTIC
-        val winner = maximal.reduceOrNull { previous, current -> SyncVersionResolver.resolve(listOf(previous, current), policy) }
-        requireNotNull(winner) {
-            "SNAPSHOT_CORRUPTED: field has no causally maximal candidate"
-        }
+        val winner = SyncVersionResolver.selectMaximal(maximal, mergePolicy ?: SyncVersionResolver.policy(fieldId))
         return locations.getValue(winner.token)
     }
 

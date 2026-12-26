@@ -76,14 +76,20 @@ class SyncLegacyProjections @Inject constructor(
     /** 任何已安装扩展仍存在 Outbox 时都不能覆盖本机知识。 */
     internal suspend fun pending(space: String) = extensions.any { it.hasPendingOutbox(space) }
 
-    /** 只保留删除见证和跨库所需的聊天字段，不将流式读取退化为内存整包。 */
-    internal suspend fun prepare(scope: LegacyInstallScope, local: LegacyLocalHistory): LegacyProjectionPlan {
+    /** 无论选择直接安装还是本机恢复，都以本次准入的账本切点核实字段作者。 */
+    internal suspend fun evidence(scope: LegacyInstallScope): LegacyFieldEvidence {
         val history = database.syncAuthLedgerDao().list(scope.space).map { SyncAuthWireCodec.decode(it.authObjectJson) }
-        val evidence = LegacyFieldEvidence(scope, authority, history)
+        return LegacyFieldEvidence(scope, authority, history)
+    }
+
+    /** 只保留删除见证和跨库所需的聊天字段，不将流式读取退化为内存整包。 */
+    internal suspend fun prepare(
+        scope: LegacyInstallScope, local: LegacyLocalHistory, evidence: LegacyFieldEvidence,
+    ): LegacyProjectionPlan {
         val operations = local.rows.associateBy { (op, _) ->
             SyncOperationDot(op.actorIncarnationId, op.replicationLaneId, op.sequence)
         }
-        val fields = LegacyFieldDecoder(scope)
+        val fields = LegacyFieldDecoder(scope.space, scope.now)
         val deletions = linkedMapOf<String, List<SyncTombstoneEntity>>()
         val entities = mutableListOf<SyncGenesisProjectionEntity>()
         val identities = LegacyInstallIdentities(database, scope)

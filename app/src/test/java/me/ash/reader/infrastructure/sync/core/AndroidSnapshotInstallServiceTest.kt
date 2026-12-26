@@ -194,7 +194,7 @@ class AndroidSnapshotInstallServiceTest {
                             entitySyncId = "group-sync-1",
                             fieldId = "name",
                             valueJson = "\"Tech\"",
-                            versionToken = SyncVersionToken.genesis(baselineId, lane.wireName, "group-sync-1", "name"),
+                            versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis(baselineId, lane.wireName), "group-sync-1", "name"),
                         ),
                     ),
                 )
@@ -923,7 +923,7 @@ class AndroidSnapshotInstallServiceTest {
         val f = DatabaseFixture(1, "space-1")
         val fields = """{"localAccountId":99,"syncSpaceId":"space-1","lifecycleState":"ACTIVE","deviceId":"remote","witnessId":null}"""
         val tokens = ReaderFieldPayload.parse(fields).mapValues { (field, _) ->
-            SyncVersionToken.genesis("desktop", "CORE_META", "space-1:core", field)
+            SyncVersionToken.genesis(SyncVersionToken.Genesis("desktop", "CORE_META"), "space-1:core", field)
         }
         val (bundle, shards) = adjusted { row ->
             when (row.replicationLaneId) {
@@ -1023,7 +1023,7 @@ class AndroidSnapshotInstallServiceTest {
             GenesisFieldVersionSnapshot(
                 entityType = "feed", entitySyncId = id, entityGeneration = 0, fieldId = "name",
                 valueJson = json.encodeToString(if (position == 0) "winner" else "loser"),
-                versionToken = SyncVersionToken.genesis(if (position == 0) "z" else "a", "LIBRARY", id, "name"),
+                versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis(if (position == 0) "z" else "a", "LIBRARY"), id, "name"),
             )
         }
         val (bundle, shards) = adjusted { row ->
@@ -1167,7 +1167,7 @@ class AndroidSnapshotInstallServiceTest {
     /** 同一同步键可出现在不同业务类型中，旧式 type:id 必须保留冒号前的类型。 */
     @Test fun legacyFieldMapKeepsExplicitType(): Unit = runBlocking {
         val f = DatabaseFixture(1, "space-1")
-        val token = SyncVersionToken.genesis("legacy", "LIBRARY", "group-sync-1", "name")
+        val token = SyncVersionToken.genesis(SyncVersionToken.Genesis("legacy", "LIBRARY"), "group-sync-1", "name")
         val (bundle, shards) = adjusted { row ->
             if (row.replicationLaneId != "LIBRARY") return@adjusted row
             val state = json.decodeFromString<GenesisLibraryState>(row.entityStateJson)
@@ -1231,7 +1231,7 @@ class AndroidSnapshotInstallServiceTest {
         val versions = fields.map { field ->
             GenesisFieldVersionSnapshot(
                 entityType = "article", entitySyncId = "a", entityGeneration = 0L, fieldId = field, valueJson = "null",
-                versionToken = SyncVersionToken.genesis("desktop", "ARTICLE_STATE", "a", field),
+                versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("desktop", "ARTICLE_STATE"), "a", field),
             )
         }
         val (bundle, shards) = adjusted { row ->
@@ -1399,7 +1399,7 @@ class AndroidSnapshotInstallServiceTest {
             GenesisFieldVersionSnapshot(
                 entityType = type.wireName, entitySyncId = syncId, entityGeneration = 0L,
                 fieldId = "preference", valueJson = value,
-                versionToken = SyncVersionToken.genesis(if (id == "feed-b") "z" else "a", "CONFIG", syncId, "preference"),
+                versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis(if (id == "feed-b") "z" else "a", "CONFIG"), syncId, "preference"),
             )
         }
         val entities = versions.joinToString(",") { row ->
@@ -1444,16 +1444,21 @@ class AndroidSnapshotInstallServiceTest {
         }
     }
 
+    /** 恢复胶囊包含本机 RSSHub 设置，与真实配置保存一样先建立同步身份。 */
+    private fun DatabaseFixture.seedSettingsIdentity() {
+        val type = SyncEntityType.RSSHUB_SETTINGS
+        insertedMappings += SyncIdentityMappingEntity(
+            syncSpaceId = syncSpaceId, entityType = type.wireName, localId = "rsshub-settings",
+            syncId = SyncCanonicalIdentity.configRuleSyncId(type, "rsshub-settings"), createdAt = 1, updatedAt = 1,
+        )
+    }
+
     /** 初次安装时本地 BUILT 的 Outbox 不再位于 pending 列表；签名和读取真实尾部必须共用业务锁。 */
     @Test fun firstInstallPreservesBuiltLocalOperationBeforeTakingTail(): Unit = runBlocking {
         val f = DatabaseFixture(1, "space-1")
         val keys = SyncDeviceSigningKeyStore()
         val signed = f.memberOperation(keys)
-        val type = SyncEntityType.RSSHUB_SETTINGS
-        f.insertedMappings += SyncIdentityMappingEntity(
-            syncSpaceId = "space-1", entityType = type.wireName, localId = "rsshub-settings",
-            syncId = SyncCanonicalIdentity.configRuleSyncId(type, "rsshub-settings"), createdAt = 1, updatedAt = 1,
-        )
+        f.seedSettingsIdentity()
         var current = signed.copy(authorSignature = null, buildStatus = "AWAITING_SIGNATURE")
         `when`(f.syncOperationDao.listRecoveryWithState(f.syncSpaceId)).thenAnswer {
             assertTrue(f.database.syncProjectionMutex.isLocked)
@@ -1539,6 +1544,61 @@ class AndroidSnapshotInstallServiceTest {
         `when`(f.syncOperationDao.firstRejectedForSnapshot(f.syncSpaceId)).thenReturn(emptyList())
         installer.install(target, bundle, shards)
         verify(f.syncInboxDao).markApplied(op.operationId, target.now)
+    }
+
+    /** 应用范围不含文章时，AUTH 不能夹带业务实体或借账本字段建立寄存器。 */
+    @Test fun authOnlyAcceptsAnIsolatedLedger(): Unit = runBlocking {
+        val f = DatabaseFixture(1, "space-1")
+        val installer = f.createInstaller().also { it.transactionRunner = { work -> work() } }
+        val target = SnapshotInstallTarget(1, selectedLanes = setOf("AUTH", "CORE_META"))
+        val article = """{"entityType":"article","entitySyncId":"x","generation":0,"fields":{"title":"hidden"}}"""
+        val token = SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline-1", "AUTH"), "space-1:auth", "objects")
+        for (mixed in listOf(true, false)) {
+            val (bundle, shards) = adjusted { row ->
+                if (row.replicationLaneId != "AUTH") return@adjusted row
+                if (mixed) row.copy(entityStateJson = row.entityStateJson.removeSuffix("]}") + ",$article]}")
+                else row.copy(fieldVersionStateJson = json.encodeToString(mapOf("auth_ledger:space-1:auth" to mapOf("objects" to token))))
+            }
+            val failure = runCatching { installer.install(target, bundle, shards) }.exceptionOrNull()
+            assertTrue(failure.toString(), failure is SnapshotCorruptedError)
+            assertTrue(f.insertedRecoveryCapsules.isEmpty() && f.insertedFieldVersions.isEmpty())
+        }
+    }
+
+    /** 触发反向发布时，旧表的时钟必须来自已核验原操作，不能在转成显式候选时丢失。 */
+    @Test fun recoveryConvertsVerifiedTokenTableToCompleteHistory(): Unit = runBlocking {
+        val f = DatabaseFixture(1, "space-1")
+        f.seedSettingsIdentity()
+        val keys = SyncDeviceSigningKeyStore()
+        val op = f.memberOperation(keys)
+        f.appendAuth(SyncAuthWireCodec.sign(authRoot(f.syncSpaceId).copy(
+            authSequence = 2L, objectType = SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT,
+            payloadJson = """{"acceptedPrefixByActorLane":{"LIBRARY":{"actor-1":2}}}""",
+        ), keys))
+        f.pending(listOf(op))
+        val token = SyncVersionToken.operation(op.actorIncarnationId, op.replicationLaneId, op.sequence)
+        val (bundle, shards) = adjusted { row ->
+            if (row.replicationLaneId != "LIBRARY") return@adjusted row
+            row.copy(entityStateJson = row.entityStateJson.replace("Tech", "new"),
+                fieldVersionStateJson = json.encodeToString(mapOf("group:group-sync-1" to mapOf("name" to token))))
+        }
+        val frontier = SyncCoverageEntity(f.syncSpaceId, "LIBRARY", "actor-1", stableGcPrefix = 11L, updatedAt = 3L)
+        `when`(f.syncInboxDao.listCoverage(f.syncSpaceId)).thenReturn(listOf(frontier))
+        val installer = f.createInstaller(keys).also { it.transactionRunner = { work -> work() } }
+        val target = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(bundle, shards), keys)
+        val failure = runCatching {
+            installer.installWire(SnapshotInstallTarget(1), target, SyncPeerKey(keys.publicKeySpkiBase64("device-1")))
+        }.exceptionOrNull()
+        assertTrue(failure.toString(), failure is SyncLocalRecoverySnapshotRequiredException)
+        val verified = (failure as SyncLocalRecoverySnapshotRequiredException).verified
+        val (origin, rows) = createValidBundleAndShards()
+        val local = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(origin, rows), keys)
+        val scope = SyncSnapshotRecoveryMergeEngine.Selection(setOf("LIBRARY"), 4321L, verified)
+        val merged = SyncSnapshotRecoveryMergeEngine.merge(local, target, scope).shards.single()
+        val candidates = json.decodeFromString<List<GenesisFieldVersionSnapshot>>(merged.fieldVersionStateJson)
+        val stored = candidates.single { it.versionToken == token }
+        assertEquals(op.logicalClock, stored.logicalClock)
+        assertEquals(op.causalContextJson, stored.causalContextJson)
     }
 
     /** 令牌表只带字段值和 Dot；列表中伪造的时钟不能因同值被原始操作覆盖。 */
@@ -1665,11 +1725,11 @@ class AndroidSnapshotInstallServiceTest {
         val id = "feed-sync-1"
         val group = GenesisFieldVersionSnapshot(
             entityType = "feed", entitySyncId = id, fieldId = "groupSyncId", valueJson = json.encodeToString("group-sync-1"),
-            versionToken = SyncVersionToken.genesis("a", "LIBRARY", id, "groupSyncId"),
+            versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("a", "LIBRARY"), id, "groupSyncId"),
         )
         val generation = group.copy(fieldId = "groupGeneration", valueJson = "1",
-            versionToken = SyncVersionToken.genesis("a", "LIBRARY", id, "groupGeneration"))
-        val orphan = generation.copy(valueJson = "8", versionToken = SyncVersionToken.genesis("z", "LIBRARY", id, "groupGeneration"))
+            versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("a", "LIBRARY"), id, "groupGeneration"))
+        val orphan = generation.copy(valueJson = "8", versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("z", "LIBRARY"), id, "groupGeneration"))
         val feed = GenesisFieldVersionSnapshot(
             entityType = "article", entitySyncId = "article-sync-1", fieldId = "feedSyncId", valueJson = json.encodeToString(id),
             versionToken = SyncVersionToken.operation("actor-1", "ARTICLE_STATE", 2),

@@ -62,7 +62,7 @@ internal class SyncLegacyBaselineRecovery(
             // 仅在安装尚未开始时反向发布，签名和当前作者授权均需在发布前重新确认。
             val original = input.installer.recoveryTarget(stream)
             input.admission.requireAllowed(SyncSnapshotWireCodec.toInternalBundle(original), lanes)
-            publication.recover(lanes, original)
+            publication.recover(lanes, original, failure.verified)
             null
         }
     }
@@ -88,7 +88,7 @@ internal class SyncLegacyBaselineRecovery(
         } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
             // 旧协议只发布本地恢复视图，未发生本机安装，不产生待激活 ID。
             input.admission.requireAllowed(SyncSnapshotWireCodec.toInternalBundle(snapshot), lanes)
-            publication.recover(lanes, snapshot)
+            publication.recover(lanes, snapshot, failure.verified)
             return null
         } catch (failure: Exception) {
             // 普通安装失败不得退化为成功结果。

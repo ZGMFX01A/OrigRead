@@ -160,7 +160,7 @@ class SyncSnapshotReceivedIndexDeviceTest {
             put("entityGeneration", 1)
             put("fieldId", "name")
             put("valueJson", JsonPrimitive("组$index").toString())
-            put("versionToken", SyncVersionToken.genesis(genesisBaselineId = bundle, replicationLaneId = lane,
+            put("versionToken", SyncVersionToken.genesis(SyncVersionToken.Genesis(bundle, lane),
                 entitySyncId = index.toString(), fieldId = "name"))
         }
         return SyncSnapshotRecord("FIELD_VERSION", SyncSnapshotRecordCodec.key("FIELD_VERSION", value), value)

@@ -55,7 +55,7 @@ class SyncPagedGenesisPublication @Inject constructor(
                 if (type == "article" && field == "fullContentHash" && value == JsonNull) return@mapNotNull null
                 val register = if (type == "article" && field == "fullContentHash") SYNC_ARTICLE_FULL_CONTENT_FIELD else field
                 GenesisFieldVersionSnapshot(entitySyncId = id, fieldId = register, valueJson = value.toString(),
-                    versionToken = SyncVersionToken.genesis(manifest.genesisBaselineId, lane.wireName, id, register),
+                    versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis(manifest.genesisBaselineId, lane.wireName), id, register),
                     entityType = type, entityGeneration = generation)
             }
             join.capture(SyncSpaceJoinBaselineCapture.JoinBaselineLane(context = context, lane = lane,

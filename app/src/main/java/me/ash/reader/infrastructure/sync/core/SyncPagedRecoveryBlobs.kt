@@ -81,10 +81,14 @@ class SyncPagedRecoveryBlobs @Inject constructor(private val store: SyncPagedSna
 }
 
 /** 快照附带 referenceCount 等索引元数据，沿用增量 Blob 的解码规则；原签名载荷不被重写。 */
-internal fun recoveryBlobHashes(fields: JsonObject): Set<String> {
-    val refs = fields["blobRefs"] ?: return emptySet()
+internal fun recoveryBlobHashes(fields: JsonObject): Set<String> =
+    recoveryBlobReferences(fields).mapTo(mutableSetOf()) { it.manifest.hash }
+
+/** 旧包和分页恢复共用引用数组的严格解码，区分同一内容的不同引用目的。 */
+internal fun recoveryBlobReferences(fields: JsonObject): List<SyncPayloadBlobRefWire> {
+    val refs = fields["blobRefs"] ?: return emptyList()
     check(refs is JsonArray) { "SNAPSHOT_CORRUPTED: recovery Blob references are not an array" }
     // 只解码引用数组，不为提取 hash 再序列化/解析整份 AI 正文。
     val payload = JsonObject(mapOf("blobRefs" to refs))
-    return SyncBlobPayloadCodec.references(payload.toString()).map { it.manifest.hash }.toSet()
+    return SyncBlobPayloadCodec.references(payload.toString())
 }

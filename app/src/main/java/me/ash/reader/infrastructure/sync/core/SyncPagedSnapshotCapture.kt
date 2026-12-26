@@ -117,7 +117,7 @@ class SyncPagedSnapshotCapture @Inject constructor(
         return existing ?: buildJsonObject {
             put("entityType", entity.entityType); put("entitySyncId", entity.entitySyncId)
             put("entityGeneration", entity.generation); put("fieldId", field.id); put("valueJson", field.canonical)
-            put("versionToken", SyncVersionToken.genesis(input.context.cut.genesisBaselineId, input.lane, entity.entitySyncId, field.id))
+            put("versionToken", SyncVersionToken.genesis(SyncVersionToken.Genesis(input.context.cut.genesisBaselineId, input.lane), entity.entitySyncId, field.id))
             put("causalContextJson", JsonNull); put("logicalClock", JsonNull)
         }
     }

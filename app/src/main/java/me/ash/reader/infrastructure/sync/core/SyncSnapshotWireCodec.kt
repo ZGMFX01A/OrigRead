@@ -35,9 +35,16 @@ object SyncSnapshotWireCodec {
         val descriptors = shards.map { SyncSnapshotShardDescriptorRow(it.replicationLaneId, it.frontierByActorJson, it.shardHash) }
         val manifest = projectManifest(bundle, descriptors, lanes)
         val payload = shards.filter { lanes == null || it.replicationLaneId in lanes }.map(::toWireShard)
+        return signWire(manifest, payload, keyStore)
+    }
+
+    /** DAO 定向读取和内存整包共用同一签名材料，清单必须已经完成原始范围校验。 */
+    internal fun signWire(
+        manifest: SyncSnapshotStreamManifestWire, payload: List<SyncSnapshotShardWire>, keyStore: SyncDeviceSigningKeyStore,
+    ): SyncSnapshotBundleWire {
         val unsigned = fromStreamManifest(manifest, payload)
         return unsigned.copy(authorSignature = keyStore.signBase64(
-            bundle.createdByDeviceId, signingMaterial(unsigned).toByteArray(Charsets.UTF_8),
+            requireNotNull(manifest.authorDeviceId), signingMaterial(unsigned).toByteArray(Charsets.UTF_8),
         ))
     }
 

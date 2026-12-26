@@ -21,18 +21,64 @@ internal class LegacySnapshotFields(
 
     private val current = versions.associateBy(::key)
     private val prior = candidates.groupBy(::key)
+    val space get() = cut.syncSpaceId
 
+    /** 历史与当前寄存器共用完整的类型、同步身份、代次和字段键。 */
     private fun key(value: SyncFieldVersionEntity) =
         Key(Identity(value.entityType, value.entitySyncId, value.entityGeneration), value.fieldId)
 
+    /** 只读成员自己的证据。旧库没有胜者行时从同代历史裁决，不用共享业务值代签。 */
+    fun owned(owner: ReaderEntityKey, field: String): GenesisFieldVersionSnapshot? {
+        val key = Key(Identity(owner.type, owner.id, owner.generation), field)
+        val history = prior[key].orEmpty()
+        val register = current[key]
+        val version = if (register == null) {
+            if (history.isEmpty()) return null
+            legacyFieldWinner(history)
+        } else history.firstOrNull { it.versionToken == register.versionToken } ?: register
+        check(SyncVersionToken.source(version.versionToken) == SyncVersionSource.GENESIS ||
+            version.causalContextJson != null && version.logicalClock != null) {
+            "REBASE_UNSAFE: incomplete alias field evidence ${owner.type}/$field"
+        }
+        return candidate(version)
+    }
+
+    /** 只给真实的无版本旧值签发 Genesis；已有来源必须保留原身份的令牌与因果信息。 */
+    fun predecessor(owner: ReaderEntityKey, field: String, baseline: ReaderRollbackBaseline): GenesisFieldVersionSnapshot {
+        val key = Key(Identity(owner.type, owner.id, owner.generation), field)
+        val original = baseline.token
+        if (original != null) {
+            // 同代候选已批量读取，V2 的旧值可能被另一成员污染，精确 token 的原始证据优先。
+            prior[key]?.firstOrNull { it.versionToken == original }?.let { return candidate(it) }
+            check(SyncVersionToken.source(original) == SyncVersionSource.GENESIS) {
+                "REBASE_UNSAFE: missing rollback operation evidence ${owner.type}/$field"
+            }
+        }
+        val token = original ?: SyncVersionToken.genesis(
+            SyncVersionToken.Genesis(cut.genesisBaselineId, SyncSnapshotRecordLane.entityLane(owner.type)), owner.id, field,
+        )
+        return GenesisFieldVersionSnapshot(
+            entityType = owner.type, entitySyncId = owner.id, entityGeneration = owner.generation,
+            fieldId = field, valueJson = SyncOperationCanonicalizer.canonicalJson(baseline.valueJson), versionToken = token,
+        )
+    }
+
     /** 按同一实体代次、字段及 token 归并。先写历史事实，已保留的原始签名不得由当前投影替代。 */
-    fun encode(winners: List<GenesisFieldVersionSnapshot>): String {
+    fun encode(
+        winners: List<GenesisFieldVersionSnapshot>,
+        predecessors: Map<SyncFieldStateRows.Candidates, GenesisFieldVersionSnapshot> = emptyMap(),
+    ): String {
         val result = buildList {
             for (winner in winners) {
                 val identity = Identity(requireNotNull(winner.entityType), winner.entitySyncId, requireNotNull(winner.entityGeneration))
                 val history = prior[Key(identity, winner.fieldId)].orEmpty()
                 for (entry in history) add(candidate(entry))
                 if (history.none { it.versionToken == winner.versionToken }) add(winner)
+                // 临时操作的未签旧值只作为候选，不能进入入组操作使用的 winners。
+                if (predecessors.isEmpty()) continue
+                val owner = ReaderEntityKey(space, identity.type, identity.id, identity.generation)
+                val older = predecessors[owner.candidates(winner.fieldId)] ?: continue
+                if (older.versionToken != winner.versionToken && history.none { it.versionToken == older.versionToken }) add(older)
             }
         }
         // 同一 token 的历史值优先于当前投影，必须按最终入包的原始候选检查。
@@ -42,12 +88,26 @@ internal class LegacySnapshotFields(
         return legacyJson.encodeToString(result.sortedWith(ORDER))
     }
 
-    /** 旧库可能同时留有多个正文引用。无寄存器时只能采用唯一引用，不能按哈希排序猜胜者。 */
+    /** 直接身份沿用原有正文寄存器，保持非别名文章的编码不变。 */
     fun body(owner: SyncIdentityMappingEntity, hashes: List<String>): String? {
         val entity = Identity(owner.entityType, owner.syncId, owner.generation)
         val version = current[Key(entity, SYNC_ARTICLE_FULL_CONTENT_FIELD)]
-        if (version == null) return if (hashes.isEmpty()) null else hashes.single()
-        val value = legacyJson.parseToJsonElement(version.valueJson)
+        return registeredHash(version?.valueJson, hashes)
+    }
+
+    /** 无行成员优先保留自己已签的 Dot；只有旧库唯一引用、没有版本时才为该成员签发 Genesis。 */
+    fun aliasBody(owner: ReaderEntityKey, hashes: List<String>): GenesisFieldVersionSnapshot? {
+        val version = owned(owner, SYNC_ARTICLE_FULL_CONTENT_FIELD)
+        val hash = registeredHash(version?.valueJson, hashes)
+        if (version != null || hash == null) return version
+        val key = Key(Identity(owner.type, owner.id, owner.generation), SYNC_ARTICLE_FULL_CONTENT_FIELD)
+        return field(key, SyncReplicationLane.ARTICLE_STATE.wireName, JsonPrimitive(hash))
+    }
+
+    /** 旧库可能同时留有多个正文引用。无寄存器时只能采用唯一引用，不能按哈希排序猜胜者。 */
+    private fun registeredHash(raw: String?, hashes: List<String>): String? {
+        if (raw == null) return if (hashes.isEmpty()) null else hashes.single()
+        val value = legacyJson.parseToJsonElement(raw)
         if (value == JsonNull) return null
         val hash = value.jsonPrimitive.content
         check(hash in hashes) { "REBASE_UNSAFE: Article winner has no matching owner reference" }
@@ -71,7 +131,7 @@ internal class LegacySnapshotFields(
                 (it.causalContextJson != null && it.logicalClock != null)
         }
         val token = entry?.versionToken ?: SyncVersionToken.genesis(
-            genesisBaselineId = cut.genesisBaselineId, replicationLaneId = lane,
+            SyncVersionToken.Genesis(cut.genesisBaselineId, lane),
             entitySyncId = key.entity.id, fieldId = key.field,
         )
         return GenesisFieldVersionSnapshot(
@@ -92,11 +152,11 @@ internal class LegacySnapshotFields(
     fun library(value: GenesisLibraryState, mappings: LegacyMappings): List<GenesisFieldVersionSnapshot> = buildList {
         for (group in value.groups) {
             val entity = Identity("group", group.syncId, mappings.generation("group", group.syncId))
-            add(field(Key(entity, "name"), "LIBRARY", JsonPrimitive(group.name)))
+            addReader(entity, mappings) { mapOf("name" to JsonPrimitive(group.name)) }
         }
         for (feed in value.feeds) {
             val entity = Identity("feed", feed.syncId, mappings.generation("feed", feed.syncId))
-            for ((name, data) in feedFields(feed)) add(field(Key(entity, name), "LIBRARY", data))
+            addReader(entity, mappings) { feedFields(feed) }
         }
     }
 
@@ -104,7 +164,24 @@ internal class LegacySnapshotFields(
     fun articles(value: GenesisArticleState, mappings: LegacyMappings): List<GenesisFieldVersionSnapshot> = buildList {
         for (article in value.articles) {
             val entity = Identity("article", article.syncId, mappings.generation("article", article.syncId))
-            for ((name, data) in articleFields(article)) add(field(Key(entity, name), "ARTICLE_STATE", data))
+            addReader(entity, mappings) { articleFields(article) }
+        }
+    }
+
+    /** 强类型旧实体的必填显示列不等同于字段证据。无行成员只输出自身版本，直接成员再补自身未受影响的字段。 */
+    private inline fun MutableList<GenesisFieldVersionSnapshot>.addReader(
+        entity: Identity,
+        mappings: LegacyMappings,
+        values: () -> Map<String, JsonElement>,
+    ) {
+        val alias = mappings.members[entity.type to entity.id]
+        if (alias != null) {
+            addAll(alias.versions)
+            if (alias.physicalId != entity.id) return
+        }
+        val lane = SyncSnapshotRecordLane.entityLane(entity.type)
+        for ((name, data) in values()) {
+            if (alias == null || name !in alias.affected) add(field(Key(entity, name), lane, data))
         }
     }
 

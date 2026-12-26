@@ -13,7 +13,14 @@ class SnapshotDependencyMissingError(message: String) : IllegalStateException(me
 
 class SyncRebaseUnsafeException(message: String) : IllegalStateException(message)
 
-class SyncLocalRecoverySnapshotRequiredException(message: String) : IllegalStateException(message)
+/** 只有新安装预检允许转入本机恢复；证据仅用于同一份原始目标，不能重签或改写原包。 */
+class SyncLocalRecoverySnapshotRequiredException internal constructor(
+    message: String?,
+    internal val verified: VerifiedRecoveryFields,
+    cause: Throwable?,
+) : IllegalStateException(message, cause) {
+    constructor(message: String) : this(message, VerifiedRecoveryFields(), null)
+}
 
 data class AndroidSnapshotInstallResult(
     val snapshotBundleId: String,
@@ -119,19 +126,22 @@ class AndroidSnapshotInstallService @Inject constructor(
     private suspend fun begin(scope: LegacyInstallScope): Installation {
         val attempt = started(scope)
         SyncSnapshotInstallJournal.requireAdmission(scope.bundle, scope.lanes)
+        val evidence = if (attempt?.reason == "SNAPSHOT_BASELINE_READY") null else projections.evidence(scope)
         try {
             // 已构建的 Outbox 不再是 PENDING，但对应日志可能仍待签名。与重入相同，保全必须早于读取尾部。
             if (attempt == null) capture.preserve(scope.space, LOCAL_CAPTURE_BATCH, scope.now)
             val local = LegacyLocalHistory(
                 database.syncOperationDao().listRecoveryWithState(scope.space), projections.pending(scope.space),
             )
-            val plan = if (attempt?.reason == "SNAPSHOT_BASELINE_READY") null else projections.prepare(scope, local)
+            val plan = evidence?.let { projections.prepare(scope, local, it) }
             val tail = rebase.prepare(scope, attempt, local)
             if (attempt == null) stage(scope, tail.previous)
             return Installation(scope, tail, plan)
         } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
             // 只有全新安装的预检失败才允许反向发布。
-            if (attempt == null && SyncSnapshotInstallJournal.readStarted(database, scope.space) == null) throw failure
+            if (attempt == null && SyncSnapshotInstallJournal.readStarted(database, scope.space) == null) {
+                throw SyncLocalRecoverySnapshotRequiredException(failure.message, checkNotNull(evidence).recoveredFields(), failure)
+            }
             throw unfinished(failure)
         }
     }

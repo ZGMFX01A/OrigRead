@@ -719,7 +719,7 @@ class AndroidSyncBusinessApplierTest {
 
     /** 每个别名都保有自己的 Genesis 版本，值可以不同。 */
     private fun genesis(id: String, value: Boolean) = SyncFieldVersionEntity(
-        "space", "article", id, "isStarred", 0L, SyncVersionToken.genesis("baseline", "ARTICLE_STATE", id, "isStarred"),
+        "space", "article", id, "isStarred", 0L, SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline", "ARTICLE_STATE"), id, "isStarred"),
         sourceOperationId = null, valueJson = value.toString(), updatedAt = 1L,
     )
 
@@ -942,7 +942,7 @@ class AndroidSyncBusinessApplierTest {
                 .thenReturn(listOf(b))
             val field = SYNC_ARTICLE_FULL_CONTENT_FIELD
             candidates += genesis(a.ownerEntitySyncId, false).copy(fieldId = field, valueJson = JsonPrimitive(a.hash).toString(),
-                versionToken = SyncVersionToken.genesis("baseline", "ARTICLE_STATE", a.ownerEntitySyncId, field))
+                versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline", "ARTICLE_STATE"), a.ownerEntitySyncId, field))
             val cut = AliasCut("""{"fullContentHash":"${b.hash}"}""")
             val records = captureAliases(database, fieldRowsFixture(database), cut)
             val owners = records.filter { it.kind == "ENTITY" }.associateBy { it.value.getValue("entitySyncId").jsonPrimitive.content }

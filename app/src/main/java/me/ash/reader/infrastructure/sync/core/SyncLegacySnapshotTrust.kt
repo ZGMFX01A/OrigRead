@@ -201,7 +201,7 @@ class SyncLegacySnapshotTrust @Inject constructor(
         val ledgerEntity =
             root["entities"]?.jsonArray
                 ?.map { it.jsonObject }
-                ?.singleOrNull { it["entityType"]?.jsonPrimitive?.content == "auth_ledger" }
+                ?.singleOrNull()?.takeIf { it["entityType"]?.jsonPrimitive?.content == "auth_ledger" }
                 ?: throw SnapshotCorruptedError("AUTH Snapshot must contain exactly one auth_ledger entity")
         val objects =
             ledgerEntity["fields"]?.jsonObject

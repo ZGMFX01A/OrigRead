@@ -22,17 +22,9 @@ class SyncFieldStateRows @Inject constructor(database: AndroidDatabase, private 
     fun findPaired(input: Candidates, winnerToken: String): SyncFieldVersionEntity? {
         for (record in candidates(input)) {
             val token = record.value.getValue("versionToken").jsonPrimitive.content
-            if (sameOrigin(token, winnerToken)) return version(record.value)
+            if (SyncVersionToken.sameOrigin(token, winnerToken)) return version(record.value)
         }
         return null
-    }
-
-    /** Genesis 的同基线/域/实体字段属于一个关系版本；Operation 必须使用同一个 dot。 */
-    private fun sameOrigin(left: String, right: String): Boolean {
-        if (left == right) return true
-        if (!left.startsWith("GENESIS_V1|") || !right.startsWith("GENESIS_V1|")) return false
-        val l = left.split('|'); val r = right.split('|')
-        return l.size == GENESIS_TOKEN_PARTS && r.size == GENESIS_TOKEN_PARTS && l.take(ORIGIN_PARTS) == r.take(ORIGIN_PARTS)
     }
 
     /** 旧基线只能由同身份、同代次、同字段和同一 token 的真实候选纠正，不能用组件胜者替代。 */
@@ -127,9 +119,6 @@ class SyncFieldStateRows @Inject constructor(database: AndroidDatabase, private 
     private fun optionalText(row: JsonObject, field: String): String? = row[field]?.takeUnless { it == JsonNull }?.jsonPrimitive?.content
 
     companion object {
-        /** Genesis 原始 token 编码的字段数与关系来源前缀长度。 */
-        private const val GENESIS_TOKEN_PARTS = 6
-        private const val ORIGIN_PARTS = 4
         /** Genesis 没有原始操作时钟。 */
         private const val GENESIS_CLOCK = 0L
         /** 旧寄存器缺失的因果证据，不读取签名载荷。 */

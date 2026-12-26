@@ -12,11 +12,10 @@ class LegacySnapshotExport @Inject constructor(
 
     /** 整包仅为不支持分片传输的端点和旧合并器加载完整实体。 */
     suspend fun wire(id: String, lanes: Set<String>): SyncSnapshotBundleWire {
-        val source = SyncSnapshotWireCodec.Export(bundle(id), dao.listShards(id), lanes)
-        for (row in source.shards) {
-            if (row.replicationLaneId in lanes) LegacyConfigExport.checkShard(row)
-        }
-        return SyncSnapshotWireCodec.toWire(source, keys)
+        val view = SyncSnapshotWireCodec.projectManifest(bundle(id), dao.listShardDescriptors(id), lanes)
+        // 完整目录用于派生范围 ID；只为协商域读入正文，避免加载已暂停的 AI 历史。
+        val payload = view.shardDescriptors.map { shard(id, it.replicationLaneId) }
+        return SyncSnapshotWireCodec.signWire(view, payload, keys)
     }
 
     /** 附件预传仅需要两列索引，不能在正式推送前将每个大分片完整加载一次。 */

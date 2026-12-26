@@ -27,7 +27,7 @@ internal class SyncLegacyPublication(
     private class Delivery(val lanes: Set<String>, val authorize: suspend () -> Unit)
 
     /** 切点捕获和网络交换可能耗时很长，准入信息随原目标传到每个发布边界。 */
-    suspend fun recover(lanes: Set<String>, target: SyncSnapshotBundleWire?) {
+    suspend fun recover(lanes: Set<String>, target: SyncSnapshotBundleWire?, verified: VerifiedRecoveryFields = VerifiedRecoveryFields()) {
         val original = target?.let { SyncSnapshotWireCodec.toInternalBundle(it) }
         val delivery = Delivery(lanes) { output.admit(original, lanes) }
         delivery.authorize()
@@ -36,6 +36,7 @@ internal class SyncLegacyPublication(
         // 安装器明确要求恢复的目标可能含没有 Dot 的旧订阅，日志覆盖度不能证明已观察该基线。
         val source = if (target == null) cut.snapshotBundleId else sources.merge.persist(LegacyRecoveryMerge.Input(
             source = cut.snapshotBundleId, target = target, lanes = lanes, now = peer.now, authorize = delivery.authorize,
+            verified = verified,
         ))
         val preview = sources.export.manifest(source, lanes)
         if (coverage != null && !coverageDominates(preview.coverage, coverage)) {

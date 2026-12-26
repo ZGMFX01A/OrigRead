@@ -24,16 +24,16 @@ class LegacyGenesisBuilder @Inject constructor(
     suspend fun build(source: SyncGenesisExecution.Capture, now: Long): String {
         val cut = source.cut
         val fields = LegacySnapshotFields.capture(database, cut)
-        val mappings = reader.mappings(cut.syncSpaceId)
         val history = domains.history(cut, now)
-        val metadata = metadata(cut, mappings, history)
+        val facts = metadata(cut, history)
+        val mappings = reader.mappings(cut.syncSpaceId, facts, fields)
         val contents = contents(source, mappings, fields) + (SyncReplicationLane.AI_HISTORY to projection(
             SyncReplicationLane.AI_HISTORY, history, fields,
         ))
-        val writer = LegacyShardWriter(cut, metadata)
+        val writer = LegacyShardWriter(cut, LegacyShardMetadata(cut, mappings, facts))
         val shards = LEGACY_SNAPSHOT_LANES.map { lane ->
             val part = contents.getValue(lane)
-            val state = LegacyShardWriter.State(part.state, fields.encode(part.winners),
+            val state = LegacyShardWriter.State(part.state, fields.encode(part.winners, mappings.predecessors),
                 blobs.snapshotIndexes(cut.syncSpaceId, lane.wireName))
             writer.shard(lane, state)
         }
@@ -46,7 +46,7 @@ class LegacyGenesisBuilder @Inject constructor(
     }
 
     /** 读取与业务状态相同切点的别名和墓碑，保留边两端真实代次。 */
-    private suspend fun metadata(cut: SyncGenesisCut, ids: LegacyMappings, history: List<LegacyEntity>): LegacyShardMetadata {
+    private suspend fun metadata(cut: SyncGenesisCut, history: List<LegacyEntity>): LegacyShardMetadata.State {
         val edges = database.syncAliasDao().listEdges(cut.syncSpaceId).map { edge ->
             SyncAliasEdgePayloadV1(
                 targetEntityType = edge.entityType, leftSyncId = edge.leftSyncId, leftGeneration = edge.leftGeneration,
@@ -55,9 +55,8 @@ class LegacyGenesisBuilder @Inject constructor(
         }
         val deleted = database.syncInboxDao().listTombstones(cut.syncSpaceId)
         val previous = SyncGenesisObservations.read(database.syncGenesisDao(), cut.syncSpaceId) { pages }
-        val facts = LegacyShardMetadata.State(aliases = edges, tombstones = deleted, extensions = history,
+        return LegacyShardMetadata.State(aliases = edges, tombstones = deleted, extensions = history,
             observed = SyncGenesisObservations.including(previous, cut.genesisBaselineId))
-        return LegacyShardMetadata(cut, ids, facts)
     }
 
     /** V1 的 Reader 域使用强类型结构，配置、授权和扩展使用原协议各自的字段布局。 */

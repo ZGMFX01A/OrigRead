@@ -38,15 +38,33 @@ class SyncGenesisVersionCollisionException(message: String) : IllegalStateExcept
  * later carried by a wire merge engine without coupling the snapshot schema to Kotlin sealed classes.
  */
 object SyncVersionToken {
+    /** Genesis 的来源由版本、基线、域和实体四部分组成，整串还含字段和承诺。 */
+    private const val GENESIS_TOKEN_PARTS = 6
+    private const val ORIGIN_PARTS = 4
+    /** 快照和真实日志使用不同来源类型。 */
     private const val GENESIS_PREFIX = "GENESIS_V1"
     private const val OPERATION_PREFIX = "OPERATION_V1"
 
+    /** 同一关系的父 ID 和代次必须来自同一个 Dot，或同一基线的同一实体。 */
+    fun sameOrigin(left: String, right: String): Boolean {
+        if (left == right) return true
+        if (!left.startsWith("$GENESIS_PREFIX|") || !right.startsWith("$GENESIS_PREFIX|")) return false
+        val first = left.split('|')
+        val second = right.split('|')
+        return first.size == GENESIS_TOKEN_PARTS && second.size == GENESIS_TOKEN_PARTS &&
+            first.take(ORIGIN_PARTS) == second.take(ORIGIN_PARTS)
+    }
+
+    /** 不同域可以引用同一基线；二者共同确定该实体字段所属的固定视图。 */
+    data class Genesis(val id: String, val lane: String)
+
+    /** 按既有跨端顺序编码切点、域与真实字段身份。 */
     fun genesis(
-        genesisBaselineId: String,
-        replicationLaneId: String,
+        origin: Genesis,
         entitySyncId: String,
         fieldId: String,
     ): String {
+        val (genesisBaselineId, replicationLaneId) = origin
         require(genesisBaselineId.isNotBlank()) { "genesisBaselineId must not be blank" }
         require(replicationLaneId.isNotBlank()) { "replicationLaneId must not be blank" }
         require(entitySyncId.isNotBlank()) { "entitySyncId must not be blank" }
@@ -83,34 +101,25 @@ object SyncVersionToken {
         return SyncOperationDot(actor, lane, seq)
     }
 
-    /**
-     * 判断 candidateA 是否因果上严格先于 candidateB (A happens-before B)
-     */
+    /** 跨类型只有操作能观察快照；业务偏好不能代替真实先后关系。 */
     fun happensBefore(candidateA: SyncFieldCandidate, candidateB: SyncFieldCandidate): Boolean {
-        val sourceA = candidateA.source
-        val sourceB = candidateB.source
+        if (candidateB.source != SyncVersionSource.OPERATION) return false
+        if (candidateA.source == SyncVersionSource.GENESIS) return observed(candidateA.token, candidateB)
+        val first = parseOperationDot(candidateA.token) ?: return false
+        val second = parseOperationDot(candidateB.token) ?: return false
+        if (first.actorIncarnationId == second.actorIncarnationId &&
+            first.replicationLaneId == second.replicationLaneId && first.sequence < second.sequence) return true
+        return SyncCausalContextCodec.covers(candidateB.causalContextJson, first.replicationLaneId,
+            first.actorIncarnationId, first.sequence)
+    }
 
-        // An unobserved baseline is concurrent; operation precedence is a merge policy,
-        // not evidence that the operation observed a late-joining device's history.
-        if (sourceA == SyncVersionSource.GENESIS && sourceB == SyncVersionSource.OPERATION) {
-            val parts = candidateA.token.split('|')
-            if (parts.size != 6) return false
-            val observed = candidateB.causalContextJson?.let(SyncCausalContextCodec::decode)
-                ?.observedGenesisBaselinesByLane?.get(parts[2]).orEmpty()
-            return parts[1] in observed || parts[1] in candidateB.observedGenesisBaselines
-        }
-        if (sourceA == SyncVersionSource.OPERATION && sourceB == SyncVersionSource.GENESIS) return false
-
-        // 都是 OPERATION 时，比对 candidateB 的因果上下文是否覆盖了 candidateA 的 Dot
-        if (sourceA == SyncVersionSource.OPERATION && sourceB == SyncVersionSource.OPERATION) {
-            val dotA = parseOperationDot(candidateA.token) ?: return false
-            val dotB = parseOperationDot(candidateB.token) ?: return false
-            if (dotA.actorIncarnationId == dotB.actorIncarnationId && dotA.replicationLaneId == dotB.replicationLaneId && dotA.sequence < dotB.sequence) return true
-            if (SyncCausalContextCodec.covers(candidateB.causalContextJson, dotA.replicationLaneId, dotA.actorIncarnationId, dotA.sequence)) {
-                return true
-            }
-        }
-        return false
+    /** 早期无分域候选和正式逐域因果向量都保留原来的观察语义。 */
+    private fun observed(token: String, operation: SyncFieldCandidate): Boolean {
+        val parts = token.split('|')
+        if (parts.size != GENESIS_TOKEN_PARTS) return false
+        val known = operation.causalContextJson?.let(SyncCausalContextCodec::decode)
+            ?.observedGenesisBaselinesByLane?.get(parts[2]).orEmpty()
+        return parts[1] in known || parts[1] in operation.observedGenesisBaselines
     }
 
     private fun framed(vararg fields: String): String =
@@ -128,6 +137,13 @@ object SyncVersionToken {
 }
 
 object SyncVersionResolver {
+    /** 旧包、分页和恢复合并对同一字段使用一致的偏好。 */
+    internal fun policy(field: String) = when (field) {
+        "isUnread" -> SyncGenesisMergePolicy.READ_WINS
+        "isStarred" -> SyncGenesisMergePolicy.STARRED_WINS
+        else -> SyncGenesisMergePolicy.DETERMINISTIC
+    }
+
     /**
      * Resolve conflicting field versions using causal ordering, merge policy, and deterministic tie-breaking.
      */
@@ -153,11 +169,16 @@ object SyncVersionResolver {
             unique.none { other -> other !== candidate && SyncVersionToken.happensBefore(candidate, other) }
         }
 
+        return selectMaximal(causalMaximal, policy)
+    }
+
+    /** 并发极大值已由因果索引确定；只在全部来自初始快照时采用已读和收藏的业务偏好。 */
+    internal fun selectMaximal(causalMaximal: List<SyncFieldCandidate>, policy: SyncGenesisMergePolicy): SyncFieldCandidate {
+        require(causalMaximal.isNotEmpty()) { "SNAPSHOT_CORRUPTED: field has no causally maximal candidate" }
         if (causalMaximal.size == 1) {
             return causalMaximal.first()
         }
 
-        // 2. 并发候选之间执行业务偏好决胜
         val preferred = if (causalMaximal.all { it.source == SyncVersionSource.GENESIS })
             when (policy) {
                 SyncGenesisMergePolicy.READ_WINS -> causalMaximal.filter { it.valueJson == "false" }.maxByOrNull { it.token }

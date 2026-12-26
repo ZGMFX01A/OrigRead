@@ -36,7 +36,6 @@ class SyncLegacyReader @Inject constructor(
         val entities = LegacyReaderEntities(database, scope, identities)
         val registers = LegacySnapshotRegisters(database.syncInboxDao(), scope, plan.evidence)
         registers.restore(core)
-        registers.restore(auth)
         var count = 0
         if (library in scope.lanes) {
             val lane = load(scope, library)

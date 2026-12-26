@@ -8,7 +8,7 @@ class SyncVersionTokenTest {
     @Test
     fun lateGenesisIsConcurrentUnlessItsLaneBaselineWasObserved() {
         val genesis = SyncFieldCandidate("isStarred", "true",
-            SyncVersionToken.genesis("late", "ARTICLE_STATE", "article", "isStarred"), SyncVersionSource.GENESIS)
+            SyncVersionToken.genesis(SyncVersionToken.Genesis("late", "ARTICLE_STATE"), "article", "isStarred"), SyncVersionSource.GENESIS)
         val operation = SyncFieldCandidate("isStarred", "false",
             SyncVersionToken.operation("actor", "ARTICLE_STATE", 1), SyncVersionSource.OPERATION)
         assertEquals(false, SyncVersionToken.happensBefore(genesis, operation))
@@ -30,8 +30,8 @@ class SyncVersionTokenTest {
 
     @Test
     fun genesisTokenIsStableAndOperationSharesTheSameFieldSurface() {
-        val first = SyncVersionToken.genesis("baseline-a", "ARTICLE_STATE", "article-1", "isStarred")
-        val second = SyncVersionToken.genesis("baseline-a", "ARTICLE_STATE", "article-1", "isStarred")
+        val first = SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline-a", "ARTICLE_STATE"), "article-1", "isStarred")
+        val second = SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline-a", "ARTICLE_STATE"), "article-1", "isStarred")
         assertEquals(first, second)
         assertEquals(SyncVersionSource.GENESIS, SyncVersionToken.source(first))
         assertEquals(
@@ -40,9 +40,9 @@ class SyncVersionTokenTest {
         )
         assertEquals(
             "GENESIS_V1|baseline-a|ARTICLE_STATE|article-1|isStarred|9d29aea2342bcde6bb2fca175acfb7c15c0f2344b8cfdb89ca0c382066d9bcd0",
-            SyncVersionToken.genesis("baseline-a", "ARTICLE_STATE", "article-1", "isStarred"),
+            SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline-a", "ARTICLE_STATE"), "article-1", "isStarred"),
         )
-        assertNotEquals(first, SyncVersionToken.genesis("baseline-b", "ARTICLE_STATE", "article-1", "isStarred"))
+        assertNotEquals(first, SyncVersionToken.genesis(SyncVersionToken.Genesis("baseline-b", "ARTICLE_STATE"), "article-1", "isStarred"))
     }
 
     @Test

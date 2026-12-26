@@ -25,7 +25,7 @@ internal object SyncPagedFieldMetadata {
         if (token.startsWith("GENESIS_V1|")) {
             val parts = token.split('|')
             require(parts.size == GENESIS_TOKEN_PARTS && token == SyncVersionToken.genesis(
-                genesisBaselineId = parts[1], replicationLaneId = lane,
+                SyncVersionToken.Genesis(parts[1], lane),
                 entitySyncId = text(value.getValue("entitySyncId")), fieldId = text(value.getValue("fieldId")))) { invalid() }
             return
         }

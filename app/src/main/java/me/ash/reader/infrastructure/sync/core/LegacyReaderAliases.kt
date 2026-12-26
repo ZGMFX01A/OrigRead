@@ -56,7 +56,7 @@ internal class LegacyReaderAliases private constructor(
         }
 
         /** 旧包别名证据仅来自 CORE_META 因果元数据。 */
-        private fun decode(raw: String): List<SyncAliasEdgePayloadV1> {
+        internal fun decode(raw: String): List<SyncAliasEdgePayloadV1> {
             if (raw.isBlank() || raw == "{}") return emptyList()
             val json = legacySnapshotJson
             val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrElse {
@@ -100,12 +100,7 @@ internal class LegacyReaderValues(
 
     /** 预检已校验每个 Genesis 的域、实体及字段；同一来源还必须共享基线，操作则必须是同一个 Dot。 */
     private fun sameOrigin(left: SyncFieldVersionEntity, right: SyncFieldVersionEntity): Boolean {
-        if (ReaderEntityKey(left) != ReaderEntityKey(right)) return false
-        if (left.versionToken == right.versionToken) return true
-        if (SyncVersionToken.source(left.versionToken) != SyncVersionSource.GENESIS ||
-            SyncVersionToken.source(right.versionToken) != SyncVersionSource.GENESIS) return false
-        return left.versionToken.substringAfter('|').substringBefore('|') ==
-            right.versionToken.substringAfter('|').substringBefore('|')
+        return ReaderEntityKey(left) == ReaderEntityKey(right) && SyncVersionToken.sameOrigin(left.versionToken, right.versionToken)
     }
 
     /** 业务实体按稳定同步键顺序处理；共享行无版本的显示元数据不能由网络返回顺序决定。 */
@@ -145,13 +140,20 @@ internal class LegacyReaderValues(
     }
 
     /** 历史业务键与当前投影共用同一文章正文寄存器。 */
-    private fun productName(type: String, field: String): String = when (type to field) {
-        "article" to "feedId" -> "feedSyncId"
-        "article" to "url" -> "link"
-        "article" to "publishedAt" -> "date"
-        "article" to SYNC_ARTICLE_FULL_CONTENT_FIELD -> "fullContentHash"
-        "feed" to "title" -> "name"
-        "feed" to "groupId" -> "groupSyncId"
-        else -> field
+    private fun productName(type: String, field: String): String = when (val key = legacyEntityField(type, field)) {
+        "url" -> if (type == "article") "link" else key
+        "publishedAt" -> if (type == "article") "date" else key
+        else -> key
     }
+}
+
+/** 旧键只用于解析候选归属，原有版本令牌及其字段名不能改写。 */
+internal fun legacyEntityField(type: String, field: String): String = when (type to field) {
+    "article" to "feedId" -> "feedSyncId"
+    "article" to "link" -> "url"
+    "article" to "date" -> "publishedAt"
+    "article" to SYNC_ARTICLE_FULL_CONTENT_FIELD -> "fullContentHash"
+    "feed" to "title" -> "name"
+    "feed" to "groupId" -> "groupSyncId"
+    else -> field
 }

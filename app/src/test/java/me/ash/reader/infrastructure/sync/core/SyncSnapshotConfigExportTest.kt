@@ -19,7 +19,7 @@ class SyncSnapshotConfigExportTest {
     private val winner = GenesisFieldVersionSnapshot(
         entityType = "feed", entitySyncId = "feed-1", entityGeneration = 0,
         fieldId = "url", valueJson = JsonPrimitive(clean).toString(),
-        versionToken = SyncVersionToken.genesis("new", "LIBRARY", "feed-1", "url"),
+        versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("new", "LIBRARY"), "feed-1", "url"),
     )
 
     /** 订阅已更换地址，历史败者与同 token 的原始值都不能随新地址导出。 */
@@ -28,7 +28,7 @@ class SyncSnapshotConfigExportTest {
         val history = SyncFieldVersionEntity(
             syncSpaceId = cut.syncSpaceId, entityType = "feed", entitySyncId = winner.entitySyncId,
             entityGeneration = 0, fieldId = winner.fieldId, valueJson = JsonPrimitive(blocked).toString(),
-            versionToken = SyncVersionToken.genesis("old", "LIBRARY", "feed-1", "url"), updatedAt = 1,
+            versionToken = SyncVersionToken.genesis(SyncVersionToken.Genesis("old", "LIBRARY"), "feed-1", "url"), updatedAt = 1,
         )
         val fields = LegacySnapshotFields(cut, emptyList(), listOf(history))
         rejected { fields.encode(listOf(winner)) }

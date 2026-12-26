@@ -16,7 +16,7 @@ internal class LegacySnapshotRegisters(
 ) {
     /** 先按原始身份裁决，持久化每个成员的独立候选；共享物理行的跨身份裁决在写产品行时完成。 */
     suspend fun restore(lane: LegacySnapshotLane): List<SyncFieldVersionEntity> {
-        val versions = LegacyFieldDecoder(scope).decode(lane)
+        val versions = LegacyFieldDecoder(scope.space, scope.now).decode(lane)
         if (versions.isEmpty()) return emptyList()
         val candidates = versions.map { evidence.attach(it) }
         val registers = candidates.groupBy { ReaderEntityKey(it) to it.fieldId }
@@ -28,10 +28,14 @@ internal class LegacySnapshotRegisters(
 }
 
 /** 字段必须属于签名分片中的真实逻辑实体，不能以本机恰好存在同名映射代替。 */
-internal class LegacyFieldDecoder(private val scope: LegacyInstallScope) {
+internal class LegacyFieldDecoder(private val space: String, private val now: Long) {
     /** Desktop CORE_META 是作者端的捕获见证，只校验字段，不为本机身份创建业务寄存器。 */
     fun decode(lane: LegacySnapshotLane): List<SyncFieldVersionEntity> {
         val raw = lane.shard.fieldVersionStateJson
+        if (lane.lane == "AUTH") {
+            requireLedgerOnly(lane, raw)
+            return emptyList()
+        }
         if (raw.isBlank() || raw == "[]") return emptyList()
         val rows = LegacyFieldValues(lane).decode(raw)
         val types = typesById(lane)
@@ -50,13 +54,23 @@ internal class LegacyFieldDecoder(private val scope: LegacyInstallScope) {
         return emptyList()
     }
 
+    /** AUTH 仅携带账本对象，不是业务寄存器来源。预检阶段就要阻止越过暂停域。 */
+    private fun requireLedgerOnly(lane: LegacySnapshotLane, raw: String) {
+        if (lane.entities.singleOrNull()?.stringValue("entityType") != "auth_ledger") {
+            throw SnapshotCorruptedError("AUTH Snapshot must contain exactly one auth_ledger entity")
+        }
+        if (raw.isNotBlank() && LegacyFieldValues(lane).decode(raw).isNotEmpty()) {
+            throw SnapshotCorruptedError("AUTH Snapshot cannot carry business field versions")
+        }
+    }
+
     /** 作者账户、设备和见证 ID 只属于快照来源，实体必须指向当前空间且字段真实存在。 */
     private fun validateCore(lane: LegacySnapshotLane, candidates: List<SyncFieldVersionEntity>) {
         val core = lane.entities.singleOrNull { it.stringValue("entityType") == "sync_core" }
             ?: throw SnapshotCorruptedError("CORE_META Snapshot must contain one sync_core entity")
         val fields = core["fields"] as? JsonObject ?: throw SnapshotCorruptedError("Missing sync_core fields")
-        val id = "${scope.space}:core"
-        if (core.stringValue("entitySyncId") != id || fields.stringValue("syncSpaceId") != scope.space ||
+        val id = "$space:core"
+        if (core.stringValue("entitySyncId") != id || fields.stringValue("syncSpaceId") != space ||
             core.longValue("generation") != 0L) throw SnapshotCorruptedError("CORE_META Snapshot identity mismatch")
         candidates.forEach { requireCoreField(id, fields, it) }
     }
@@ -97,9 +111,9 @@ internal class LegacyFieldDecoder(private val scope: LegacyInstallScope) {
             throw SnapshotCorruptedError("Snapshot field version generation does not match entity mapping: $type/$id")
         }
         return SyncFieldVersionEntity(
-            syncSpaceId = scope.space, entityType = type, entitySyncId = id, fieldId = version.fieldId,
+            syncSpaceId = space, entityType = type, entitySyncId = id, fieldId = version.fieldId,
             entityGeneration = generation, versionToken = version.versionToken, sourceOperationId = null,
-            valueJson = version.valueJson, updatedAt = scope.now, causalContextJson = version.causalContextJson,
+            valueJson = version.valueJson, updatedAt = now, causalContextJson = version.causalContextJson,
             logicalClock = version.logicalClock,
         )
     }
@@ -117,24 +131,21 @@ internal class LegacyFieldDecoder(private val scope: LegacyInstallScope) {
 
 /** 不能先用 Map 折叠重复 token；完整输入由统一裁决器检查同令牌异值冲突。 */
 internal fun legacyFieldWinner(rows: List<SyncFieldVersionEntity>): SyncFieldVersionEntity {
-    val policy = when (rows.first().fieldId) {
-        "isUnread" -> SyncGenesisMergePolicy.READ_WINS
-        "isStarred" -> SyncGenesisMergePolicy.STARRED_WINS
-        else -> SyncGenesisMergePolicy.DETERMINISTIC
-    }
-    val candidates = rows.map { row ->
-        SyncFieldCandidate(
-            fieldId = row.fieldId, valueJson = row.valueJson, token = row.versionToken,
-            source = SyncVersionToken.source(row.versionToken),
-            causalContextJson = row.causalContextJson, logicalClock = row.logicalClock ?: 0L,
-        )
-    }
+    val policy = SyncVersionResolver.policy(rows.first().fieldId)
+    val candidates = rows.map { it.asLegacyCandidate() }
     val winner = SyncVersionResolver.resolve(candidates, policy)
     return rows.first { it.versionToken == winner.token }
 }
 
+/** 状态表和恢复合并只提取同一组因果裁决字段，旧 Genesis 没有操作时钟。 */
+internal fun SyncFieldVersionEntity.asLegacyCandidate() = SyncFieldCandidate(
+    fieldId = fieldId, valueJson = valueJson, token = versionToken,
+    source = SyncVersionToken.source(versionToken), causalContextJson = causalContextJson,
+    logicalClock = logicalClock ?: 0L,
+)
+
 /** 兼容列表式版本和早期按 type:id 编排的令牌表；只有后者需要从已解码的实体还原字段值。 */
-private class LegacyFieldValues(private val lane: LegacySnapshotLane) {
+internal class LegacyFieldValues(private val lane: LegacySnapshotLane) {
     private val json = legacySnapshotJson
 
     /** 畸形令牌表直接拒绝，不将损坏的候选集当成空列表。 */
@@ -171,12 +182,17 @@ private class LegacyFieldValues(private val lane: LegacySnapshotLane) {
     }
 
     /** 旧令牌表缺失实体值时必须中止；不能凭字段名推测缺省值。 */
-    private fun entityValues(): Map<String, JsonObject> = when (lane.lane) {
+    fun entityValues(): Map<String, JsonObject> = when (lane.lane) {
         SyncReplicationLane.LIBRARY.wireName -> buildMap {
             lane.library.groups.forEach { group ->
                 put("${SyncEntityType.GROUP.wireName}:${group.syncId}", buildJsonObject { put("name", group.name) })
             }
-            lane.library.feeds.forEach { feed -> put("${SyncEntityType.FEED.wireName}:${feed.syncId}", feedValues(feed)) }
+            val originals = lane.entities.filter { it.stringValue("entityType") == "feed" }
+                .associateBy { it.stringValue("entitySyncId") }
+            for (feed in lane.library.feeds) {
+                val raw = originals[feed.syncId]?.get("fields")?.jsonObject.orEmpty()
+                put("${SyncEntityType.FEED.wireName}:${feed.syncId}", JsonObject(feedValues(feed) + raw))
+            }
         }
         SyncReplicationLane.ARTICLE_STATE.wireName -> articleFields()
         else -> lane.entities.associate { entity ->

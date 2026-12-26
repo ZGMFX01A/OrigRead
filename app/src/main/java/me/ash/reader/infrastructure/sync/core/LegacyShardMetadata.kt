@@ -92,6 +92,11 @@ internal class LegacyShardMetadata(
         } else {
             mappings.snapshots.filter { it.entityType in types }.associate { it.entityType + ":" + it.syncId to it.generation }
         }.toMutableMap()
+        // V1 专用 Reader 实体没有代次列。无物理行的同代成员只补充代次，不伪造本机映射。
+        for (member in mappings.members.values) {
+            val key = member.key
+            if (key.type in types) generations[key.type + ":" + key.id] = key.generation
+        }
         for (row in rows) {
             val key = row.entityType + ":" + row.entitySyncId
             generations[key] = maxOf(generations[key] ?: 0L, row.entityGeneration)

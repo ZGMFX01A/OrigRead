@@ -21,6 +21,7 @@ internal class LegacyFieldEvidence(
             it.objectType == SyncAuthObjectType.SPACE_ROOT || it.objectType == SyncAuthObjectType.AUTH_STABILITY_CHECKPOINT
         }
     private val sources = mutableMapOf<String, SyncRecoveryOperation>()
+    private val verified = mutableMapOf<String, Map<String, SyncFieldVersionEntity>>()
     private val predecessors = mutableListOf<SyncFieldRollbackBaselineEntity>()
 
     /** 每种业务字段都要排除已拒绝的真实来源，只有可撤销寄存器额外要求同代前任。 */
@@ -38,6 +39,7 @@ internal class LegacyFieldEvidence(
             authority.verify(original)
             verifyOriginal(fields, original, lane.tokenTable)
             sources[token] = original
+            if (lane.tokenTable) verified[token] = fields.associateBy({ it.fieldId }, ::attach)
         }
         val groups = rows.groupBy({ ReaderEntityKey(it) to it.fieldId }, ::attach)
         requireProjectedWinners(lane, groups)
@@ -89,7 +91,7 @@ internal class LegacyFieldEvidence(
         if (SyncVersionToken.source(token) == SyncVersionSource.GENESIS) {
             val baseline = token.substringAfter('|').substringBefore('|')
             check(token == SyncVersionToken.genesis(
-                genesisBaselineId = baseline, replicationLaneId = lane, entitySyncId = row.entitySyncId, fieldId = row.fieldId,
+                SyncVersionToken.Genesis(baseline, lane), entitySyncId = row.entitySyncId, fieldId = row.fieldId,
             )) { "SNAPSHOT_CORRUPTED: Genesis field identity differs" }
             return true
         }
@@ -101,6 +103,9 @@ internal class LegacyFieldEvidence(
         val local = sources[token]?.let { it.inboxState == null } == true
         return local || ownerOnly || dot.sequence <= (stable[lane to dot.actorIncarnationId] ?: 0L)
     }
+
+    /** 预检完成后若需反向合并，保留已验签的旧表证据。列表的因果列始终来自原包。 */
+    fun recoveredFields() = VerifiedRecoveryFields(verified.toMap())
 
     /** 只有同一实体代次、同一因果记录且值与签名载荷一致的候选才可认领操作。 */
     private fun verifyOriginal(rows: List<SyncFieldVersionEntity>, source: SyncRecoveryOperation, tokenTable: Boolean) {

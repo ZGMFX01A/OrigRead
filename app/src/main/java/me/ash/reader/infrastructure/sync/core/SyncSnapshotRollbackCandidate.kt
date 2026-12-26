@@ -16,7 +16,7 @@ object SyncSnapshotRollbackCandidate {
             value.getValue("entityGeneration"), value.getValue("fieldId"), JsonPrimitive(oldValue)))
         val baseline = "rollback-" + SyncOperationCanonicalizer.sha256Hex(SyncOperationCanonicalizer.canonicalJson(identity.toString()))
         return JsonObject(value.filterKeys { it in listOf("entityType", "entitySyncId", "entityGeneration", "fieldId") } + mapOf(
-            "valueJson" to JsonPrimitive(oldValue), "versionToken" to JsonPrimitive(SyncVersionToken.genesis(baseline, input.lane,
+            "valueJson" to JsonPrimitive(oldValue), "versionToken" to JsonPrimitive(SyncVersionToken.genesis(SyncVersionToken.Genesis(baseline, input.lane),
                 value.getValue("entitySyncId").jsonPrimitive.content, value.getValue("fieldId").jsonPrimitive.content)),
             "causalContextJson" to JsonNull, "logicalClock" to JsonNull))
     }

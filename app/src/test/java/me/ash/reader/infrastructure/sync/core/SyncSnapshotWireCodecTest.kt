@@ -52,7 +52,7 @@ class SyncSnapshotWireCodecTest {
             genesisCoverageJson = """{"genesisBaselines":["base-0","base-2","base-3"]}""",
         ) })
         val result = SyncSnapshotRecoveryMergeEngine.merge(
-            local = left, target = right, selectedLanes = setOf("ARTICLE_STATE"), now = left.capturedAt,
+            left, right, SyncSnapshotRecoveryMergeEngine.Selection(setOf("ARTICLE_STATE"), left.capturedAt),
         )
         val ids = SyncGenesisObservations.baselines(result.shards.single().genesisCoverageJson)
         assertEquals(listOf("base-0", "base-1", "base-2", "base-3"), ids)
