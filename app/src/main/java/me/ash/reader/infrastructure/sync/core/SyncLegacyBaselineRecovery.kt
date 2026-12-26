@@ -31,32 +31,38 @@ internal class SyncLegacyBaselineRecovery(
         return rewind(lanes)
     }
 
-    /** 流式安装拒绝覆盖本机事实时，重新取得完全相同的目标用于因果合并。 */
+    /** 流式安装拒绝覆盖本机事实时，仅用原暂存区和原签名清单恢复合并目标。 */
     private suspend fun stream(manifest: SyncSnapshotStreamManifestWire, lanes: Set<String>): String? {
         requireScope(manifest.syncSpaceId, manifest.shardDescriptors.map { it.replicationLaneId }, lanes)
         val author = trustedAuthor(manifest.authorDeviceId)
         input.progress.report("SYNCING_SNAPSHOT")
         val result = try {
             val loader = input.staging.stage(manifest, lanes)
-            SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), input.admission) {
-                input.installer.installStream(peer.account, manifest, author, loader, peer.now, lanes)
-            }
-        } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
-            // 不能用移动中的新远端头替代已经暂存的目标。
-            val target = peer.session.getLatestSnapshot(manifest.snapshotClass, lanes.toList())
-                ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: recovery target disappeared while streamed baseline was staged")
-            check(target.snapshotBundleId == manifest.snapshotBundleId && target.rootHash == manifest.rootHash) {
-                "REBASE_UNSAFE: recovery target changed while streamed baseline was staged"
-            }
-            publication.recover(lanes, target)
-            return null
+            val stream = SnapshotStreamInput(manifest, author, loader)
+            installStream(stream, lanes)
         } catch (failure: Exception) {
             // 保留安装阶段与底层异常，取消原样交还上层。
             throw installationError(failure)
         }
         input.staging.complete(manifest.snapshotBundleId)
         input.progress.report("SYNCING_SNAPSHOT")
-        return result.snapshotBundleId
+        return result?.snapshotBundleId
+    }
+
+    /** 冲突时重新核验整包，包括每个 payload 和清单覆盖度；不能另取可能已经移动的远端头。 */
+    private suspend fun installStream(stream: SnapshotStreamInput, lanes: Set<String>): AndroidSnapshotInstallResult? {
+        val target = SnapshotInstallTarget(peer.account, peer.now, lanes)
+        return try {
+            SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), input.admission) {
+                input.installer.installStream(target, stream)
+            }
+        } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
+            // 仅在安装尚未开始时反向发布，签名和当前作者授权均需在发布前重新确认。
+            val original = input.installer.recoveryTarget(stream)
+            input.admission.requireAllowed(SyncSnapshotWireCodec.toInternalBundle(original), lanes)
+            publication.recover(lanes, original)
+            null
+        }
     }
 
     /** 单包仅处理选择域内的正文，再将原包交给正式安装器。 */
@@ -69,10 +75,11 @@ internal class SyncLegacyBaselineRecovery(
                 if (shard.replicationLaneId in lanes) input.blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard))
             }
             SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), input.admission) {
-                input.installer.installWire(peer.account, snapshot, author, peer.now, lanes)
+                input.installer.installWire(SnapshotInstallTarget(peer.account, peer.now, lanes), snapshot, author)
             }
         } catch (failure: SyncLocalRecoverySnapshotRequiredException) {
             // 旧协议只发布本地恢复视图，未发生本机安装，不产生待激活 ID。
+            input.admission.requireAllowed(SyncSnapshotWireCodec.toInternalBundle(snapshot), lanes)
             publication.recover(lanes, snapshot)
             return null
         } catch (failure: Exception) {

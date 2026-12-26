@@ -126,8 +126,11 @@ internal class SyncInboxProjection(
             }
             return false
         }
-        requireDependencies(op)
-        requireSupported(op)
+        if (op.dependencyDotsJson != "[]") {
+            val applied = SyncProjectionRequirements.knowledge(database.syncRuntimeDao(), space)
+            SyncProjectionRequirements.requireDependencies(op, applied)
+        }
+        SyncProjectionRequirements.requireSupported(op)
         if (decision.checkpoint == null && !handler.canApplyProvisionally(op)) {
             throw SyncApplyDeferredException("AUTH_PROVISIONAL: effect requires AuthStabilityCheckpoint before materialization")
         }
@@ -136,24 +139,6 @@ internal class SyncInboxProjection(
         // 只有业务写入可由后续修复替代，不能绕过授权、依赖或稳定性检查。
         handler.projectVerifiedOperation(database, op)
         return true
-    }
-
-    /** 空依赖不枚举任何 actor；其余复用固定视图对已应用前缀和本机写者的单次聚合。 */
-    private suspend fun requireDependencies(op: SyncOperationEntity) {
-        if (op.dependencyDotsJson == "[]") return
-        val prefixes = database.syncRuntimeDao().readerCutPrefixes(space)
-        val knowledge = prefixes.groupBy { it.lane }.mapValues { (_, rows) -> rows.associate { it.actor to it.sequence } }
-        if (!SyncApplyDependencies.satisfied(op.dependencyDotsJson, knowledge)) {
-            throw SyncApplyDeferredException("Awaiting explicit operation dependencies")
-        }
-    }
-
-    /** 未知版本的操作仍保留到支持该版本的客户端，不能写为已处理。 */
-    private fun requireSupported(op: SyncOperationEntity) {
-        if (op.schemaVersion != OPERATION_SCHEMA || op.payloadSchemaVersion != OPERATION_SCHEMA ||
-            SyncMutationType.entries.none { it.name == op.operationType }) {
-            throw SyncApplyDeferredException("Unsupported operation schema; retained for a compatible client")
-        }
     }
 
     /** 状态和诊断使用同一事务。记录错误本身失败时，保留最初的业务异常。 */
@@ -174,6 +159,30 @@ internal class SyncInboxProjection(
     private companion object {
         /** 沿用原有 Inbox 错误记录长度。 */
         const val DIAGNOSTIC_LENGTH = 2_000
+    }
+}
+
+/** 核销待办的协议条件不随业务投影入口变化。 */
+internal object SyncProjectionRequirements {
+    /** 已应用前缀与本机写者代表当前确实可见的依赖，不以仅收到或保留的日志替代。 */
+    suspend fun knowledge(runtime: SyncRuntimeDao, space: String): SyncCoverage =
+        runtime.readerCutPrefixes(space).groupBy { it.lane }.mapValues { (_, rows) ->
+            rows.associate { it.actor to it.sequence }
+        }
+
+    /** 普通投影和快照核销共用显式依赖规则；因果上下文仅用于裁决。 */
+    fun requireDependencies(op: SyncOperationEntity, knowledge: SyncCoverage) {
+        if (!SyncApplyDependencies.satisfied(op.dependencyDotsJson, knowledge)) {
+            throw SyncApplyDeferredException("Awaiting explicit operation dependencies")
+        }
+    }
+
+    /** 未知版本的操作仍保留到支持该版本的客户端，不能写为已处理。 */
+    fun requireSupported(op: SyncOperationEntity) {
+        if (op.schemaVersion != OPERATION_SCHEMA || op.payloadSchemaVersion != OPERATION_SCHEMA ||
+            SyncMutationType.entries.none { it.name == op.operationType }) {
+            throw SyncApplyDeferredException("Unsupported operation schema; retained for a compatible client")
+        }
     }
 }
 

@@ -553,6 +553,16 @@ class LlmSyncBusinessProjection @Inject constructor(
         return subject.entityGeneration <= receipt.generation
     }
 
+    /** 核销前复用真实写端的字段及实体变更类型校验，不提前打开 Chat 事务。 */
+    override fun requireSnapshotOperation(operation: SyncOperationEntity) {
+        if (!owns(operation.entityType)) throw SyncApplyDeferredException("Unsupported AI_HISTORY entity")
+        if (operation.operationType == SyncMutationType.FIELD_SET.name) {
+            LlmSmallFieldUpdate.change(operation.entityType, json.parseToJsonElement(operation.payloadJson).jsonObject)
+        } else {
+            LlmProjectionSubject.operation(operation).requireStateMutation()
+        }
+    }
+
     /** 真实操作单独保存签名回执，不再通过 ID 前缀决定是否按快照处理。 */
     override suspend fun apply(operation: SyncOperationEntity) {
         if (!owns(operation.entityType)) throw SyncApplyDeferredException("Unsupported AI_HISTORY entity")
@@ -594,7 +604,7 @@ class LlmSyncBusinessProjection @Inject constructor(
             smallFieldUpdate.apply(LlmSmallFieldUpdate.Options("conversation", mapping.localId, payload))
             return
         }
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val incoming =
             LlmConversationEntity(
                 id = mapping.localId,
@@ -625,7 +635,7 @@ class LlmSyncBusinessProjection @Inject constructor(
             smallFieldUpdate.apply(LlmSmallFieldUpdate.Options("message", mapping.localId, payload))
             return
         }
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val conversationId =
             requireLocalId(operation.syncSpaceId, SyncEntityType.CONVERSATION, payload.string("conversationSyncId"))
         val incoming =
@@ -661,7 +671,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val mapping = ensureOwnerMapping(operation)
         val dao = chatDatabase.chatDao()
         val incoming =
@@ -702,7 +712,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val mapping = ensureOwnerMapping(operation)
         val dao = chatDatabase.chatDao()
         val incoming =
@@ -746,7 +756,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val mapping = ensureOwnerMapping(operation)
         val dao = chatDatabase.chatDao()
         val incoming =
@@ -779,7 +789,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val mapping = ensureOwnerMapping(operation)
         val dao = chatDatabase.chatDao()
         // 旧版本未声明引用种类时指向上下文；显式给出的未知种类不能改指其他目标。
@@ -820,7 +830,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.UPSERT)
+        operation.requireStateMutation()
         val mapping = ensureOwnerMapping(operation)
         val dao = chatDatabase.chatDao()
         val incoming =
@@ -854,7 +864,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.RELATION_SET)
+        operation.requireStateMutation()
         val conversationId =
             requireLocalId(operation.syncSpaceId, SyncEntityType.CONVERSATION, payload.string("conversationSyncId"))
         val articleId =
@@ -887,7 +897,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         operation: LlmProjectionSubject,
         payload: JsonObject,
     ) {
-        requireMutation(operation, SyncMutationType.RELATION_SET)
+        operation.requireStateMutation()
         val annotationId =
             requireLocalId(
                 operation.syncSpaceId,
@@ -1076,17 +1086,6 @@ class LlmSyncBusinessProjection @Inject constructor(
             toolSourceId = value.string("toolSourceId"),
             normalizedHash = value.string("normalizedHash").orEmpty(),
         )
-
-    private fun requireMutation(
-        operation: LlmProjectionSubject,
-        expected: SyncMutationType,
-    ) {
-        if (operation.operationType != expected.name) {
-            throw SyncApplyDeferredException(
-                operation.entityType + " requires " + expected.name
-            )
-        }
-    }
 
     /** 表名全部来自本类静态调用；存在性检查不读回可能巨大的消息、工具结果或 Evidence 文本。 */
     private fun snapshotRowExists(table: String, id: String): Boolean =

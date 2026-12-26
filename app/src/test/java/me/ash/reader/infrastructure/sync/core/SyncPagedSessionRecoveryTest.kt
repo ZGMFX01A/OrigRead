@@ -273,10 +273,7 @@ class SyncPagedSessionRecoveryTest {
             val session = f.fencedPeer()
             val view = SyncRemoteWindow(session).also { it.refresh() }
             val ready = f.stagingReceipt(session)
-            val installer = AndroidSnapshotInstallService(
-                database = f.db, filterRepository = mock(), websiteRuleRepository = mock(), jsonRuleRepository = mock(),
-                rssHubSettingsRepository = mock(), rssHubSubscriptionRepository = mock(), websiteParsePreferenceRepository = mock(),
-            )
+            val installer = AndroidSnapshotInstallService(f.db, mock(), mock())
             val snapshots = SyncSessionSnapshots(f.db, installer, f.paged).also { it.owners = f.owner }
             installer.transactionRunner = { commit ->
                 verify(f.paged.validation).verifyAuthor(any())

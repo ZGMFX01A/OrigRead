@@ -24,7 +24,7 @@ internal class ReaderArticleProjection(
         if (existing == null && operation.operationType != SyncMutationType.UPSERT.name) {
             throw SyncApplyDeferredException("Missing article row for update")
         }
-        requireSupported(changes)
+        ReaderProjectionFields.article(changes)
         val parent = existing?.takeIf { "feedSyncId" in changes }?.let {
             database.syncIdentityMappingDao().findByLocalId(operation.syncSpaceId, "feed", it.feedId)
         }
@@ -35,7 +35,7 @@ internal class ReaderArticleProjection(
     /** 撤销不得凭单字段重建文章。父代次只作关系证据，不能独立移动文章。 */
     suspend fun restore(target: ReaderIdentityRows.Target, patch: ReaderPatch) {
         if ("feedGeneration" in patch.values) return
-        requireSupported(patch.values)
+        ReaderProjectionFields.article(patch.values)
         val existing = article(target) ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: missing Article row")
         project(target, existing, patch)
     }
@@ -105,20 +105,5 @@ internal class ReaderArticleProjection(
         "feedSyncId" -> JsonPrimitive(parent?.syncId ?: throw SyncApplyDeferredException("Missing Article feed mapping"))
         "feedGeneration" -> JsonPrimitive(parent?.generation ?: throw SyncApplyDeferredException("Missing Article feed mapping"))
         else -> error("Unsupported Article field $field")
-    }
-
-    /** 未支持的变更必须保留待办，不得只更新版本寄存器。 */
-    private fun requireSupported(changes: Map<String, JsonElement>) {
-        val unknown = changes.keys.firstOrNull { it !in ARTICLE_FIELDS }
-        if (unknown != null) throw SyncApplyDeferredException("Article field projection unavailable: $unknown")
-        if ("feedGeneration" in changes && "feedSyncId" !in changes) {
-            throw SyncApplyDeferredException("Article feedGeneration requires feedSyncId")
-        }
-    }
-
-    private companion object {
-        /** 正文 Blob 通过单独的持有者投影处理，不在元数据白名单内。 */
-        val ARTICLE_FIELDS = setOf("feedSyncId", "feedGeneration", "title", "url", "author", "publishedAt",
-            "description", "contentHtml", "imageUrl", "isUnread", "isStarred", "isReadLater")
     }
 }

@@ -97,12 +97,5 @@ internal class ReaderAtomicConfig(
     /** 复活的配置没有当前代次的旧值，不能借上一代建立回滚基线。 */
     fun currentId(): String? = previous?.takeIf { it.generation == entity.generation }?.localId
 
-    /** 每个原子对象只裁决一个寄存器。 */
-    fun field(): String = when (entity.type) {
-        "website_rule", "json_rule" -> "rule"
-        "rsshub_settings" -> "settings"
-        "website_parse_preference" -> "preference"
-        "rsshub_subscription_source" -> "source"
-        else -> throw SyncApplyDeferredException("Unknown CONFIG type ${entity.type}")
-    }
+    fun field(): String = ReaderProjectionFields.atomic(entity.type)
 }

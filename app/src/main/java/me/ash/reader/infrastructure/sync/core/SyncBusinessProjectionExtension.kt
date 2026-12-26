@@ -33,6 +33,11 @@ interface SyncBusinessProjectionExtension {
 
     fun canApplyWithoutBlob(entityType: String, referenceKind: String): Boolean = false
 
+    /** 核销前由实际写端确认操作与实体匹配；没有该能力的扩展不能隐式认领待办。 */
+    fun requireSnapshotOperation(operation: SyncOperationEntity) {
+        throw SyncApplyDeferredException("Snapshot operation projection unavailable: ${operation.entityType}/${operation.operationType}")
+    }
+
     suspend fun apply(operation: SyncOperationEntity)
 
     fun readLocalBlob(hash: String): ByteArray? = null

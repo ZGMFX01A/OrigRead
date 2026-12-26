@@ -20,8 +20,7 @@ internal class ReaderSubscriptionProjection(
     /** 已存在的组只更新名称，只有 UPSERT 可以在缺行时建组。 */
     suspend fun group(operation: SyncOperationEntity, target: ReaderIdentityRows.Target) {
         val changes = operation.readerFields()
-        require(changes.keys == setOf("name")) { "Group payload requires only the name field" }
-        require(changes.getValue("name").jsonPrimitive.isString) { "Group name must be a string" }
+        ReaderProjectionFields.group(changes)
         val existing = groupRow(target)
         requireExisting(operation, existing != null)
         val patch = registers.merge(operation, changes) { existing?.let { JsonPrimitive(it.name) } }
@@ -40,7 +39,7 @@ internal class ReaderSubscriptionProjection(
         val changes = operation.readerFields()
         val existing = feedRow(target)
         requireExisting(operation, existing != null)
-        requireFeedFields(changes)
+        ReaderProjectionFields.feed(changes)
         val oldGroup = existing?.takeIf { "groupSyncId" in changes }?.let {
             database.syncIdentityMappingDao().findByLocalId(operation.syncSpaceId, "group", it.groupId)
         }
@@ -56,7 +55,7 @@ internal class ReaderSubscriptionProjection(
             return
         }
         if ("groupGeneration" in patch.values) return
-        requireFeedFields(patch.values)
+        ReaderProjectionFields.feed(patch.values)
         val feed = feedRow(target) ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: missing Feed row")
         project(target, feed, patch)
     }
@@ -114,16 +113,6 @@ internal class ReaderSubscriptionProjection(
         else -> error("Unknown Feed field $field")
     }
 
-    /** 不支持的字段或孤立代次不能写成已成功应用。 */
-    private fun requireFeedFields(changes: Map<String, JsonElement>) {
-        val unknown = changes.keys.firstOrNull { it !in FEED_FIELDS }
-        if (unknown != null) throw SyncApplyDeferredException("Feed field projection unavailable: $unknown")
-        if ("groupGeneration" in changes && "groupSyncId" !in changes) {
-            throw SyncApplyDeferredException("Feed groupGeneration requires groupSyncId")
-        }
-        changes["icon"].feedIcon(null)
-    }
-
     private fun sourceType(value: String): SourceType =
         readerSourceType(value)
             ?: throw SyncApplyDeferredException("Unsupported Feed sourceType: $value")
@@ -150,12 +139,6 @@ internal class ReaderSubscriptionProjection(
         val feed = target.mapping?.let { database.feedDao().queryById(it.localId) } ?: return null
         check(feed.accountId == target.account) { "Feed belongs to another account" }
         return feed
-    }
-
-    private companion object {
-        /** Feed 可投影的协议字段，旧版名称在载荷边界归一。 */
-        val FEED_FIELDS = setOf("name", "url", "icon", "sourceType", "isNotification", "isFullContent", "isBrowser",
-            "groupSyncId", "groupGeneration")
     }
 }
 

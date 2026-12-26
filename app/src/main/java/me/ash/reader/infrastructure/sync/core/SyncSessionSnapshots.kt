@@ -136,7 +136,7 @@ class SyncSessionSnapshots @Inject constructor(
         }
         admission.requireAllowed(bundle, lanes)
         return SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), admission) {
-            installer.install(peer.account, bundle, shards, peer.now, lanes)
+            installer.install(SnapshotInstallTarget(peer.account, peer.now, lanes), bundle, shards)
         }
     }
 
@@ -182,7 +182,7 @@ class SyncSessionSnapshots @Inject constructor(
                 prepared.admission.requireAllowed(bundle, lanes)
             }
             SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), admission) {
-                installer.activateAfterTail(peer.account, installed, peer.now, view.paused)
+                installer.activateAfterTail(SnapshotActivation(peer.account, peer.now, view.paused), installed)
             }
         }
         // 仅在最终短事务重新排队；网络拉取过程不阻塞同一空间的其他安装。

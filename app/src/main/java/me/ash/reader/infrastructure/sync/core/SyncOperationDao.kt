@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -10,6 +11,14 @@ import androidx.sqlite.db.SupportSQLiteQuery
 
 @Dao
 interface SyncOperationDao {
+    /** 快照即使承诺了更长前缀，也不能用已拒绝的 Dot 满足另一个待办的显式依赖。 */
+    @Query("""
+        SELECT replicationLaneId AS lane, actorIncarnationId AS actor, MIN(sequence) AS sequence
+        FROM sync_inbox_operation WHERE syncSpaceId = :space AND state = 'REJECTED'
+        GROUP BY replicationLaneId, actorIncarnationId
+    """)
+    suspend fun firstRejectedForSnapshot(space: String): List<SyncReaderCutPrefix>
+
     /** 只枚举轻量 actor/lane 键，具体待推送范围由对端 frontier 下推到 SQL。 */
     @Query("SELECT DISTINCT replicationLaneId,actorIncarnationId FROM sync_operation_log WHERE syncSpaceId=:space AND buildStatus='SIGNED' ORDER BY replicationLaneId,actorIncarnationId")
     suspend fun pushActors(space: String): List<SyncPushActor>
@@ -143,6 +152,18 @@ interface SyncOperationDao {
     )
     suspend fun listAllForRecovery(syncSpaceId: String): List<SyncOperationEntity>
 
+    /** 本地操作没有 Inbox 行；保留它们，并让 Genesis 和安装用一次查询取得相同的远端处置状态。 */
+    @Query(
+        """
+        SELECT o.*, i.state AS inboxState
+        FROM sync_operation_log o
+        LEFT JOIN sync_inbox_operation i ON i.operationId = o.operationId
+        WHERE o.syncSpaceId = :syncSpaceId
+        ORDER BY o.replicationLaneId, o.actorIncarnationId, o.sequence
+        """
+    )
+    suspend fun listRecoveryWithState(syncSpaceId: String): List<SyncRecoveryOperation>
+
     @Query(
         """
         DELETE FROM sync_operation_log
@@ -180,3 +201,6 @@ interface SyncOperationDao {
 }
 
 data class SyncPushActor(val replicationLaneId: String, val actorIncarnationId: String)
+
+/** 日志内容及同一读取时点的接收状态；无 Inbox 的本机操作与已应用的远端操作都需要回放。 */
+data class SyncRecoveryOperation(@Embedded val operation: SyncOperationEntity, val inboxState: String?)

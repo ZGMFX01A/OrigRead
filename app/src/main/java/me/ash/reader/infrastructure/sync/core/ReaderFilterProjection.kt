@@ -22,7 +22,7 @@ internal class ReaderFilterProjection(
         val entity = ReaderEntityKey(operation)
         val localId = previous?.localId ?: UUID.nameUUIDFromBytes("filter:${entity.space}:${entity.id}".toByteArray()).toString()
         val changes = operation.readerFields()
-        requireSupported(changes)
+        ReaderProjectionFields.filter(changes)
         val existing = rules.getAll().find { it.id == localId }
         val feed = existing?.feedId?.takeIf { "feedSyncId" in changes || "feedGeneration" in changes }?.let {
             database.syncIdentityMappingDao().findByLocalId(entity.space, "feed", it)
@@ -30,7 +30,7 @@ internal class ReaderFilterProjection(
         val patch = registers.merge(operation, changes) { field -> existing?.let { baseline(it, field, feed) } }
         identities.bind(entity, previous, localId)
         val resolved = if (existing == null && previous?.generation == entity.generation) {
-            registers.complete(patch, FILTER_FIELDS)
+            registers.complete(patch, ReaderProjectionFields.FILTER_FIELDS)
         } else patch
         project(resolved, localId, existing)
     }
@@ -38,7 +38,7 @@ internal class ReaderFilterProjection(
     /** 只回写被撤销字段；代次是父链接证据，不单独产生业务变更。 */
     suspend fun restore(patch: ReaderPatch, localId: String) {
         if ("feedGeneration" in patch.values) return
-        requireSupported(patch.values)
+        ReaderProjectionFields.filter(patch.values)
         val existing = rules.getAll().find { it.id == localId }
             ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: missing FilterRule")
         project(patch, localId, existing)
@@ -79,21 +79,5 @@ internal class ReaderFilterProjection(
         "feedSyncId" -> if (rule.feedId == null) JsonNull else parent?.let { JsonPrimitive(it.syncId) }
         "feedGeneration" -> if (rule.feedId == null) JsonNull else parent?.let { JsonPrimitive(it.generation) }
         else -> error("Unknown filter field $field")
-    }
-
-    /** 陌生字段交由兼容客户端处理。 */
-    private fun requireSupported(changes: Map<String, JsonElement>) {
-        val generation = changes["feedGeneration"].readerGeneration("feedGeneration")
-        val parent = changes["feedSyncId"]
-        if (generation != null && (parent == null || parent == JsonNull)) {
-            throw SyncApplyDeferredException("Filter rule feedGeneration requires feedSyncId")
-        }
-        val unknown = changes.keys.firstOrNull { it !in FILTER_FIELDS }
-        if (unknown != null) throw SyncApplyDeferredException("Unsupported filter field $unknown")
-    }
-
-    private companion object {
-        /** 过滤规则投影范围。 */
-        val FILTER_FIELDS = setOf("keyword", "feedName", "type", "enabled", "feedSyncId", "feedGeneration")
     }
 }

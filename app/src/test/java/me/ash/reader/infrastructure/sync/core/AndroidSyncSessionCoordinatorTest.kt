@@ -226,7 +226,7 @@ class AndroidSyncSessionCoordinatorTest {
         val f = Fixture()
         f.legacy(ready = true)
         f.coordinator.run("space", f.session)
-        verify(f.installer).activateAfterTail(eq(1), eq("bundle"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("bundle"))
         verify(f.auth, never()).findActiveGrant("space", "peer")
     }
 
@@ -244,20 +244,20 @@ class AndroidSyncSessionCoordinatorTest {
     @Test fun newSessionResumesUnfinishedInstallBeforeTrustingCoverage(): Unit = runBlocking {
         val f = Fixture()
         val bundle = f.legacy(ready = false)
-        whenever(f.installer.install(eq(1), eq(bundle), any(), any(), anyOrNull()))
+        whenever(f.installer.install(argThat { accountId == 1 }, eq(bundle), any()))
             .thenThrow(IllegalStateException("unfinished projection resumed"))
         val error = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
         assertEquals("unfinished projection resumed", error?.message)
-        verify(f.installer).install(eq(1), eq(bundle), any(), any(), eq(setOf("CORE_META", "AUTH")))
+        verify(f.installer).install(argThat { accountId == 1 && selectedLanes == setOf("CORE_META", "AUTH") }, eq(bundle), any())
         verify(f.session, never()).reportAppliedCoverage(any())
-        whenever(f.installer.install(eq(1), eq(bundle), any(), any(), anyOrNull()))
+        whenever(f.installer.install(argThat { accountId == 1 }, eq(bundle), any()))
             .doSuspendableAnswer {
                 // 真实安装提交会同时完成 journal 与绑定转换，只有后续尾部激活才进入 ACTIVE。
                 f.legacy(ready = true)
                 AndroidSnapshotInstallResult("bundle", "space", 0, listOf("CORE_META", "AUTH"))
             }
         f.coordinator.run("space", f.session)
-        verify(f.installer).activateAfterTail(eq(1), eq("bundle"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("bundle"))
     }
 
     /** 原云端已移除后，当前唯一端点不能凭数量认领旧 STARTED 或 READY。 */
@@ -289,7 +289,7 @@ class AndroidSyncSessionCoordinatorTest {
         val stage = SyncSnapshotStreamStageEntity("space", "bundle", "source", "peer", Json.encodeToString(manifest), "READY", 1, 1)
         whenever(f.genesis.findStreamStage("space", "bundle")).thenReturn(stage)
         f.coordinator.run("space", f.session, SyncSessionOptions(endpointId = "cloud-a"))
-        verify(f.installer).activateAfterTail(eq(1), eq("bundle"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("bundle"))
     }
 
     /** 新会话即使重新取得相同云端身份，也不能使用已撤销作者的安装或激活回执。 */
@@ -314,14 +314,14 @@ class AndroidSyncSessionCoordinatorTest {
         val remoteError = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
         assertTrue(remoteError?.message.orEmpty().startsWith("LANE_POLICY_BLOCKED"))
         verifyNoInteractions(f.installer, f.builder)
-        whenever(f.installer.install(eq(1), eq(bundle), any(), any(), eq(lanes.toSet()))).doSuspendableAnswer {
+        whenever(f.installer.install(argThat { accountId == 1 && selectedLanes == lanes.toSet() }, eq(bundle), any())).doSuspendableAnswer {
             whenever(f.localConfig.read("sync.lane-policy:space")).thenReturn("""{"CONFIG":"PAUSED"}""")
             SyncSnapshotInstallJournal.requireAdmission(bundle, lanes.toSet())
             error("changed policy accepted")
         }
         val localError = runCatching { f.coordinator.run("space", f.session) }.exceptionOrNull()
         assertTrue(localError?.message.orEmpty().startsWith("LANE_POLICY_BLOCKED"))
-        verify(f.installer, never()).activateAfterTail(any(), any(), any(), any())
+        verify(f.installer, never()).activateAfterTail(any(), any())
     }
 
     /** 通过正式注册表与会话恢复 ACTIVE + fence、尚无 STARTED 的冷启动断点。 */
@@ -349,7 +349,7 @@ class AndroidSyncSessionCoordinatorTest {
         val summary = registry.syncAll()
         assertEquals(1, summary.succeeded)
         verify(registry.feedScopedConfigReconciler).reconcile("space")
-        verify(f.installer).activateAfterTail(eq(1), eq("preview"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("preview"))
     }
 
     /** A 暂停 LAN 留有安装围栏；B 的云会话仍接收独立日志，围栏解除后按原设置补做 CONFIG 和正文。 */
@@ -495,8 +495,8 @@ class AndroidSyncSessionCoordinatorTest {
         }
         assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
         verify(f.paged).mergeLocal(any(), any())
-        verify(f.installer).activateAfterTail(eq(1), eq("merged"), any(), eq(emptyList()))
-        verify(f.installer, never()).activateAfterTail(eq(1), eq("core"), any(), any())
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("merged"))
+        verify(f.installer, never()).activateAfterTail(argThat { accountId == 1 }, eq("core"))
     }
 
     /** 队列为空但刷新后出现了未接收前缀，同样必须合并；安装后才允许读到该覆盖。 */
@@ -512,7 +512,7 @@ class AndroidSyncSessionCoordinatorTest {
         }
         assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
         verify(f.paged).mergeLocal(any(), any())
-        verify(f.installer).activateAfterTail(eq(1), eq("merged"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("merged"))
     }
 
     /** 首轮只有 CORE 时先完成它的尾部，未见的 AI 域必须显式续跑；FULL 已到后不再重复捕获。 */
@@ -527,10 +527,10 @@ class AndroidSyncSessionCoordinatorTest {
         )
         val first = f.coordinator.run("space", f.session)
         assertEquals("MORE_WORK", first.status)
-        verify(f.installer).activateAfterTail(eq(1), eq("core"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("core"))
         val second = f.coordinator.run("space", f.session)
         assertEquals("COMPLETE", second.status)
-        verify(f.installer).activateAfterTail(eq(1), eq("full"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("full"))
         verify(f.paged, never()).mergeLocal(any(), any())
     }
 
@@ -545,9 +545,9 @@ class AndroidSyncSessionCoordinatorTest {
             SyncPagedSessionSnapshots.Observation(mergeRequired = false, staged = "full"),
         )
         assertEquals("MORE_WORK", f.coordinator.run("space", f.session).status)
-        verify(f.installer, never()).activateAfterTail(any(), any(), any(), any())
+        verify(f.installer, never()).activateAfterTail(any(), any())
         assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
-        verify(f.installer).activateAfterTail(eq(1), eq("full"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("full"))
         verify(f.paged, never()).mergeLocal(any(), any())
     }
 
@@ -567,7 +567,7 @@ class AndroidSyncSessionCoordinatorTest {
         whenever(f.paged.push(any(), any())).thenReturn("merged")
         assertEquals("COMPLETE", f.coordinator.run("space", f.session).status)
         verify(f.paged).mergeLocal(any(), any())
-        verify(f.installer).activateAfterTail(eq(1), eq("merged"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("merged"))
     }
 
     /** 没有原 STAGING 记录、远端缺少目标时，本轮恢复产生的 preview 必须激活。 */
@@ -578,7 +578,7 @@ class AndroidSyncSessionCoordinatorTest {
         whenever(f.session.getRemoteStateVector()).thenReturn(SyncStateVectorResponse(snapshot), SyncStateVectorResponse())
         whenever(f.paged.recover(any(), any())).thenReturn("local-preview")
         f.coordinator.run("space", f.session)
-        verify(f.installer).activateAfterTail(eq(1), eq("local-preview"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("local-preview"))
         verify(f.paged).release(any())
     }
 
@@ -643,7 +643,7 @@ class AndroidSyncSessionCoordinatorTest {
         val options = SyncSessionOptions(endpointId = "lan:peer", allowStableGc = true)
         f.coordinator.run("space", f.session, options)
         verify(f.cursors).deleteCursor("lan:peer")
-        verify(f.installer).activateAfterTail(eq(1), eq("rewind-preview"), any(), eq(emptyList()))
+        verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("rewind-preview"))
     }
 
     /** 离线压缩按已排序账本的最新 checkpoint 判断，不用数据库返回的物理尾行。 */
