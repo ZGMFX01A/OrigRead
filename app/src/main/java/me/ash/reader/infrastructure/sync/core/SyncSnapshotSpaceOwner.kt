@@ -21,6 +21,31 @@ class SyncSnapshotSpaceOwner @Inject constructor(@ApplicationContext context: Co
     private val admissions = SyncPeerSessions()
     private val executors = ConcurrentHashMap<String, Job>()
     data class Input(val space: String, val identity: String, val phase: String)
+    data class Record(val space: String, val identity: String, val phase: String, val generation: Long, val state: String)
+    data class InstallFence(val accountId: Int, val rootHash: String, val scope: String, val generation: Long)
+
+    /** 重启恢复先读取原 owner 身份，不能先创建新 capture 再尝试覆盖它。 */
+    fun current(space: String): Record? = database.rawQuery(
+        "SELECT identity,phase,generation,state FROM snapshot_space_owner WHERE space=?", arrayOf(space),
+    ).use { cursor ->
+        if (cursor.moveToFirst()) Record(space, cursor.getString(0), cursor.getString(1), cursor.getLong(2), cursor.getString(3)) else null
+    }
+
+    /** GC 也要看见控制库中的暂停 owner，避免分页库单独回收其原始输入。 */
+    fun pending(): List<Record> = database.rawQuery(
+        "SELECT space,identity,phase,generation,state FROM snapshot_space_owner WHERE state<>'COMPLETED'", null,
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) add(Record(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3), cursor.getString(4)))
+        }
+    }
+
+    /** 安装 fence 早于 Reader STARTED journal 写入，崩溃后必须保留可恢复的原根。 */
+    fun installFence(space: String): InstallFence? = database.rawQuery(
+        "SELECT account,root,scope,generation FROM snapshot_install_fence WHERE space=?", arrayOf(space),
+    ).use { cursor ->
+        if (cursor.moveToFirst()) InstallFence(cursor.getInt(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3)) else null
+    }
 
     init {
         database.execSQL("UPDATE snapshot_space_owner SET state='PAUSED' WHERE state IN ('RUNNING','CANCELLING')")

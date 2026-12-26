@@ -233,6 +233,19 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
             if (it.moveToFirst()) Triple(it.getLong(0), it.getString(1), it.getString(2)) else null
         }?.let { State(SyncPagedSnapshotText.read(database, SyncPagedSnapshotText.Source.MANIFEST, it.first), it.second, it.third) }
 
+    /** Fence-only 安装崩溃时没有 Reader journal，只能按已验证的原 root 恢复。 */
+    fun findVerifiedByRoot(space: String, rootHash: String): SyncPagedSnapshotManifest? {
+        val bundles = database.rawQuery(
+            "SELECT snapshot_bundle_id FROM sync_paged_snapshot WHERE sync_space_id=? AND state='VERIFIED'", arrayOf(space),
+        ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+        val matches = bundles.mapNotNull { bundle -> find(bundle)?.let { state ->
+            if (state.syncSpaceId != space || state.state != "VERIFIED") return@let null
+            json.decodeFromString<SyncPagedSnapshotManifest>(state.manifestJson).takeIf { it.rootHash == rootHash }
+        } }
+        check(matches.size <= 1) { "SNAPSHOT_JOB_CONFLICT: install root maps to multiple local bundles" }
+        return matches.singleOrNull()
+    }
+
     /** 私有索引的首次创建时间固定输出承诺，恢复不随本轮 now 重新生成 root。 */
     internal fun captureTime(bundle: String): Long = database.rawQuery(
         "SELECT updated_at FROM sync_paged_snapshot WHERE snapshot_bundle_id=?", arrayOf(bundle)).use {

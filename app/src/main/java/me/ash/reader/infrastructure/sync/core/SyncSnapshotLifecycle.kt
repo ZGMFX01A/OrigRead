@@ -75,11 +75,6 @@ internal class SyncSnapshotLifecycle(private val database: SQLiteDatabase) {
         database.delete("sync_snapshot_job_input", "job_id=?", arrayOf(bundle))
     }
 
-    /** 两份合并输入保留到输出实际安装完成，暂停和跨实例 lease 到期都不能切断恢复依赖。 */
-    fun protectInputs(job: String, inputs: Set<String>) {
-        for (input in inputs) database.execSQL("INSERT OR IGNORE INTO sync_snapshot_job_input VALUES(?,?)", arrayOf(job, input))
-    }
-
     /** 只有同策略后继同时覆盖 frontier 与 Genesis 身份，才能回收旧的 VERIFIED root。 */
     fun collect(now: Long, protected: Set<String>): Int {
         database.delete("sync_snapshot_lease", "expires_at<=?", arrayOf(now.toString()))
@@ -102,6 +97,25 @@ internal class SyncSnapshotLifecycle(private val database: SQLiteDatabase) {
     /** 暂停作业的输入与待正文根无条件保留，不能用 TTL 释放真实恢复依赖。 */
     private fun reserved(bundle: String): Boolean = database.rawQuery("SELECT 1 FROM sync_snapshot_resource_budget WHERE bundle=? UNION ALL SELECT 1 FROM sync_snapshot_job_input WHERE bundle_id=? LIMIT 1",
         arrayOf(bundle, bundle)).use { it.moveToFirst() }
+
+    /** 固定输入必须一次登记，不能在崩溃时只保留合并的单侧根。 */
+    fun protectInputs(job: String, inputs: Set<String>) {
+        require(inputs.isNotEmpty()) { "SNAPSHOT_JOB_CONFLICT: merge has no fixed inputs" }
+        database.beginTransaction()
+        try {
+            val existing = inputs(job).toSet()
+            require(existing.isEmpty() || existing == inputs) { "SNAPSHOT_JOB_CONFLICT: merge input roots changed" }
+            for (input in inputs) database.execSQL("INSERT OR IGNORE INTO sync_snapshot_job_input VALUES(?,?)", arrayOf(job, input))
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    /** 旧版 hash owner 只允许从原 job_input 读取两侧，不重建当前远端目标。 */
+    fun inputs(job: String): List<String> = database.rawQuery(
+        "SELECT bundle_id FROM sync_snapshot_job_input WHERE job_id=? ORDER BY bundle_id", arrayOf(job),
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
 
     /** 只查询 Genesis 元数据，不载入正文历史或以页数推算 coverage。 */
     private fun covers(next: SyncPagedSnapshotManifest, previous: SyncPagedSnapshotManifest): Boolean {
