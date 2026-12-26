@@ -10,8 +10,7 @@ internal object SyncSnapshotOutputRecords {
         options.store.copyIndex(SyncSnapshotScopeCopy.Index(source = options.index.workId,
             target = options.outputBundleId, lanes = options.index.lanes))
         for (lane in options.index.lanes) {
-            for (fragments in options.store.canonicalRecordFragments(SyncPagedSnapshotStore.RecordFilter(options.outputBundleId, lane))) {
-                SyncSnapshotCancellation.checkpoint()
+            options.store.writeCanonicalRecords(options.outputBundleId, lane) { fragments ->
                 options.writer.appendIndexed(lane, fragments)
             }
         }

@@ -14,8 +14,10 @@ internal class SyncSnapshotSourcePool(private val database: SQLiteDatabase) {
     private data class Recent(val raw: String, val encoded: String, val key: String)
     /** 只保留紧邻的一个完整来源，减少同一 UPSERT 多字段的重复规范化。 */
     @Volatile private var recent: Recent? = null
-    private data class OutputSource(val key: String, val revision: Long, val encoded: String)
-    private var outputSource: OutputSource? = null
+    /** 预读只携带来源位置与所属根修订，不让每行都分配相同的长正文。 */
+    data class Link(val row: Long, val key: String, val revision: Long, val bundle: String)
+    private data class OutputSource(val link: Link, val encoded: String)
+    @Volatile private var outputSource: OutputSource? = null
 
     /** 按完整规范签名对象去重，字段链接保留各自承诺，不能仅按 operationId 命中。 */
     fun pack(input: Entry): SyncSnapshotRecord {
@@ -91,32 +93,33 @@ internal class SyncSnapshotSourcePool(private val database: SQLiteDatabase) {
         return Json.encodeToString(record.copy(value = JsonObject(record.value + ("sourceOperation" to source))))
     }
 
-    /** 页面直接消费规范片段，不拼接包含大字段及完整来源的第二份字符串。 */
-    fun fragments(rowId: Long, raw: String): Sequence<String> = SyncSnapshotRecordFragments.fragments(
-        SyncSnapshotRecordFragments.Input(SyncSnapshotRecordCodec.decode(raw), outputMaterial(rowId)))
-
     /** 规范化只编码一次紧凑成员，完整来源进入摘要而不分配完整 wire 字符串。 */
     fun encoding(rowId: Long, record: SyncSnapshotRecord): SyncSnapshotRecordFragments.Prepared =
         SyncSnapshotRecordFragments.prepare(SyncSnapshotRecordFragments.Input(record, outputMaterial(rowId)))
 
     /** 当前派生修订变化后重新检查真实来源摘要，只复用当前一个不可变片段。 */
     private fun outputMaterial(rowId: Long): String? {
-        val link = database.rawQuery("""SELECT s.rowid,l.source_key,COALESCE(v.revision,0) FROM sync_paged_snapshot_record r
+        val link = database.rawQuery("""SELECT s.rowid,l.source_key,COALESCE(v.revision,0),r.snapshot_bundle_id FROM sync_paged_snapshot_record r
             JOIN sync_snapshot_source_link l ON l.snapshot_bundle_id=r.snapshot_bundle_id AND l.replication_lane_id=r.replication_lane_id AND l.record_key=r.record_key
             LEFT JOIN sync_snapshot_source s ON s.source_key=l.source_key
             LEFT JOIN sync_snapshot_revision v ON v.bundle_id=r.snapshot_bundle_id WHERE r.rowid=? AND r.kind='FIELD_VERSION'""", arrayOf(rowId.toString())).use {
             if (!it.moveToFirst()) null else {
                 check(!it.isNull(0)) { "SNAPSHOT_CORRUPTED: field source is missing" }
-                Triple(it.getLong(0), it.getString(1), it.getLong(2))
+                Link(row = it.getLong(0), key = it.getString(1), revision = it.getLong(2), bundle = it.getString(3))
             }
         }
-        if (link == null) return null
-        if (outputSource?.key != link.second || outputSource?.revision != link.third) {
-            val encoded = SyncPagedSnapshotText.read(database, SyncPagedSnapshotText.Source.SOURCE, link.first)
-            check(SyncOperationCanonicalizer.sha256Hex(encoded) == link.second) { "SNAPSHOT_CORRUPTED: signed source digest differs" }
-            outputSource = OutputSource(link.second, link.third, encoded)
-        }
-        return checkNotNull(outputSource).encoded
+        return link?.let(::verifiedSource)
+    }
+
+    /** 只返回本次校验过的局部值，避免并发空间轮换共享缓存后串用另一个作者的来源。 */
+    fun verifiedSource(link: Link, inline: ByteArray? = null): String {
+        val previous = outputSource
+        if (previous?.link == link) return previous.encoded
+        val encoded = inline?.decodeToString(throwOnInvalidSequence = true)
+            ?: SyncPagedSnapshotText.read(database, SyncPagedSnapshotText.Source.SOURCE, link.row)
+        check(SyncOperationCanonicalizer.sha256Hex(encoded) == link.key) { "SNAPSHOT_CORRUPTED: signed source digest differs" }
+        outputSource = OutputSource(link, encoded)
+        return encoded
     }
 
     /** 字段只查询轻量来源键，验证器可按完整对象身份复用一次解码。 */

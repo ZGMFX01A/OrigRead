@@ -302,12 +302,8 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     internal fun copyIndex(input: SyncSnapshotScopeCopy.Index) = SyncSnapshotScopeCopy(this).copyIndex(input)
 
     /** 只在实际 wire 输出时恢复完整语义，来源正文使用规范片段而不重复解码。 */
-    internal fun canonicalRecordFragments(filter: RecordFilter): Sequence<Sequence<String>> = sequence {
-        for (key in SyncPagedSnapshotRecordKeys.read(SyncPagedSnapshotRecordKeys.Read(database, filter))) {
-            val raw = SyncPagedSnapshotText.read(database, SyncPagedSnapshotText.Source.RECORD, key.rowId)
-            yield(sources.fragments(key.rowId, raw))
-        }
-    }
+    internal fun writeCanonicalRecords(bundle: String, lane: String, append: (Sequence<String>) -> Unit) =
+        SyncSnapshotOutputRows(database, sources).write(bundle, lane, append)
 
     /** 单次只读取少量 Unicode 码点，保证任何 UTF-8 字符不会被 SQL substr 截断。 */
     private fun readRecordJson(rowId: Long): String = sources.unpack(rowId,

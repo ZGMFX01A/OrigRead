@@ -13,7 +13,7 @@ internal object SyncFrozenSnapshotPages {
         val writer = SyncSnapshotPageWriter(SyncSnapshotPageWriter.Options(options.bundle, options.store,
             recordsAlreadyIndexed = true))
         for (lane in SyncReplicationLane.entries) {
-            for (fragments in options.store.canonicalRecordFragments(SyncPagedSnapshotStore.RecordFilter(options.bundle, lane.wireName))) {
+            options.store.writeCanonicalRecords(options.bundle, lane.wireName) { fragments ->
                 writer.appendIndexed(lane.wireName, fragments)
             }
         }
