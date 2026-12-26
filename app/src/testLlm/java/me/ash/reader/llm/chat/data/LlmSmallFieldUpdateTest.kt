@@ -26,10 +26,9 @@ class LlmSmallFieldUpdateTest {
 
     /** 实际扩展只认关系实体的 RELATION_SET；实体快照、增量与原操作核销必须使用同一种变更。 */
     @Test fun snapshotAndOperationAgreeOnChatRelationshipMutations() {
-        val owner = LlmSyncBusinessProjection(
-            readerDatabase = mock(), chatDatabase = mock(), localBlobStore = mock(),
-            identityBackfill = mock(), operationBuilder = mock(),
-        )
+        val chat = mock<LlmChatDatabase>()
+        val index = LlmProjectionIndex(mock(), chat, LlmCascadeRows(chat))
+        val owner = LlmSyncBusinessProjection(chat, index, LlmProjectionEntities(chat, index, LlmSmallFieldUpdate(chat)))
         val cases = mapOf(
             "conversation_article" to "RELATION_SET",
             "citation_annotation_ref" to "RELATION_SET",

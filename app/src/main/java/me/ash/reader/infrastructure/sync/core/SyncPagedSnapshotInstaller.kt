@@ -137,13 +137,12 @@ class SyncPagedSnapshotInstaller @Inject constructor(
         val committed = if (started == null) emptyMap() else READER_TYPES.associateWith { type ->
             batches.progress(SyncSnapshotReaderBatches.Phase(manifest, "entity:$type"))
         }
+        val extensionProgress = extensionProgress(started, manifest)
         val keys = ArrayList<SyncSnapshotFieldIdentity>(SyncSnapshotReaderBatches.BATCH_ROWS)
         for (record in store.records(SyncPagedSnapshotStore.RecordFilter(manifest.snapshotBundleId, kind = "ENTITY"))) {
             val type = record.value.getValue("entityType").jsonPrimitive.content
             if (SyncSnapshotRecordLane.entityLane(type) == "AI_HISTORY") {
-                val extension = extensions.firstOrNull { it.owns(type) }
-                checkNotNull(extension) { "REBASE_UNSAFE: Edition cannot materialize AI_HISTORY entity" }
-                    .validateSnapshotEntity(manifest.syncSpaceId, projection(record))
+                validateExtension(manifest, record, extensionProgress[type])
                 continue
             }
             // 同批的后一代可能已推进本地映射；已提交的早期代次不会再次写入。
@@ -161,6 +160,32 @@ class SyncPagedSnapshotInstaller @Inject constructor(
             "SNAPSHOT_DEPENDENCY_MISSING: ARTICLE_STATE requires LIBRARY"
         }
         return started
+    }
+
+    /** Chat 回执可能领先 Reader 游标。只有同一来源的未完成安装可核实已跳过的旧代。 */
+    private suspend fun extensionProgress(
+        started: SyncRecoveryCapsuleEntity?,
+        manifest: SyncPagedSnapshotManifest,
+    ): Map<String, SyncSnapshotInstallProgress?> {
+        if (started == null || !SyncSnapshotInstallJournal.sameSource(started)) return emptyMap()
+        if (manifest.lanes.none { it.replicationLaneId == SyncReplicationLane.AI_HISTORY.wireName }) return emptyMap()
+        return ENTITY_ORDER.filterNot { it in READER_TYPES }.associateWith { type ->
+            batches.progress(SyncSnapshotReaderBatches.Phase(manifest, "entity:$type"))
+        }
+    }
+
+    /** 游标只能证明旧记录不会再写入；是否已由当前根的后继取代，须由所属库的事务回执证明。 */
+    private suspend fun validateExtension(
+        manifest: SyncPagedSnapshotManifest,
+        record: SyncSnapshotRecord,
+        progress: SyncSnapshotInstallProgress?,
+    ) {
+        val entity = projection(record)
+        val extension = checkNotNull(extensions.firstOrNull { it.owns(entity.entityType) }) {
+            "REBASE_UNSAFE: Edition cannot materialize AI_HISTORY entity"
+        }
+        val resume = if (batches.pending(record.key, progress)) null else SyncProjectionResume(manifest, record.key, store)
+        extension.validateSnapshotEntity(manifest.syncSpaceId, entity, resume)
     }
 
     /** 所有记录完整验证后按父优先安装；Reader 只持有当前小批次。 */

@@ -59,6 +59,10 @@ object SyncSnapshotInstallJournal {
         checkNotNull(source.admission).requireAllowed(bundle, lanes)
     }
 
+    /** 已提交前缀的跨库证据仅属于原安装来源，本机安装也不能接管远端任务。 */
+    internal suspend fun sameSource(record: SyncRecoveryCapsuleEntity): Boolean =
+        scope(record).source == currentCoroutineContext()[Source]?.value
+
     /** 旧安装记录没有 source 字段，继续按原格式读取。 */
     private suspend fun encodeScope(bundle: SyncSnapshotBundleEntity, lanes: Set<String>): String =
         Json.encodeToString(SyncSnapshotInstalledScope(bundle.rootHash, lanes.sorted(), currentCoroutineContext()[Source]?.value))

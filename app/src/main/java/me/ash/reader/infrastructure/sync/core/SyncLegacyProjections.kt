@@ -40,7 +40,7 @@ internal class LegacyProjectionPlan(
 
     /** 破坏性写入前让扩展检查本机代次、父对象等前置条件。 */
     suspend fun validate(space: String) {
-        entities.forEach { owner(it.entityType).validateSnapshotEntity(space, it) }
+        entities.forEach { owner(it.entityType).validateSnapshotEntity(space, it, resume = null) }
         tombstones.forEach { owner(it.entityType).validateSnapshotTombstone(deletion(it)) }
     }
 

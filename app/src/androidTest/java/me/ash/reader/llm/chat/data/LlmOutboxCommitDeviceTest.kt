@@ -112,6 +112,45 @@ class LlmOutboxCommitDeviceTest {
         assertEquals(operation.operationId, retained.ownerEntitySyncId)
     }
 
+    /** 九种正式实体跨格式往返；不稳定消息与工具调用不能漏进历史，分页重放不能覆盖新编辑。 */
+    @Test fun stableHistoryRoundTripsAcrossGenesisFormats(): Unit = projectionFixture { projection ->
+        val dao = chat.rawChatDao()
+        val conversation = LlmConversationEntity(
+            id = "c", title = "对话", providerId = null, model = null, createdAt = NOW, updatedAt = NOW,
+        )
+        dao.insertConversation(conversation)
+        dao.insertConversationArticles(listOf(LlmConversationArticleEntity(
+            conversationId = "c", articleId = "a", title = "附件", originalContent = "文章正文", position = 0, createdAt = NOW,
+        )))
+        insertCitationHistory(dao, NOW)
+        val expected = projection.prepareGenesis(SPACE, "baseline", NOW)
+        val streamed = mutableListOf<SyncGenesisProjectionEntity>()
+        projection.streamGenesis(SyncProjectionGenesisStream(SPACE, "baseline", NOW) { streamed += it })
+        assertEquals(listOf(
+            "citation_annotation", "citation_annotation_ref", "citation_ref", "context_ref", "conversation",
+            "conversation_article", "evidence_block", "message", "tool_call",
+        ), expected.map { it.entityType })
+        assertEquals(expected, streamed.sortedBy { it.entityType })
+
+        dao.deleteConversation(conversation)
+        assertTrue(dao.getMessages("c").isEmpty())
+        val pages = streamed.map { entity ->
+            SyncPagedProjectionEntity(
+                space = SPACE, bundleId = "bundle", rootHash = "root", recordKey = entity.entitySyncId, entity = entity, now = NOW,
+            )
+        }
+        for (page in pages) assertTrue(projection.materializePagedEntity(page))
+        assertEquals("文章正文", dao.getConversationArticles("c").single().originalContent)
+        assertEquals("a", dao.getEvidenceBlockById("block")?.locator?.articleId)
+        assertEquals("摘录", dao.getCitationRefById("citation")?.quoteSnapshot)
+        assertEquals(expected, projection.prepareGenesis(SPACE, "restored", NOW))
+
+        val edited = checkNotNull(dao.getMessageById("m")).copy(content = "新编辑")
+        dao.updateMessage(edited)
+        assertTrue(projection.materializePagedEntity(pages.single { it.entity.entityType == "message" }))
+        assertEquals(edited, dao.getMessageById("m"))
+    }
+
     /** 本地已解除附件但尚未桥接 Reader，同代操作及两种快照都不能把它重新挂回。 */
     @Test fun unbridgedDeleteBlocksDelayedRelationAndBothSnapshotFormats(): Unit = projectionFixture { projection ->
         val old = createArticleHistory()
@@ -314,25 +353,9 @@ class LlmOutboxCommitDeviceTest {
             ))
         }
 
-        /** 组合产品投影与其真实的两库依赖；使用测试专用的正文目录。 */
-        fun projection(pages: SyncPagedSnapshotStore): LlmSyncBusinessProjection {
-            val projection = LlmSyncBusinessProjection(
-                readerDatabase = reader, chatDatabase = chat, localBlobStore = localFiles,
-                identityBackfill = LlmGenesisIdentityBackfill(reader, chat), operationBuilder = builder,
-            )
-            projection.chatRows = LlmCascadeRows(chat)
-            projection.stableOutbox = LlmStableOutbox(chat, reader)
-            projection.snapshotBodies = LlmSnapshotBodies(chat, reader, localFiles)
-            projection.pagedOperationMerge = LlmPagedOperationMerge(reader, chat, SyncSnapshotSqlRows()).also {
-                it.payloads = LlmOperationPayloads(reader, chat, localFiles)
-                it.resolver = SyncPagedFieldResolver(pages)
-            }
-            projection.pagedDeletion = LlmPagedDeletion(chat, reader, pages).also {
-                it.rows = projection.chatRows
-                it.blobs = blobs
-            }
-            return projection
-        }
+        /** 预检、合并、正文和删除均复用实际的产品依赖。 */
+        fun projection(pages: SyncPagedSnapshotStore): LlmSyncBusinessProjection =
+            LlmDeviceProjection(reader, chat, localFiles).projection(pages).also { it.operationBuilder = builder }
 
         /** 走真实附件生成、Reader 建日志与签名，保留旧代的业务引用及历史引用。 */
         suspend fun createArticleHistory(): SyncOperationEntity {

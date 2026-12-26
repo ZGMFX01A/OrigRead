@@ -44,15 +44,8 @@ interface SyncBusinessProjectionExtension {
 
     fun localBlobFile(hash: String): File? = null
 
-    suspend fun persistFetchedBlob(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        entityGeneration: Long,
-        referenceKind: String,
-        manifest: SyncBlobManifestWire,
-        bytes: ByteArray,
-    ) = Unit
+    /** 同一份下载凭据沿用授权时核对的拥有者、代次和清单。 */
+    suspend fun persistFetchedBlob(input: SyncFetchedBlob, bytes: ByteArray) = Unit
 
     suspend fun prepareGenesis(
         syncSpaceId: String,
@@ -65,12 +58,8 @@ interface SyncBusinessProjectionExtension {
         throw UnsupportedOperationException("Projection does not support paged Genesis capture")
     }
 
-    suspend fun genesisLaneFrontiers(
-        syncSpaceId: String,
-        crossDbCutId: String,
-        actorIncarnationIds: Set<String>,
-        capturedAt: Long,
-    ): Map<String, Map<String, Long>> = emptyMap()
+    /** 只追加扩展库在指定跨库切点上实际持久化的作者前缀。 */
+    suspend fun genesisLaneFrontiers(cut: SyncGenesisCut, actorIncarnationIds: Set<String>): SyncCoverage = emptyMap()
 
     suspend fun markGenesisIncluded(
         syncSpaceId: String,
@@ -109,6 +98,7 @@ interface SyncBusinessProjectionExtension {
     suspend fun validateSnapshotEntity(
         syncSpaceId: String,
         entity: SyncGenesisProjectionEntity,
+        resume: SyncProjectionResume?,
     ) = Unit
 
     suspend fun validateSnapshotTombstone(deletion: SyncProjectionDeletion) = Unit
@@ -130,6 +120,9 @@ interface SyncBusinessProjectionExtension {
     suspend fun materializeSnapshotTombstone(deletion: SyncProjectionDeletion, versionToken: String, deletedAt: Long): Boolean = false
 }
 
+/** 下载与延迟补齐使用相同的拥有者身份；文件字节不进入元数据。 */
+data class SyncFetchedBlob(val space: String, val owner: SyncBlobReferenceWire, val manifest: SyncBlobManifestWire)
+
 /** 删除见证与同一签名快照内的存活代次分开保留，不能用本机映射反推快照内容。 */
 data class SyncProjectionDeletion(
     val space: String,
@@ -148,6 +141,23 @@ data class SyncGenesisProjectionEntity(
     val generation: Long,
     val fieldsJson: String,
 )
+
+/** 只有同源未完成安装的已提交前缀可以提供此证据，旧单包和首次预检均不具备。 */
+class SyncProjectionResume internal constructor(
+    val manifest: SyncPagedSnapshotManifest,
+    val recordKey: String,
+    private val store: SyncPagedSnapshotStore,
+) {
+    /** 只取相同实体在本包内的后继记录键，不展开可能跨页的 Chat 正文。 */
+    fun successor(entity: SyncGenesisProjectionEntity, generation: Long): String? {
+        val filter = SyncPagedSnapshotStore.RecordFilter(
+            bundleId = manifest.snapshotBundleId, lane = SyncSnapshotRecordLane.entityLane(entity.entityType),
+            kind = "ENTITY", entityType = entity.entityType, entitySyncId = entity.entitySyncId, generation = generation,
+        )
+        val input = SyncPagedSnapshotRecordKeys.Read(store.database, filter)
+        return SyncPagedSnapshotRecordKeys.read(input).singleOrNull()?.key
+    }
+}
 
 /** 每个跨库完成记录只绑定当前不可变实体，不保存整 lane 正文。 */
 data class SyncPagedProjectionEntity(val space: String, val bundleId: String, val rootHash: String,

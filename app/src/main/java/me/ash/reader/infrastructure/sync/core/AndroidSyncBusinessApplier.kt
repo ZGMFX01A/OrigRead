@@ -111,19 +111,16 @@ class AndroidSyncBusinessApplier @Inject constructor(
             ?.canApplyWithoutBlob(entityType, referenceKind)
             ?: false
 
-    internal data class FetchedBlob(val space: String, val owner: SyncBlobReferenceWire, val manifest: SyncBlobManifestWire)
-
     /** 已获取字节按所有者分流；扩展域仍在自己的事务内物化。 */
-    internal suspend fun persistFetchedBlob(input: FetchedBlob, bytes: ByteArray) {
-        val (space, owner, manifest) = input
+    internal suspend fun persistFetchedBlob(input: SyncFetchedBlob, bytes: ByteArray) {
+        val (_, owner, manifest) = input
         if (owner.ownerEntityType == SyncEntityType.ARTICLE.wireName) {
             localBlobStore.putVerified(manifest.hash, bytes)
             return
         }
         val extension = projectionExtensions.firstOrNull { it.owns(owner.ownerEntityType) }
             ?: throw SyncApplyDeferredException("No Blob materializer for entity type " + owner.ownerEntityType)
-        extension.persistFetchedBlob(space, owner.ownerEntityType, owner.ownerEntitySyncId, owner.ownerEntityGeneration,
-            owner.referenceKind, manifest, bytes)
+        extension.persistFetchedBlob(input, bytes)
     }
 
     /** 延迟的扩展域内容到达时重新核对实体代次；已失效引用仅保留字节，不覆盖扩展投影。 */
@@ -137,7 +134,7 @@ class AndroidSyncBusinessApplier @Inject constructor(
         }
         val reference = SyncBlobReferenceWire(owner.replicationLaneId, owner.ownerEntityType, owner.ownerEntitySyncId,
             owner.ownerEntityGeneration, owner.referenceKind, owner.hash)
-        persistFetchedBlob(FetchedBlob(owner.syncSpaceId, reference, manifest), bytes)
+        persistFetchedBlob(SyncFetchedBlob(owner.syncSpaceId, reference, manifest), bytes)
     }
 
     /** 主动驱逐只作用于该拥有者的正文，不影响其他引用的共享字节。 */

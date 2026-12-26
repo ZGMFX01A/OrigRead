@@ -94,7 +94,7 @@ internal class SyncSessionBlobIO(
         }
         downloadBytes(request, optional) { bytes ->
             publishOwners(request, owners) { owner ->
-                val input = AndroidSyncBusinessApplier.FetchedBlob(peer.space, owner, manifest)
+                val input = SyncFetchedBlob(peer.space, owner, manifest)
                 business.persistFetchedBlob(input, bytes)
             }
         }

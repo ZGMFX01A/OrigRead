@@ -31,8 +31,8 @@ internal class LlmSnapshotBodyInventory @Inject constructor(
         """SELECT r.rowid,r.ownerEntityType,r.ownerEntitySyncId,r.ownerEntityGeneration,r.referenceKind,r.hash,m.totalBytes
             FROM sync_blob_reference r LEFT JOIN sync_blob_manifest m ON m.hash=r.hash
             WHERE r.syncSpaceId=? AND r.replicationLaneId='AI_HISTORY' AND r.rowid>?
-              AND r.referenceKind IN ('context_snapshot','context_prompt_snapshot','evidence_text','citation_quote')
-            ORDER BY r.rowid LIMIT $BATCH_ROWS""", arrayOf(space, after)).use { cursor ->
+              AND r.referenceKind IN ($KIND_PARAMETERS)
+            ORDER BY r.rowid LIMIT $BATCH_ROWS""", arrayOf(space, after, *BODY_KINDS)).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
                 check(!cursor.isNull(6)) { "SNAPSHOT_BODY_MANIFEST_MISSING" }
@@ -50,13 +50,13 @@ internal class LlmSnapshotBodyInventory @Inject constructor(
         if (mapping.generation > ref.generation) return
         check(mapping.generation == ref.generation) { "SNAPSHOT_BODY_STALE_GENERATION" }
         val owner = me.ash.reader.infrastructure.sync.core.SyncOperationCanonicalizer.sha256Hex("$space\n${ref.type}\n${ref.id}")
-        val field = field(ref.kind)
-        val current = chat.snapshotBodyDao().owner(owner).firstOrNull { it.field == field }
+        val target = LlmSnapshotBodyField.resolve(ref.type, ref.kind)
+        val current = target.existing(chat.snapshotBodyDao().owner(owner), ref.generation)
         check(current == null || current.bundleId != bundle || current.hash == ref.hash || current.generation != ref.generation) {
             "SNAPSHOT_BODY_WINNER_CONFLICT"
         }
         val same = current?.let { it.generation == ref.generation && it.hash == ref.hash && it.totalBytes == ref.bytes } == true
-        chat.snapshotBodyDao().save(LlmSnapshotBodyObligation(owner, field, bundle, space, ref.type, ref.id,
+        chat.snapshotBodyDao().save(LlmSnapshotBodyObligation(owner, target.field, bundle, space, ref.type, ref.id,
             ref.generation, ref.kind, ref.hash, ref.bytes, if (same) current!!.state else "MISSING"))
     }
 
@@ -86,16 +86,11 @@ internal class LlmSnapshotBodyInventory @Inject constructor(
         chat.snapshotBodyDao().removeField(body.ownerKey, body.field)
     }
 
-    /** 四种正文引用对应真实 Chat 列，未知引用显式拒绝。 */
-    private fun field(kind: String): String = when (kind) {
-        "context_snapshot" -> "contentSnapshot"
-        "context_prompt_snapshot" -> "promptContentSnapshot"
-        "evidence_text" -> "textSnapshot"
-        "citation_quote" -> "quoteSnapshot"
-        else -> error("SNAPSHOT_BODY_FIELD_UNSUPPORTED")
-    }
-
     companion object {
+        /** 仅查询允许正文后到的引用，和即时投影共用同一份用途列表。 */
+        private val BODY_KINDS = LlmSnapshotBodyField.kinds.toTypedArray()
+        /** 只拼接占位符，用途逐项绑定。 */
+        private val KIND_PARAMETERS = BODY_KINDS.joinToString(",") { "?" }
         /** 义务扫描只保留一批轻量元数据。 */
         private const val BATCH_ROWS = 256
     }

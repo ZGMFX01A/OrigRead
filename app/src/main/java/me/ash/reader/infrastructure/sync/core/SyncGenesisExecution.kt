@@ -206,8 +206,7 @@ class SyncGenesisExecution @Inject constructor(
         val actors = database.syncRuntimeDao().listActors(cut.syncSpaceId).map { it.actorIncarnationId }.toSet()
         val frontiers = cut.laneFrontiers.mapValues { (_, values) -> values.toMutableMap() }.toMutableMap()
         for (extension in extensions) {
-            val owned = extension.genesisLaneFrontiers(syncSpaceId = cut.syncSpaceId, crossDbCutId = cut.crossDbCutId,
-                actorIncarnationIds = actors, capturedAt = cut.capturedAt)
+            val owned = extension.genesisLaneFrontiers(cut, actors)
             for ((lane, values) in owned) {
                 val target = frontiers.getOrPut(lane) { linkedMapOf() }
                 for ((actor, sequence) in values) target[actor] = maxOf(target[actor] ?: 0L, sequence)

@@ -5,7 +5,6 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import javax.inject.Inject
 import me.ash.reader.infrastructure.db.AndroidDatabase
-import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
 import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
 import me.ash.reader.infrastructure.sync.core.SyncOperationCanonicalizer
 import me.ash.reader.infrastructure.sync.core.SyncPagedProjectionEntity
@@ -39,15 +38,9 @@ internal class LlmSnapshotBodies @Inject constructor(
         if (refs.none { it.referenceKind == input.referenceKind && it.hash == input.hash }) return false
         val mapping = chat.syncIdentityMappingDao().findBySyncId(input.space, input.type, input.id) ?: return false
         if (mapping.generation != input.generation) return false
-        val field = when (input.referenceKind) {
-            "context_snapshot" -> "contentSnapshot"
-            "context_prompt_snapshot" -> "promptContentSnapshot"
-            "evidence_text" -> "textSnapshot"
-            "citation_quote" -> "quoteSnapshot"
-            else -> return false
-        }
-        val existing = chat.snapshotBodyDao().owner(owner).firstOrNull { it.field == field }
-        val body = LlmSnapshotBodyObligation(owner, field, existing?.bundleId ?: "", input.space, input.type, input.id,
+        val target = LlmSnapshotBodyField.resolve(input.type, input.referenceKind)
+        val existing = target.existing(chat.snapshotBodyDao().owner(owner), input.generation)
+        val body = LlmSnapshotBodyObligation(owner, target.field, existing?.bundleId ?: "", input.space, input.type, input.id,
             input.generation, input.referenceKind, input.hash, input.totalBytes, "VERIFIED_FILE")
         chat.snapshotBodyDao().save(body)
         return true
@@ -56,7 +49,8 @@ internal class LlmSnapshotBodies @Inject constructor(
     /** 即使跨库 receipt 已存在，也从固定实体载荷重建当前正文义务。 */
     suspend fun register(options: SyncPagedProjectionEntity) {
         val entity = options.entity
-        for (ref in SyncBlobPayloadCodec.references(entity.fieldsJson).filter { it.referenceKind in BODY_KINDS }) {
+        for (ref in LlmSnapshotBodyField.references(entity.entityType, entity.fieldsJson)) {
+            if (ref.referenceKind !in LlmSnapshotBodyField.kinds) continue
             chat.snapshotBodyDao().save(LlmSnapshotBodyObligation(ownerKey(options.space, entity.entityType, entity.entitySyncId),
                 ref.field, options.bundleId, options.space, entity.entityType, entity.entitySyncId, entity.generation,
                 ref.referenceKind, ref.manifest.hash, ref.manifest.totalBytes, "MISSING"))
@@ -113,7 +107,8 @@ internal class LlmSnapshotBodies @Inject constructor(
         check(refs.count { it.referenceKind == body.referenceKind } == 1 &&
             refs.any { it.referenceKind == body.referenceKind && it.hash == body.hash }) { "SNAPSHOT_BODY_WINNER_CHANGED" }
         val obligation = chat.snapshotBodyDao().owner(body.ownerKey).firstOrNull { it.field == body.field }
-        check(obligation?.generation == body.generation && obligation?.hash == body.hash) { "SNAPSHOT_BODY_OBLIGATION_CHANGED" }
+        check(obligation?.generation == body.generation && obligation.hash == body.hash &&
+            obligation.referenceKind == body.referenceKind) { "SNAPSHOT_BODY_OBLIGATION_CHANGED" }
     }
 
     /** 完成前逐拥有者补齐并校验真实正文，合法零字节正文仍按其摘要判断。 */
@@ -137,8 +132,6 @@ internal class LlmSnapshotBodies @Inject constructor(
     fun ownerKey(space: String, type: String, id: String): String = SyncOperationCanonicalizer.sha256Hex("$space\n$type\n$id")
 
     companion object {
-        /** AI 正文允许 metadata 先落盘，但这些引用不能用空文本满足完成条件。 */
-        private val BODY_KINDS = setOf("context_snapshot", "context_prompt_snapshot", "evidence_text", "citation_quote")
         /** 控制验收查询的轻量义务批次，不汇总全部 AI 正文。 */
         private const val OWNER_BATCH_ROWS = 256
     }
