@@ -4,7 +4,10 @@ import java.io.InputStreamReader
 import java.nio.charset.CodingErrorAction
 
 /** 收页索引处于不可安装的 INDEXING 状态，固定页逐批转换并原子登记恢复位置。 */
-internal class SyncSnapshotReceivedIndex(private val store: SyncPagedSnapshotStore) {
+internal class SyncSnapshotReceivedIndex(
+    private val store: SyncPagedSnapshotStore,
+    private val batch: SyncSnapshotReceivedBatch,
+) {
     private val progress = SyncSnapshotBatchProgress(store.database)
     private data class Entry(val position: Long, val record: SyncSnapshotRecordPersistence.Prepared, val bytes: Int)
     private data class Line(val position: Long, val text: String)
@@ -70,10 +73,7 @@ internal class SyncSnapshotReceivedIndex(private val store: SyncPagedSnapshotSto
     private fun commit(bundle: String, phase: String, entries: List<Entry>) {
         progress.commit(SyncSnapshotBatchProgress.Batch(bundle, phase, entries.last().position.toString(),
             rows = entries.size.toLong(), bytes = entries.sumOf { it.bytes.toLong() })) {
-            for (entry in entries) {
-                SyncSnapshotCancellation.checkpoint()
-                check(store.writePrepared(entry.record)) { "SNAPSHOT_CORRUPTED: duplicate Snapshot business record" }
-            }
+            batch.write(entries.map { it.record })
         }
     }
 

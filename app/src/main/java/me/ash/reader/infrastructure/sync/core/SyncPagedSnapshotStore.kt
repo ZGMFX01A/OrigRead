@@ -112,7 +112,7 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
         // 旧 VERIFIED 页升级派生索引也会扩张磁盘，不能依赖仅新接收路径创建的预约。
         lifecycle.budget.reserve(manifest.snapshotBundleId,
             manifest.lanes.sumOf { it.pageHashes.size.toLong() * SNAPSHOT_PAGE_BYTES })
-        SyncSnapshotReceivedIndex(this).build(manifest)
+        SyncSnapshotReceivedIndex(this, SyncSnapshotReceivedBatch(database, sources)).build(manifest)
         validateAssociations(manifest.snapshotBundleId)
     }
 
