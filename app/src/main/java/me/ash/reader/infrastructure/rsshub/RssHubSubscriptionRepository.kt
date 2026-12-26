@@ -64,12 +64,16 @@ class RssHubSubscriptionRepository private constructor(
         return true
     }
 
-    fun descriptor(feedId: String): RssHubSubscriptionDescriptor? {
-        val encoded = preferences.getString(DESCRIPTOR_PREFIX + feedId, null)
-        if (!encoded.isNullOrBlank()) decode(encoded)?.let { return withExplicitRoute(it) }
-        return preferences.getString(KEY_PREFIX + feedId, null)
-            ?.takeIf(String::isNotBlank)
-            ?.let { withExplicitRoute(RssHubSubscriptionDescriptor(originalInput = it)) }
+    /** 抓取和去重需要路由解析；快照只同步原始输入，不依赖本机当前可用实例。 */
+    fun descriptor(feedId: String): RssHubSubscriptionDescriptor? =
+        stored(feedId) { preferences.getString(it, null) }?.let(::withExplicitRoute)
+
+    /** 仅没有描述的旧版备份读取来源键；描述损坏必须显式暴露，不能悄悄替换成陈旧地址。 */
+    private fun stored(feedId: String, read: (String) -> String?): RssHubSubscriptionDescriptor? {
+        val encoded = read(DESCRIPTOR_PREFIX + feedId)
+        if (encoded != null) return decode(encoded)
+        val original = read(KEY_PREFIX + feedId)?.takeIf(String::isNotBlank) ?: return null
+        return RssHubSubscriptionDescriptor(originalInput = original)
     }
 
     // Older backups and remote CONFIG carry only originalInput. Reconstruct explicit routes
@@ -110,15 +114,20 @@ class RssHubSubscriptionRepository private constructor(
         }
     }
 
-    /** Only user/config provenance is synchronized; resolver success/cooldown state lives elsewhere. */
-    fun listSyncSources(feedIds: Set<String>): Map<String, String> =
-        feedIds.mapNotNull { feedId ->
-            sourceUrl(feedId)?.let { sourceUrl -> feedId to sourceUrl }
-        }.toMap()
+    /** 一次读取配置命名空间，按指定账户的 Feed 顺序导出，避免为每个普通订阅执行两次 SQL。 */
+    fun listSyncSources(feedIds: Set<String>): Map<String, String> {
+        if (feedIds.isEmpty()) return emptyMap()
+        val values = preferences.all
+        return buildMap {
+            for (feed in feedIds) {
+                val descriptor = stored(feed) { values[it] as String? }
+                if (descriptor != null) put(feed, descriptor.originalInput)
+            }
+        }
+    }
 
     /** 导出指定账户订阅所对应的原始页面 URL。 */
-    fun exportMappings(feedIds: Set<String>): Map<String, String> =
-        feedIds.mapNotNull { feedId -> sourceUrl(feedId)?.let { feedId to it } }.toMap()
+    fun exportMappings(feedIds: Set<String>): Map<String, String> = listSyncSources(feedIds)
 
     fun exportDescriptors(feedIds: Set<String>): Map<String, RssHubSubscriptionDescriptor> =
         feedIds.mapNotNull { feedId -> descriptor(feedId)?.let { feedId to it } }.toMap()
@@ -164,17 +173,17 @@ class RssHubSubscriptionRepository private constructor(
             .put("lastResolvedUrl", value.lastResolvedUrl)
             .toString()
 
-    private fun decode(value: String): RssHubSubscriptionDescriptor? =
-        runCatching {
-            val json = JSONObject(value)
-            RssHubSubscriptionDescriptor(
-                originalInput = json.getString("originalInput"),
-                routePath = json.optNullableString("routePath"),
-                preferredInstance = json.optNullableString("preferredInstance"),
-                lastResolvedInstance = json.optNullableString("lastResolvedInstance"),
-                lastResolvedUrl = json.optNullableString("lastResolvedUrl"),
-            )
-        }.getOrNull()
+    /** 解析持久描述时保留旧版可选字段；必填来源缺失由 JSON 解析器明确报错。 */
+    private fun decode(value: String): RssHubSubscriptionDescriptor {
+        val json = JSONObject(value)
+        return RssHubSubscriptionDescriptor(
+            originalInput = json.getString("originalInput"),
+            routePath = json.optNullableString("routePath"),
+            preferredInstance = json.optNullableString("preferredInstance"),
+            lastResolvedInstance = json.optNullableString("lastResolvedInstance"),
+            lastResolvedUrl = json.optNullableString("lastResolvedUrl"),
+        )
+    }
 
     private fun JSONObject.optNullableString(key: String): String? =
         opt(key)
@@ -183,8 +192,11 @@ class RssHubSubscriptionRepository private constructor(
             ?.takeIf(String::isNotBlank)
 
     private companion object {
+        /** 旧偏好与主库配置迁移共用的命名空间。 */
         const val PREFERENCES_NAME = "rsshub_subscriptions"
+        /** 历史版本仅保存原始订阅 URL。 */
         const val KEY_PREFIX = "source_url_"
+        /** 当前版本额外记录解析路径和实例绑定。 */
         const val DESCRIPTOR_PREFIX = "descriptor_"
     }
 }

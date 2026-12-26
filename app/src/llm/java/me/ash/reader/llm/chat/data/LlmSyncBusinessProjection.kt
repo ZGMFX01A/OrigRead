@@ -94,6 +94,7 @@ class LlmSyncBusinessProjection @Inject constructor(
     override fun owns(entityType: String): Boolean =
         SyncEntityType.fromWireName(entityType) in ownedTypes
 
+    /** 身份只在冻结前对活库回填，固定副本和后续业务修改互不影响。 */
     override suspend fun prepareRawGenesis(space: String, now: Long) { identityBackfill.backfill(space, now) }
     override suspend fun freezeRawGenesis(cut: me.ash.reader.infrastructure.sync.core.SyncGenesisCut) = frozenGenesis.freeze(cut.crossDbCutId)
     override fun rawGenesisReady(cut: String): Boolean = frozenGenesis.ready(cut)
@@ -298,9 +299,8 @@ class LlmSyncBusinessProjection @Inject constructor(
         )
     }
 
-    /** 分页捕获在既有 Genesis barrier 内逐条输出，不读取全库消息和引用数组。 */
+    /** 切点释放后只读取已冻结的两库，不能在转换期间再次回填活库。 */
     override suspend fun streamGenesis(options: me.ash.reader.infrastructure.sync.core.SyncProjectionGenesisStream) {
-        identityBackfill.backfill(options.syncSpaceId, options.now)
         pagedGenesisSource.forEach { seed ->
             options.consume(prepareGenesisEntity(seed, options))
         }

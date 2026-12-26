@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.never
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
@@ -72,6 +73,31 @@ class RssHubSubscriptionRepositoryTest {
         verify(editor).commit()
     }
 
+    /** 普通订阅、旧来源与完整描述共享同一次读取；不解析用户未选中的其他账户数据。 */
+    @Test fun bulkSyncUsesOneSnapshotAndKeepsLegacySources() {
+        val preferences = mock<SharedPreferences>()
+        val context = mock<Context>()
+        whenever(context.getSharedPreferences(any(), any())).thenReturn(preferences)
+        whenever(preferences.all).thenReturn(mutableMapOf(
+            "source_url_old" to "rsshub://old",
+            "source_url_new" to "rsshub://stale",
+            "descriptor_new" to """{"originalInput":"rsshub://selected"}""",
+            "descriptor_other" to "not selected",
+        ))
+        val repository = RssHubSubscriptionRepository(context, mock())
+        val result = repository.listSyncSources(linkedSetOf("new", "ordinary", "old"))
+        assertEquals(listOf("new" to "rsshub://selected", "old" to "rsshub://old"), result.toList())
+        verify(preferences).all
+        verify(preferences, never()).getString(any(), anyOrNull())
+    }
+
+    /** 描述损坏不能将旧来源冒充为明确同步的新值。 */
+    @Test(expected = org.json.JSONException::class)
+    fun corruptDescriptorCannotExportStaleSource() {
+        val repository = repository(initialValues = mapOf("source_url_feed" to "rsshub://stale", "descriptor_feed" to "{}"))
+        repository.listSyncSources(setOf("feed"))
+    }
+
     private fun repository(
         editor: SharedPreferences.Editor = mock(),
         initialValues: Map<String, String> = emptyMap(),
@@ -80,6 +106,8 @@ class RssHubSubscriptionRepositoryTest {
         val values = initialValues.toMutableMap()
         val preferences = mock<SharedPreferences>()
         whenever(preferences.all).thenAnswer { values.toMap() }
+        // 删除会先检查新旧键是否存在；与 getString、edit 共用相同的已提交内容。
+        whenever(preferences.contains(any())).thenAnswer { values.containsKey(it.getArgument<String>(0)) }
         whenever(preferences.edit()).thenReturn(editor)
         whenever(preferences.getString(any(), anyOrNull())).thenAnswer { invocation ->
             values[invocation.getArgument<String>(0)] ?: invocation.getArgument<String?>(1)

@@ -12,8 +12,15 @@ import me.ash.reader.domain.model.feed.Feed
 // 分块保留 SQLite 参数余量，链接完整查询和专用去重查询共用。
 private const val ARTICLE_LINK_QUERY_CHUNK_SIZE = 800
 
+/** 回填同步身份只需要文章的本地键、来源与链接，不读取正文或摘要。 */
+data class ArticleIdentityLink(val id: String, val feedId: String, val link: String)
+
 /** 文章身份、链接去重与完整内容查询。 */
 interface ArticleLookupQueries {
+
+    /** 和完整文章查询保留相同的账户范围和顺序。 */
+    @Query("SELECT id, feedId, link FROM article WHERE accountId=:accountId ORDER BY date ASC, id ASC")
+    suspend fun queryIdentityLinks(accountId: Int): List<ArticleIdentityLink>
 
     /** Edition 同机同步需要按当前账户导出完整文章快照；只返回 Article 本体，不加载 Feed 关系。 */
     @Query(

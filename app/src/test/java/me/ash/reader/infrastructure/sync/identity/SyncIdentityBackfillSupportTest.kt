@@ -10,36 +10,24 @@ class SyncIdentityBackfillSupportTest {
     fun `backfill is idempotent fills missing canonical key and never rewrites conflicting key`() = runBlocking {
         val dao = FakeMappingDao()
         val first =
-            SyncIdentityBackfillSupport.backfillType(
-                dao = dao,
-                syncSpaceId = "space-1",
-                entityType = SyncEntityType.FEED,
-                seeds = listOf(SyncIdentitySeed(localId = "feed-local", canonicalKey = null)),
-                now = 10,
-            )
+            SyncIdentityBackfillSupport(dao, "space-1", 10).fill(SyncEntityType.FEED) {
+                listOf(SyncIdentitySeed(localId = "feed-local", canonicalKey = null))
+            }.report
         assertEquals(1, first.created)
         val stableSyncId = dao.findByLocalId("space-1", "feed", "feed-local")!!.syncId
 
         val filled =
-            SyncIdentityBackfillSupport.backfillType(
-                dao = dao,
-                syncSpaceId = "space-1",
-                entityType = SyncEntityType.FEED,
-                seeds = listOf(SyncIdentitySeed(localId = "feed-local", canonicalKey = "feed:v1:first")),
-                now = 20,
-            )
+            SyncIdentityBackfillSupport(dao, "space-1", 20).fill(SyncEntityType.FEED) {
+                listOf(SyncIdentitySeed(localId = "feed-local", canonicalKey = "feed:v1:first"))
+            }.report
         assertEquals(0, filled.created)
         assertEquals(1, filled.canonicalKeysFilled)
         assertEquals(stableSyncId, dao.findByLocalId("space-1", "feed", "feed-local")!!.syncId)
 
         val conflict =
-            SyncIdentityBackfillSupport.backfillType(
-                dao = dao,
-                syncSpaceId = "space-1",
-                entityType = SyncEntityType.FEED,
-                seeds = listOf(SyncIdentitySeed(localId = "feed-local", canonicalKey = "feed:v1:changed")),
-                now = 30,
-            )
+            SyncIdentityBackfillSupport(dao, "space-1", 30).fill(SyncEntityType.FEED) {
+                listOf(SyncIdentitySeed(localId = "feed-local", canonicalKey = "feed:v1:changed"))
+            }.report
         assertEquals(0, conflict.created)
         assertEquals(0, conflict.canonicalKeysFilled)
         assertEquals(1, conflict.conflicts.size)
@@ -60,17 +48,40 @@ class SyncIdentityBackfillSupportTest {
         val mappingDao = FakeMappingDao()
         val uuid = "123e4567-e89b-42d3-a456-426614174000"
         repeat(2) {
-            SyncIdentityBackfillSupport.backfillType(
-                dao = mappingDao,
-                syncSpaceId = "space-1",
-                entityType = SyncEntityType.MESSAGE,
-                seeds = listOf(SyncIdentitySeed(localId = uuid, preferredSyncId = uuid)),
-                now = 10L + it,
-            )
+            SyncIdentityBackfillSupport(mappingDao, "space-1", 10L + it).fill(SyncEntityType.MESSAGE) {
+                listOf(SyncIdentitySeed(localId = uuid, preferredSyncId = uuid))
+            }
         }
         val rows = mappingDao.findByType("space-1", "message")
         assertEquals(1, rows.size)
         assertEquals(uuid, rows.single().syncId)
+    }
+    /** 重试时整批复用旧键，不能按文章逐个查询或用新链接改写既有身份。 */
+    @Test fun unchangedArticlesUseOneMappingQuery() = runBlocking {
+        val dao = FakeMappingDao()
+        val batch = SyncIdentityBackfillSupport(dao, "space-1", 20)
+        val ids = List(128) { "item-$it" }
+        val first = batch.fill(SyncEntityType.ARTICLE) { ids.map { SyncIdentitySeed(it, "original-$it") } }
+        val initialReads = dao.typeQueries
+        val again = batch.fill(SyncEntityType.ARTICLE) { prior ->
+            ids.map { SyncIdentitySeed(it, prior.getValue(it).canonicalKey) }
+        }
+        assertEquals(first.rows, again.rows)
+        assertEquals(ids.size, again.report.scanned)
+        assertEquals(0, again.report.created)
+        assertEquals(1, dao.typeQueries - initialReads)
+        assertEquals(0, dao.localQueries)
+    }
+
+    /** 首选 UUID 已被其他实体占用时，冲突必须使事务失败，不能返回另一实体的关系端点。 */
+    @Test fun conflictingPreferredIdCannotOmitRelationEndpoint() = runBlocking {
+        val batch = SyncIdentityBackfillSupport(FakeMappingDao(), "space-1", 10L)
+        val collision = runCatching {
+            batch.fill(SyncEntityType.CITATION_REF) {
+                listOf("first", "second").map { SyncIdentitySeed(it, preferredSyncId = "same") }
+            }
+        }.exceptionOrNull()
+        assertTrue(collision is IllegalStateException && collision.message.orEmpty().contains("second"))
     }
 }
 
@@ -89,6 +100,8 @@ private class FakeSpaceDao : SyncSpaceDao {
 
 private class FakeMappingDao : SyncIdentityMappingDao {
     private val rows = mutableListOf<SyncIdentityMappingEntity>()
+    var typeQueries = 0
+    var localQueries = 0
 
     override suspend fun insert(mapping: SyncIdentityMappingEntity) {
         check(canInsert(mapping))
@@ -121,8 +134,10 @@ private class FakeMappingDao : SyncIdentityMappingDao {
         }
     }
 
-    override suspend fun findByType(syncSpaceId: String, entityType: String): List<SyncIdentityMappingEntity> =
-        rows.filter { it.syncSpaceId == syncSpaceId && it.entityType == entityType }.sortedBy { it.localId }
+    override suspend fun findByType(syncSpaceId: String, entityType: String): List<SyncIdentityMappingEntity> {
+        typeQueries++
+        return rows.filter { it.syncSpaceId == syncSpaceId && it.entityType == entityType }.sortedBy { it.localId }
+    }
 
     override fun observeByTypes(
         syncSpaceId: String,
@@ -137,10 +152,12 @@ private class FakeMappingDao : SyncIdentityMappingDao {
         syncSpaceId: String,
         entityType: String,
         localId: String,
-    ): SyncIdentityMappingEntity? =
-        rows.firstOrNull {
+    ): SyncIdentityMappingEntity? {
+        localQueries++
+        return rows.firstOrNull {
             it.syncSpaceId == syncSpaceId && it.entityType == entityType && it.localId == localId
         }
+    }
 
     override suspend fun findBySyncId(
         syncSpaceId: String,
