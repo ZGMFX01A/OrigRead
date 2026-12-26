@@ -82,6 +82,13 @@ class SyncSnapshotMetadataSource @Inject constructor(
             val id = row.getValue("ownerEntitySyncId").jsonPrimitive.content
             val generation = row.getValue("ownerEntityGeneration").jsonPrimitive.long
             val members = aliases.componentMembers(options.context.cut.syncSpaceId, type, id, generation)
+            // 单一身份的旧库可同时持有多份真实引用，最终胜者由 FIELD_VERSION 决定，不能只看 ENTITY 的首个 hash。
+            if (members.size > 1 && type == "article" &&
+                row.getValue("referenceKind").jsonPrimitive.content == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND) {
+                val filter = SyncPagedSnapshotStore.RecordFilter(options.bundleId, lane, "ENTITY", type, id, generation)
+                appendArticleReference(options.context.writer, filter, row)
+                return@forEach
+            }
             for (member in members) {
                 val owner = store.records(SyncPagedSnapshotStore.RecordFilter(options.bundleId, lane, "ENTITY", type, member, generation)).firstOrNull()
                 if (owner != null) appendReference(options.context.writer, lane, JsonObject(row + ("ownerEntitySyncId" to kotlinx.serialization.json.JsonPrimitive(member))))
@@ -91,7 +98,18 @@ class SyncSnapshotMetadataSource @Inject constructor(
         appendManifests(options)
     }
 
-    /** 共享业务行的多个逻辑身份各保留真实 owner 引用，重复引用由记录索引去重。 */
+    /** 正文只保留本身份同代 ENTITY 的真实引用，不能将整组 hash 复制到每个别名。 */
+    internal fun appendArticleReference(
+        writer: SyncSnapshotPageWriter,
+        filter: SyncPagedSnapshotStore.RecordFilter,
+        row: JsonObject,
+    ) {
+        val entity = store.records(filter).firstOrNull() ?: return
+        val selected = entity.value.getValue("fields").jsonObject["fullContentHash"]
+        if (selected == row.getValue("hash")) appendReference(writer, checkNotNull(filter.lane), row)
+    }
+
+    /** 引用保留原始协议字段，重复引用由记录索引去重。 */
     private fun appendReference(writer: SyncSnapshotPageWriter, lane: String, row: JsonObject) {
         val fields = listOf("replicationLaneId", "ownerEntityType", "ownerEntitySyncId", "ownerEntityGeneration", "referenceKind", "hash")
         writer.append(lane, "BLOB_REFERENCE", JsonObject(fields.associateWith { row.getValue(it) }))

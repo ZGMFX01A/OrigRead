@@ -2,104 +2,146 @@ package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
-/** Reader 增量和快照 tail 都使用当前实体/字段磁盘候选，不重新聚合整库正文。 */
+/** 在调用者的业务事务中保留历史、写入胜者；批量 UPSERT 只查一次实体日志和离线队列。 */
 class SyncRetainedFieldMerge @Inject constructor(
     private val database: AndroidDatabase,
-    private val rows: SyncSnapshotSqlRows,
+    rows: SyncSnapshotSqlRows,
     private val fields: SyncFieldStateRows,
 ) {
     @Inject lateinit var resolver: SyncPagedFieldResolver
+    @Inject lateinit var aliases: AndroidSyncAliasResolver
     @Inject lateinit var feedConfigs: SyncFeedConfigProjection
-    data class Options(val operation: SyncOperationEntity, val field: String, val valueJson: String,
-        val current: SyncFieldVersionEntity?, val policy: SyncGenesisMergePolicy)
+    private val history = ReaderFieldHistory(database, rows)
 
-    /** 保留真实历史及当前候选，再从完整因果极大集裁决并写回 winner。 */
-    suspend fun resolve(input: Options): SyncFieldCandidate {
-        val operation = input.operation
-        retainHistory(input)
-        input.current?.takeIf { it.entityGeneration == operation.entityGeneration }?.let { persist(input, fields.candidate(it)) }
-        persist(input, SyncFieldCandidate(input.field, input.valueJson,
-            SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence), SyncVersionSource.OPERATION,
-            causalContextJson = operation.causalContextJson, logicalClock = operation.logicalClock))
-        val field = SyncFieldStateRows.Field(operation.syncSpaceId, operation.entityType, operation.entitySyncId, input.field)
-        val record = resolver.resolveRecords(input.field, { fields.candidates(SyncFieldStateRows.Candidates(field, operation.entityGeneration)) }, input.policy)
-        val value = record.value
-        val candidate = SyncFieldCandidate(input.field, value.getValue("valueJson").jsonPrimitive.content,
-            value.getValue("versionToken").jsonPrimitive.content, SyncVersionToken.source(value.getValue("versionToken").jsonPrimitive.content),
-            causalContextJson = value["causalContextJson"]?.takeUnless { it == kotlinx.serialization.json.JsonNull }?.jsonPrimitive?.content,
-            logicalClock = value.getValue("logicalClock").jsonPrimitive.long)
-        database.syncInboxDao().upsertFieldVersion(version(input, candidate))
-        return projectConfig(input, SyncFeedConfigProjection.Current(
-            SyncFieldStateRows.Candidates(field, operation.entityGeneration), candidate))
+    /** 历史、GC 后的当前值和新操作均进入同一寄存器；不以到达顺序覆盖字段。 */
+    internal suspend fun resolve(
+        operation: SyncOperationEntity,
+        changes: Map<String, JsonElement>,
+        current: Map<String, SyncFieldVersionEntity>,
+    ): Map<String, SyncFieldCandidate> {
+        val entity = ReaderEntityKey(operation)
+        val dao = database.syncInboxDao()
+        if (current.isNotEmpty()) dao.upsertFieldCandidates(current.values.map(::SyncFieldCandidateEntity))
+        history.retain(entity, changes.keys)
+        val now = System.currentTimeMillis()
+        val token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
+        val candidates = changes.map { (field, value) ->
+            val incoming = SyncFieldVersionEntity(entity.space, entity.type, entity.id, field, entity.generation,
+                token, operation.operationId, SyncOperationCanonicalizer.canonicalJson(value.toString()), now,
+                operation.causalContextJson, operation.logicalClock)
+            SyncFieldCandidateEntity(incoming)
+        }
+        dao.upsertFieldCandidates(candidates)
+        val winners = changes.keys.associateWith { field ->
+            val scope = entity.candidates(field)
+            val winner = checkNotNull(select(listOf(scope))) { "No retained candidate for ${entity.type}/$field" }
+            winner.copy(updatedAt = now)
+        }
+        // 裁决使用的候选已经落盘；只更新胜者行，避免 DAO 再次插入同一候选。
+        dao.upsertFieldVersionRows(winners.values.toList())
+        return winners.mapValues { (field, winner) -> projectConfig(entity.candidates(field), winner) }
     }
 
-    /** 别名另一身份的真实离线历史也必须先保留，不能让本次 tail 覆盖尚未构建的配置。 */
-    private suspend fun projectConfig(input: Options, current: SyncFeedConfigProjection.Current): SyncFieldCandidate {
-        val groups = feedConfigs.groups(current) ?: return current.candidate
-        for (group in groups.filter { it != current.field }) {
-            val scope = input.copy(operation = input.operation.copy(entitySyncId = group.field.entitySyncId, entityGeneration = group.generation))
-            retainHistory(scope)
-            fields.find(group.field)?.takeIf { it.entityGeneration == group.generation }?.let { persist(scope, fields.candidate(it)) }
+    /** 撤销只补充本代次的合法历史；直接从胜者行取来源，不再回扫 Inbox 或逐条反查签名。 */
+    internal suspend fun replacement(current: SyncFieldVersionEntity, revoked: Set<String>): SyncFieldVersionEntity? {
+        val entity = ReaderEntityKey(current)
+        // 撤销败选来源时，未被撤销的当前寄存器也必须参加重裁，包括已压缩的版本。
+        if (current.sourceOperationId !in revoked) persist(current)
+        history.retain(entity, setOf(current.fieldId))
+        return select(listOf(entity.candidates(current.fieldId)), revoked)
+    }
+
+    /** 旧值捕获与最终投影必须基于同一组存活身份，只查一次别名图。 */
+    internal suspend fun component(entity: ReaderEntityKey, changed: Set<String>): List<ReaderEntityKey> {
+        if (entity.type !in LIBRARY_TYPES || SYNC_ARTICLE_FULL_CONTENT_FIELD in changed) return listOf(entity)
+        val members = aliases.componentMembers(entity.space, entity.type, entity.id, entity.generation)
+        return members.map { entity.copy(id = it) }.filter { it == entity || live(it) }
+    }
+
+    /** 同代存活别名联合决定共享行的值；各身份寄存器仍只保存自己的胜者。 */
+    internal suspend fun shared(
+        patch: ReaderPatch,
+        active: List<ReaderEntityKey>,
+        revoked: Set<String> = emptySet(),
+    ): ReaderPatch {
+        val entity = patch.entity
+        if (active.size <= 1) return patch
+        for (member in active) {
+            if (member == entity) continue
+            val prior = fields.current(member, patch.values.keys)
+            if (prior.isNotEmpty()) database.syncInboxDao().upsertFieldCandidates(prior.values.map(::SyncFieldCandidateEntity))
+            history.retain(member, patch.values.keys)
+        }
+        val winners = patch.values.keys.mapNotNull { field ->
+            val scopes = active.map { it.candidates(field) }
+            select(scopes, revoked)?.let { field to it }
+        }.toMap()
+        return ReaderPatch(entity,
+            patch.values + winners.mapValues { Json.parseToJsonElement(it.value.valueJson) },
+            patch.tokens + winners.mapValues { it.value.versionToken },
+            winners.mapValues { ReaderEntityKey(it.value) })
+    }
+
+    /** 没有直接映射时，别名可借同代业务行；墓碑和已复活的新代次都不能参与旧代裁决。 */
+    private suspend fun live(entity: ReaderEntityKey): Boolean {
+        val tombstone = database.syncInboxDao().findTombstone(entity.space, entity.type, entity.id)
+        if (tombstone != null && tombstone.entityGeneration >= entity.generation) return false
+        val direct = database.syncIdentityMappingDao().findBySyncId(entity.space, entity.type, entity.id)
+        return direct == null || direct.generation == entity.generation
+    }
+
+    /** 单一候选无需二次读取；长历史仍由分页裁决器在轻量因果索引中选择。 */
+    private fun select(scopes: List<SyncFieldStateRows.Candidates>, revoked: Set<String> = emptySet()): SyncFieldVersionEntity? {
+        val records = {
+            scopes.asSequence().flatMap(fields::candidates).filterNot { record ->
+                revoked.isNotEmpty() && record.value["sourceOperationId"]?.jsonPrimitive?.contentOrNull in revoked
+            }
+        }
+        val cursor = records().iterator()
+        if (!cursor.hasNext()) return null
+        val first = cursor.next()
+        if (!cursor.hasNext()) return fields.selected(first)
+        // 第一次遍历接续已打开的迭代；裁决器仅为读取最终胜者才重开序列。
+        var initial = true
+        val selected = resolver.resolveRecords(scopes.first().field.fieldId, {
+            if (!initial) records() else {
+                initial = false
+                sequenceOf(first) + cursor.asSequence()
+            }
+        })
+        return fields.selected(selected)
+    }
+
+    /** 同一 Feed 的别名按组件联合投影，但不把另一个身份的胜者搬到本寄存器。 */
+    private suspend fun projectConfig(scope: SyncFieldStateRows.Candidates, winner: SyncFieldVersionEntity): SyncFieldCandidate {
+        val candidate = SyncFieldCandidate(winner.fieldId, winner.valueJson, winner.versionToken,
+            SyncVersionToken.source(winner.versionToken), causalContextJson = winner.causalContextJson,
+            logicalClock = winner.logicalClock ?: GENESIS_CLOCK)
+        val current = SyncFeedConfigProjection.Current(scope, candidate)
+        val groups = feedConfigs.groups(current) ?: return candidate
+        if (groups.size == 1) return candidate
+        for (group in groups) {
+            if (group == scope) continue
+            val field = group.field
+            val entity = ReaderEntityKey(field.syncSpaceId, field.entityType, field.entitySyncId, group.generation)
+            fields.find(field)?.takeIf { it.entityGeneration == group.generation }?.let { persist(it) }
+            history.retain(entity, setOf(field.fieldId))
         }
         return feedConfigs.project(current, groups)
     }
 
-    /** 原日志和 pending Outbox 只扫描当前实体代次；每条 payload 独立分段读取。 */
-    private suspend fun retainHistory(input: Options) {
-        val operation = input.operation
-        val sql = database.openHelper.writableDatabase
-        val args = arrayOf(operation.syncSpaceId, operation.entityType, operation.entitySyncId, operation.entityGeneration)
-        rows.forEachRowId(SyncSnapshotSqlRows.Selection(sql, """SELECT o.rowid FROM sync_operation_log o
-            WHERE o.syncSpaceId=? AND o.entityType=? AND o.entitySyncId=? AND o.entityGeneration=? AND o.buildStatus<>'REJECTED'
-            AND NOT EXISTS(SELECT 1 FROM sync_inbox_operation i WHERE i.operationId=o.operationId AND i.state<>'APPLIED') ORDER BY o.rowid""", args)) { id ->
-            val prior = SyncSnapshotOperationRow.decode(rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_operation_log", id)))
-            appendPayload(input, prior)
-        }
-        rows.forEachRowId(SyncSnapshotSqlRows.Selection(sql, """SELECT rowid FROM sync_outbox WHERE syncSpaceId=? AND entityType=?
-            AND entitySyncId=? AND entityGeneration=? AND status='PENDING_BUILD' AND genesisIncludedAt IS NULL ORDER BY rowid""", args)) { id ->
-            val row = rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_outbox", id))
-            appendPayload(input, operation.copy(operationType = row.getValue("mutationType").jsonPrimitive.content,
-                payloadJson = row.getValue("payloadJson").jsonPrimitive.content, actorIncarnationId = row.getValue("actorIncarnationId").jsonPrimitive.content,
-                replicationLaneId = row.getValue("replicationLaneId").jsonPrimitive.content, sequence = row.getValue("sequence").jsonPrimitive.long,
-                causalContextJson = row.getValue("causalContextJson").jsonPrimitive.content, logicalClock = row.getValue("sequence").jsonPrimitive.long))
-        }
-    }
+    private suspend fun persist(version: SyncFieldVersionEntity) =
+        database.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(version))
 
-    /** 关系字段保留旧协议的字段映射，只有当前目标字段进入寄存器。 */
-    private suspend fun appendPayload(input: Options, operation: SyncOperationEntity) {
-        val payload = Json.parseToJsonElement(operation.payloadJson).jsonObject
-        val value = when (operation.operationType) {
-            "FIELD_SET" -> if (payload["field"]?.jsonPrimitive?.content == input.field) payload["value"] else null
-            "UPSERT" -> ((payload["fields"] as? JsonObject) ?: payload)[input.field]
-            "RELATION_SET" -> when (input.field) {
-                "groupSyncId" -> payload["groupSyncId"] ?: payload["targetGroupId"] ?: payload["toSyncId"]
-                "groupGeneration" -> payload["groupGeneration"] ?: payload["targetGroupGeneration"]
-                else -> null
-            }
-            else -> null
-        } ?: return
-        persist(input, SyncFieldCandidate(input.field, SyncOperationCanonicalizer.canonicalJson(value.toString()),
-            SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence), SyncVersionSource.OPERATION,
-            causalContextJson = operation.causalContextJson, logicalClock = operation.logicalClock))
-    }
-
-    /** 候选使用真实 dot；Genesis 保留原 token，不生成虚构操作 ID。 */
-    private suspend fun persist(input: Options, candidate: SyncFieldCandidate) =
-        database.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(version(input, candidate)))
-
-    /** winner 与候选共用同一代次和原始因果证据。 */
-    private fun version(input: Options, candidate: SyncFieldCandidate): SyncFieldVersionEntity {
-        val operation = input.operation
-        val dot = SyncVersionToken.parseOperationDot(candidate.token)
-        return SyncFieldVersionEntity(operation.syncSpaceId, operation.entityType, operation.entitySyncId, input.field,
-            operation.entityGeneration, candidate.token, dot?.let { SyncOperationCanonicalizer.operationId(operation.syncSpaceId,
-                it.actorIncarnationId, it.replicationLaneId, it.sequence) }, candidate.valueJson, System.currentTimeMillis(),
-            candidate.causalContextJson, candidate.logicalClock)
+    private companion object {
+        /** 正文与订阅配置已有各自的组件投影，其余 Library 字段由本组件处理。 */
+        val LIBRARY_TYPES = setOf("article", "feed", "group")
+        /** Genesis 候选未携带操作时钟时的协议起点。 */
+        const val GENESIS_CLOCK = 0L
     }
 }

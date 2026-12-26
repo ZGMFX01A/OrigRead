@@ -152,11 +152,9 @@ class SyncPagedOperationEvidence @Inject constructor(
 
     /** 只匹配当前字段，不能用同实体的其他已签名字段给伪造值背书。 */
     private fun requireMatchingValue(metadata: SyncSnapshotFieldMetadata, operation: SyncOperationEnvelope, payload: JsonObject) {
-        val field = metadata.fieldId
-        val actual = if (operation.operationType == "FIELD_SET") {
-            check(payload.getValue("field").jsonPrimitive.content == field) { "SNAPSHOT_CORRUPTED: signed field differs" }
-            payload.getValue("value")
-        } else ((payload["fields"] as? JsonObject) ?: payload).getValue(field)
+        val entity = ReaderEntityKey(operation.syncSpaceId, operation.entityType, operation.entitySyncId, operation.entityGeneration)
+        val signed = ReaderFieldPayload.evidence(entity, operation.operationType, payload)
+        val actual = checkNotNull(signed[metadata.fieldId]) { "SNAPSHOT_CORRUPTED: signed field differs" }
         val expected = SyncOperationCanonicalizer.canonicalValue(actual)
         if (SyncOperationCanonicalizer.sha256Hex(expected) == metadata.valueDigest) return
         // 同义 JSON 允许不同属性顺序/空白；字节承诺不同才精确读取此字段，仍须完整语义相等。

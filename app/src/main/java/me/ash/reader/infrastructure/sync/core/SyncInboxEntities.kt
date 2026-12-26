@@ -20,12 +20,26 @@ data class SyncInboxPosition(
     )
 }
 
+/** 同一批临时操作的全部候选与寄存器，撤销计划只保留来源及字段身份。 */
+data class SyncProvisionalField(
+    val sourceOperationId: String,
+    val entityType: String,
+    val entitySyncId: String,
+    val fieldId: String,
+    val entityGeneration: Long,
+) {
+    fun scope(space: String) = SyncFieldStateRows.Candidates(
+        SyncFieldStateRows.Field(space, entityType, entitySyncId, fieldId), entityGeneration,
+    )
+}
+
 /** 仅保留仍由已撤销操作支配的字段，已完成的回滚无需再开写事务。 */
 data class SyncUnfinishedRollback(
     @androidx.room.Embedded val position: SyncInboxPosition,
     val entityType: String,
     val entitySyncId: String,
     val fieldId: String,
+    val entityGeneration: Long,
 )
 
 @Entity(
@@ -164,7 +178,7 @@ interface SyncInboxDao {
     @Query(
         """
         SELECT i.operationId,i.replicationLaneId,i.actorIncarnationId,i.sequence,
-               v.entityType,v.entitySyncId,v.fieldId
+               v.entityType,v.entitySyncId,v.fieldId,v.entityGeneration
         FROM sync_inbox_operation i JOIN sync_field_version v
           ON v.sourceOperationId=i.operationId AND v.syncSpaceId=i.syncSpaceId
         WHERE i.syncSpaceId=:syncSpaceId AND i.state='REJECTED' AND i.authorizationState='REVOKED'
@@ -289,6 +303,10 @@ interface SyncInboxDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRollbackBaseline(value: SyncFieldRollbackBaselineEntity): Long
 
+    /** 撤销时原位修复基线，不改写独立版本或改变同一物理行首次捕获的先后。 */
+    @androidx.room.Update
+    suspend fun updateRollbackBaseline(value: SyncFieldRollbackBaselineEntity): Int
+
     @Query(
         """
         SELECT * FROM sync_field_rollback_baseline
@@ -389,13 +407,21 @@ interface SyncInboxDao {
     )
     suspend fun markRevoked(operationId: String, reason: String, digest: String, at: Long): Int
 
+    /** 败选候选也可能通过因果观察淘汰另一胜者。两张表各扫描一次轻字段，兼容旧库只存胜者的情况。 */
     @Query(
         """
-        SELECT * FROM sync_field_version
-        WHERE syncSpaceId = :syncSpaceId AND sourceOperationId = :sourceOperationId
+        SELECT i.operationId AS sourceOperationId, v.entityType, v.entitySyncId, v.fieldId, v.entityGeneration
+        FROM sync_field_version v CROSS JOIN sync_inbox_operation i
+          ON i.operationId=v.sourceOperationId AND i.syncSpaceId=v.syncSpaceId
+        WHERE v.syncSpaceId=:syncSpaceId AND i.state='APPLIED' AND i.authorizationState='PROVISIONAL_AUTHORIZED'
+        UNION
+        SELECT i.operationId AS sourceOperationId, c.entityType, c.entitySyncId, c.fieldId, c.entityGeneration
+        FROM sync_field_candidate c CROSS JOIN sync_inbox_operation i
+          ON i.operationId=c.sourceOperationId AND i.syncSpaceId=c.syncSpaceId
+        WHERE c.syncSpaceId=:syncSpaceId AND i.state='APPLIED' AND i.authorizationState='PROVISIONAL_AUTHORIZED'
         """,
     )
-    suspend fun findFieldVersionsBySourceOperation(syncSpaceId: String, sourceOperationId: String): List<SyncFieldVersionEntity>
+    suspend fun provisionalFields(syncSpaceId: String): List<SyncProvisionalField>
 
     @Query(
         """

@@ -132,10 +132,8 @@ class SyncRemoteApplyCoordinator @Inject constructor(
         for ((position, fields) in pending.groupBy { it.position }) {
             database.withTransaction {
                 for (field in fields) {
-                    businessApplier.rollbackField(
-                        syncSpaceId = syncSpaceId, entityType = field.entityType, entitySyncId = field.entitySyncId,
-                        field = field.fieldId, revokedOperationId = position.operationId,
-                    )
+                    val key = SyncFieldStateRows.Field(syncSpaceId, field.entityType, field.entitySyncId, field.fieldId)
+                    businessApplier.rollbackField(SyncFieldStateRows.Candidates(key, field.entityGeneration), setOf(position.operationId))
                 }
                 SyncCoverageProgress.advanceLocked(database, position.scope(syncSpaceId, now))
             }
@@ -166,15 +164,16 @@ class SyncRemoteApplyCoordinator @Inject constructor(
     ): List<String> {
         val syncSpaceId = boundary.space
         val reason = boundary.reason
-        val affected = mutableListOf<Pair<SyncProvisionalEffect, SyncFieldVersionEntity>>()
+        if (operations.isEmpty()) return emptyList()
+        val revoked = operations.mapTo(linkedSetOf()) { it.operationId }
+        val affected = database.syncInboxDao().provisionalFields(syncSpaceId).filter { it.sourceOperationId in revoked }
+        val sources = affected.mapTo(mutableSetOf()) { it.sourceOperationId }
         for (op in operations) {
-            val fields = database.syncInboxDao().findFieldVersionsBySourceOperation(syncSpaceId, op.operationId)
-            if (fields.isEmpty() && op.operationType != SyncMutationType.FIELD_SET.name) {
+            if (op.operationId !in sources && op.operationType != SyncMutationType.FIELD_SET.name) {
                 throw SyncRebaseUnsafeException(
                     "REBASE_UNSAFE: ${op.operationType} has no reconstructable field provenance"
                 )
             }
-            affected += fields.map { op to it }
         }
 
         // 先完成所有拒绝标记，避免一个被撤销的操作成为另一个操作的替补。
@@ -186,14 +185,9 @@ class SyncRemoteApplyCoordinator @Inject constructor(
                 at = now,
             )
         }
-        for ((op, field) in affected) {
-            businessApplier.rollbackField(
-                syncSpaceId,
-                field.entityType,
-                field.entitySyncId,
-                field.fieldId,
-                op.operationId,
-            )
+        // 一个字段可能被本批多个操作影响；整批来源均已排除，每个实体代次只重裁一次。
+        for (scope in affected.mapTo(linkedSetOf()) { it.scope(syncSpaceId) }) {
+            businessApplier.rollbackField(scope, revoked)
         }
         for (op in operations.distinctBy { it.replicationLaneId to it.actorIncarnationId }) {
             SyncCoverageProgress.advanceLocked(database, SyncCoverageProgress.Scope(

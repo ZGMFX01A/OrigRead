@@ -149,11 +149,11 @@ class SyncPagedSnapshotTail @Inject constructor(
         val external = applier.hasExternalProjection(operation.entityType)
         if (external) {
             check(!database.inTransaction()) { "Reader transaction cannot wait for Chat tail projection" }
-            applier.apply(operation)
+            applier.projectVerifiedOperation(database, operation)
         }
         database.withTransaction {
             check(database.syncInboxDao().findState(operation.operationId) != "REJECTED") { "AUTH_REVOKED: tail rejected before completion" }
-            if (!external) applier.apply(operation)
+            if (!external) applier.projectVerifiedOperation(database, operation)
             val now = System.currentTimeMillis()
             database.syncInboxDao().upsertApplyJournal(SyncApplyJournalEntity(receipt, manifest.syncSpaceId, "COMMITTED", now, now))
         }

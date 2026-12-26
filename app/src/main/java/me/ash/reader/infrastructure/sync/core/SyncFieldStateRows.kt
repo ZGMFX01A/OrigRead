@@ -35,6 +35,18 @@ class SyncFieldStateRows @Inject constructor(database: AndroidDatabase, private 
         return l.size == GENESIS_TOKEN_PARTS && r.size == GENESIS_TOKEN_PARTS && l.take(ORIGIN_PARTS) == r.take(ORIGIN_PARTS)
     }
 
+    /** 旧基线只能由同身份、同代次、同字段和同一 token 的真实候选纠正，不能用组件胜者替代。 */
+    internal fun exactValue(input: Candidates, token: String): String? {
+        val sql = database.openHelper.writableDatabase
+        val id = sql.query("""SELECT c.rowid FROM sync_field_candidate c
+            WHERE c.syncSpaceId=? AND c.entityType=? AND c.entitySyncId=? AND c.fieldId=?
+              AND c.entityGeneration=? AND c.versionToken=?
+              AND NOT EXISTS(SELECT 1 FROM sync_inbox_operation i WHERE i.operationId=c.sourceOperationId AND i.state='REJECTED')""",
+            arguments(input.field) + input.generation + token).use { if (it.moveToFirst()) it.getLong(0) else null } ?: return null
+        val row = rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_candidate", id), listOf("valueJson"))
+        return text(row, "valueJson")
+    }
+
     /** 只读取当前寄存器，正文按字节块恢复为真实 valueJson。 */
     fun find(field: Field): SyncFieldVersionEntity? {
         val sql = database.openHelper.writableDatabase
@@ -43,45 +55,65 @@ class SyncFieldStateRows @Inject constructor(database: AndroidDatabase, private 
         return version(rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_version", id)))
     }
 
-    /** 每次只输出一个字段候选，拒绝的来源不会重新污染已恢复业务状态。 */
+    /** 只查本次变更的实体代次；一个 UPSERT 只定位一次所有旧字段。 */
+    internal fun current(entity: ReaderEntityKey, fields: Set<String>): Map<String, SyncFieldVersionEntity> {
+        val sql = database.openHelper.writableDatabase
+        val args = arrayOf(entity.space, entity.type, entity.id, entity.generation)
+        val ids = sql.query("""SELECT rowid,fieldId FROM sync_field_version
+            WHERE syncSpaceId=? AND entityType=? AND entitySyncId=? AND entityGeneration=?""", args).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(1)
+                    if (name in fields) put(name, cursor.getLong(0))
+                }
+            }
+        }
+        return ids.mapValues { (_, id) -> version(rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_version", id))) }
+    }
+
+    /** 只索引本字段的候选行号；一次联查签名来源，游标在 yield 前已经释放。 */
     fun candidates(input: Candidates): Sequence<SyncSnapshotRecord> = sequence {
         val sql = database.openHelper.writableDatabase
-        var after = ""
-        while (true) {
-            val id = sql.query("""SELECT c.rowid,c.versionToken FROM sync_field_candidate c WHERE c.syncSpaceId=? AND c.entityType=?
-            AND c.entitySyncId=? AND c.fieldId=? AND c.entityGeneration=? AND (c.sourceOperationId IS NULL OR NOT EXISTS(
-              SELECT 1 FROM sync_inbox_operation i WHERE i.operationId=c.sourceOperationId AND i.state='REJECTED'))
-            AND c.versionToken>? ORDER BY c.versionToken LIMIT 1""",
-                arguments(input.field) + input.generation + after).use { cursor ->
-                if (!cursor.moveToFirst()) null else cursor.getLong(0) to cursor.getString(1)
-            } ?: break
-            after = id.second
-            // 游标在 yield 前关闭，因果裁决提前结束迭代也不会遗留 CursorWindow。
-            val row = rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_candidate", id.first))
-            val evidence = candidate(version(row))
-            val value = JsonObject(row + mapOf("causalContextJson" to (evidence.causalContextJson?.let(::JsonPrimitive) ?: JsonNull),
-                "logicalClock" to JsonPrimitive(evidence.logicalClock)))
-            yield(SyncSnapshotRecord("FIELD_VERSION", evidence.token, value))
+        val ids = sql.query("""SELECT c.rowid, CASE WHEN o.causalContextJson IS NOT c.causalContextJson
+                OR o.logicalClock IS NOT c.logicalClock THEN o.rowid END
+            FROM sync_field_candidate c LEFT JOIN sync_operation_log o ON o.operationId=c.sourceOperationId
+            WHERE c.syncSpaceId=? AND c.entityType=? AND c.entitySyncId=? AND c.fieldId=? AND c.entityGeneration=?
+              AND NOT EXISTS(SELECT 1 FROM sync_inbox_operation i WHERE i.operationId=c.sourceOperationId AND i.state='REJECTED')
+            ORDER BY c.versionToken""", arguments(input.field) + input.generation).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getLong(0) to if (cursor.isNull(1)) null else cursor.getLong(1)) }
+        }
+        for ((id, source) in ids) {
+            val row = rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_field_candidate", id))
+            val evidence = when {
+                source != null -> rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_operation_log", source), EVIDENCE)
+                row["causalContextJson"] == JsonNull || row["logicalClock"] == JsonNull -> pendingEvidence(row)
+                else -> null
+            }
+            val value = withEvidence(row, evidence)
+            yield(SyncSnapshotRecord("FIELD_VERSION", text(row, "versionToken"), value))
         }
     }
 
-    /** 历史字段的缺失证据只读签名操作元数据，不读取与字段无关的巨型 payload。 */
-    fun candidate(value: SyncFieldVersionEntity): SyncFieldCandidate {
-        val sql = database.openHelper.writableDatabase
-        val source = value.sourceOperationId?.let { id ->
-            sql.query("SELECT causalContextJson,logicalClock FROM sync_operation_log WHERE operationId=?", arrayOf(id)).use {
-                if (it.moveToFirst()) it.getString(0) to it.getLong(1) else null
-            }
-        }
-        val dot = SyncVersionToken.parseOperationDot(value.versionToken)
-        val pending = if (source == null && dot != null) sql.query("SELECT causalContextJson,sequence FROM sync_outbox WHERE syncSpaceId=? AND actorIncarnationId=? AND replicationLaneId=? AND sequence=?",
-            arrayOf(value.syncSpaceId, dot.actorIncarnationId, dot.replicationLaneId, dot.sequence)).use {
-            if (it.moveToFirst()) it.getString(0) to it.getLong(1) else null
-        } else null
-        return SyncFieldCandidate(value.fieldId, value.valueJson, value.versionToken, SyncVersionToken.source(value.versionToken),
-            causalContextJson = source?.first ?: pending?.first ?: value.causalContextJson,
-            logicalClock = source?.second ?: pending?.second ?: value.logicalClock ?: GENESIS_CLOCK)
+    /** 原始 Genesis 可能没有时钟，沿用寄存器起点，避免下游按数字读取 JSON null。 */
+    private fun withEvidence(row: JsonObject, evidence: JsonObject?): JsonObject {
+        if (evidence != null) return JsonObject(row + evidence)
+        if (row["logicalClock"] != JsonNull) return row
+        return JsonObject(row + ("logicalClock" to JsonPrimitive(GENESIS_CLOCK)))
     }
+
+    /** 只有缺少证据的旧寄存器才回查 Outbox；Genesis 没有 Dot，直接保留原值。 */
+    private fun pendingEvidence(row: JsonObject): JsonObject? {
+        val dot = SyncVersionToken.parseOperationDot(text(row, "versionToken")) ?: return null
+        val sql = database.openHelper.writableDatabase
+        val args = arrayOf(text(row, "syncSpaceId"), dot.actorIncarnationId, dot.replicationLaneId, dot.sequence)
+        val id = sql.query("""SELECT rowid FROM sync_outbox WHERE syncSpaceId=? AND actorIncarnationId=?
+            AND replicationLaneId=? AND sequence=?""", args).use { if (it.moveToFirst()) it.getLong(0) else null } ?: return null
+        val context = rows.readRow(SyncSnapshotSqlRows.Row(sql, "sync_outbox", id), listOf("causalContextJson"))
+        return JsonObject(context + ("logicalClock" to JsonPrimitive(dot.sequence)))
+    }
+
+    /** 胜者直接保留候选的真实来源，即使日志已经 GC 也不丢失来源标识。 */
+    internal fun selected(record: SyncSnapshotRecord): SyncFieldVersionEntity = version(record.value)
 
     /** 分段原始行转换保持数据库字段原义，不补造 Operation 或签名。 */
     private fun version(row: JsonObject): SyncFieldVersionEntity = SyncFieldVersionEntity(
@@ -98,7 +130,9 @@ class SyncFieldStateRows @Inject constructor(database: AndroidDatabase, private 
         /** Genesis 原始 token 编码的字段数与关系来源前缀长度。 */
         private const val GENESIS_TOKEN_PARTS = 6
         private const val ORIGIN_PARTS = 4
-        /** Genesis 没有签名操作时钟，沿用既有寄存器起点。 */
+        /** Genesis 没有原始操作时钟。 */
         private const val GENESIS_CLOCK = 0L
+        /** 旧寄存器缺失的因果证据，不读取签名载荷。 */
+        private val EVIDENCE = listOf("causalContextJson", "logicalClock")
     }
 }

@@ -736,13 +736,10 @@ class AndroidSnapshotInstallService @Inject constructor(
                                 .also { database.syncIdentityMappingDao().update(it) }
                     }
                 }
-                val resolvedSourceType =
-                    runCatching { SourceType.valueOf(feedSnapshot.sourceType.uppercase()) }
-                        .getOrElse {
-                            throw SnapshotCorruptedError(
-                                "Feed ${feedSnapshot.syncId} has unsupported sourceType ${feedSnapshot.sourceType}"
-                            )
-                        }
+                val resolvedSourceType = readerSourceType(feedSnapshot.sourceType)
+                    ?: throw SnapshotCorruptedError(
+                        "Feed ${feedSnapshot.syncId} has unsupported sourceType ${feedSnapshot.sourceType}"
+                    )
                 val canonicalFeedKey =
                     SyncCanonicalIdentity.feedCandidateKey(resolvedSourceType, feedSnapshot.url)
 
@@ -1197,9 +1194,7 @@ class AndroidSnapshotInstallService @Inject constructor(
         rebasedLanes += projectionResult.second
 
         replayRetainedTail(
-            targetCoverage = targetCoverage,
-            preservedAppliedCoverage = coverageBeforeRebase.applied,
-            presentLanes = presentLanes,
+            initial = coverageBeforeRebase.applied.filterKeys { it !in presentLanes } + targetCoverage,
             operations = replayTail,
         )
         restoreRecoverableCoverage(
@@ -1330,25 +1325,15 @@ class AndroidSnapshotInstallService @Inject constructor(
         return false
     }
 
-    private suspend fun replayRetainedTail(
-        targetCoverage: SyncCoverage,
-        preservedAppliedCoverage: SyncCoverage,
-        presentLanes: Set<String>,
-        operations: List<SyncOperationEntity>,
-    ) {
+    /** 安装范围内从新快照前缀重放，范围外保留已有应用进度；真实修复仍须独立通过因果检查。 */
+    private suspend fun replayRetainedTail(initial: SyncCoverage, operations: List<SyncOperationEntity>) {
         if (operations.isEmpty()) return
         val applier =
             businessApplier
                 ?: throw SyncRebaseUnsafeException(
                     "REBASE_UNSAFE: business projection is unavailable for retained-tail replay"
                 )
-        val progress = linkedMapOf<String, MutableMap<String, Long>>()
-        preservedAppliedCoverage.forEach { (lane, actors) ->
-            if (lane !in presentLanes) progress[lane] = actors.toMutableMap()
-        }
-        targetCoverage.forEach { (lane, actors) ->
-            progress.getOrPut(lane) { linkedMapOf() }.putAll(actors)
-        }
+        val progress = initial.mapValues { it.value.toMutableMap() }.toMutableMap()
         val remaining = operations.toMutableList()
         while (remaining.isNotEmpty()) {
             var madeProgress = false
@@ -1360,7 +1345,7 @@ class AndroidSnapshotInstallService @Inject constructor(
                         ?.get(operation.actorIncarnationId) ?: 0L
                 if (operation.sequence != prefix + 1L) continue
                 if (!SyncApplyDependencies.satisfied(operation.dependencyDotsJson, progress)) continue
-                runInTransaction { applier.apply(operation) }
+                runInTransaction { applier.projectVerifiedOperation(database, operation) }
                 progress.getOrPut(operation.replicationLaneId) { linkedMapOf() }[
                     operation.actorIncarnationId
                 ] = operation.sequence

@@ -11,6 +11,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.ash.reader.domain.model.account.Account
+import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.domain.model.article.Article
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.group.Group
@@ -41,7 +43,11 @@ class ReaderBodyInstallDeviceTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             runBlocking(Dispatchers.IO) {
                 app.accountService.currentAccountFlow.first { it != null }
-                val account = app.accountService.getCurrentAccountId()
+                // 默认账户首次拉取发行订阅可能跨过 Genesis 切点，形成只由快照覆盖的前缀。
+                // 独立的空白本地账户从第一条真实签名正文操作开始，证明不依赖外部 RSS 的到达时间。
+                val created = app.accountService.addAccount(Account(name = "正文安装验证", type = AccountType.Local))
+                val account = checkNotNull(created.id)
+                assertEquals(account, app.accountService.getCurrentAccountId())
                 check(db.syncRuntimeDao().findBinding(account) == null) { "需要未绑定的隔离账户" }
                 val article = seed(account)
                 val offline = article.copy(id = "reader-offline-item", title = "离线正文", link = "https://example.org/offline")
@@ -184,6 +190,13 @@ class ReaderBodyInstallDeviceTest {
         val projected = graph.aliasProjection().project(SyncPagedAliasProjection.Options(manifest, source))
         assertEquals(hash(original), source.value.getValue("fields").jsonObject.getValue("fullContentHash").jsonPrimitive.content)
         assertEquals(hash(current), projected.value.getValue("fields").jsonObject.getValue("fullContentHash").jsonPrimitive.content)
+        // 当前设备的旧正文仓库可能掩盖导出缺件；直接检查发送给空白接收端的清单与引用。
+        val expected = setOf(hash(original), hash(current))
+        for (kind in listOf("BLOB_REFERENCE", "BLOB_MANIFEST")) {
+            val records = graph.pages().records(SyncPagedSnapshotStore.RecordFilter(cut.snapshotBundleId, "ARTICLE_STATE", kind))
+            val exported = records.map { it.value.getValue("hash").jsonPrimitive.content }.toSet()
+            assertTrue("Missing $kind for historical article winner", exported.containsAll(expected))
+        }
         return manifest
     }
 

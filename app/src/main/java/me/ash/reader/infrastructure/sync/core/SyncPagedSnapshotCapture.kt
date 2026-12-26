@@ -24,6 +24,7 @@ class SyncPagedSnapshotCapture @Inject constructor(
     @Inject lateinit var feedConfigs: SyncPagedFeedConfig
     @Inject lateinit var operationEvidence: SyncPagedOperationEvidence
     @Inject lateinit var history: SyncFrozenFieldHistory
+    @Inject lateinit var fieldRows: SyncFieldStateRows
     data class Context(val cut: SyncGenesisCut, val writer: SyncSnapshotPageWriter)
     data class Entity(val context: Context, val lane: String, val entity: SyncGenesisProjectionEntity)
 
@@ -36,25 +37,63 @@ class SyncPagedSnapshotCapture @Inject constructor(
             return
         }
         val members = aliases.componentMembers(input.context.cut.syncSpaceId, entity.entityType, entity.entitySyncId, entity.generation)
+        val states = ReaderFieldPayload.provisionalFields(entity.entityType)
+        if (members.size > 1 && states.isNotEmpty()) {
+            appendAliases(input, members)
+            return
+        }
         for (id in members.sorted()) appendSingle(input.copy(entity = entity.copy(entitySyncId = id)))
     }
 
-    /** 每个逻辑身份保留独立候选；共享业务值来自同一固定视图。 */
+    private data class FrozenEntity(
+        val input: Entity,
+        val scope: SyncFrozenFieldHistory.Scope,
+        val snapshot: SyncFrozenFieldHistory.Snapshot,
+    )
+
+    /** 单一身份继续从物理行捕获；每个字段只读当前代次。 */
     private suspend fun appendSingle(input: Entity) {
+        val fields = Json.parseToJsonElement(input.entity.fieldsJson).jsonObject
+        appendFrozen(freeze(input, fields), fields)
+    }
+
+    /** 同一行的各个逻辑身份先确定各自寄存器，再允许生成 Genesis，不能按遍历顺序推断归属。 */
+    private suspend fun appendAliases(input: Entity, members: Set<String>) {
         val entity = input.entity
-        val fields = Json.parseToJsonElement(entity.fieldsJson).jsonObject
+        val physical = Json.parseToJsonElement(entity.fieldsJson).jsonObject
+        val space = input.context.cut.syncSpaceId
+        val keys = members.sorted().map { ReaderEntityKey(space, entity.entityType, it, entity.generation) }
+        val frozen = keys.associateWith { key ->
+            freeze(input.copy(entity = entity.copy(entitySyncId = key.id)), physical)
+        }
+        val owned = ReaderAliasSnapshot(database, fieldRows, frozen.mapValues { it.value.snapshot })
+        for ((key, item) in frozen) {
+            val fields = owned.fields(key, physical)
+            appendFrozen(item, fields)
+        }
+    }
+
+    /** 快照索引保留行定位符，不为别名组件加载历史候选或多份正文。 */
+    private fun freeze(input: Entity, fields: JsonObject): FrozenEntity {
+        val entity = input.entity
+        val scope = SyncFrozenFieldHistory.Scope(database.openHelper.writableDatabase, input.context.cut.syncSpaceId, entity)
+        val keys = fields.keys.mapTo(mutableSetOf()) { register(entity.entityType, it) }
+        return FrozenEntity(input, scope, history.snapshot(scope, keys))
+    }
+
+    /** ENTITY 和 FIELD_VERSION 必须由同一份身份值生成。 */
+    private suspend fun appendFrozen(item: FrozenEntity, fields: JsonObject) {
+        val (input, scope, snapshot) = item
+        val entity = input.entity
         SyncConfigExport.requireExportable(entity.entityType, fields)
         input.context.writer.append(input.lane, "ENTITY", buildJsonObject {
             put("entityType", entity.entityType); put("entitySyncId", entity.entitySyncId)
             put("generation", entity.generation); put("fields", fields)
         })
-        val scope = SyncFrozenFieldHistory.Scope(database.openHelper.writableDatabase, input.context.cut.syncSpaceId, entity)
-        val keys = fields.keys.mapTo(mutableSetOf()) { register(entity.entityType, it) }
-        val snapshot = history.snapshot(scope, keys)
         for ((sourceField, value) in fields) {
             if (entity.entityType == "article" && sourceField == "fullContentHash" && value == JsonNull) continue
             val field = register(entity.entityType, sourceField)
-            val version = winner(input, Field(field, SyncOperationCanonicalizer.canonicalJson(value.toString())), snapshot.current(field))
+            val version = winner(input, Field(field, SyncOperationCanonicalizer.canonicalValue(value)), snapshot.current(field))
             appendVersion(input, snapshot, version)
         }
         history.candidates(scope) { appendVersion(input, snapshot, it) }
@@ -90,7 +129,7 @@ class SyncPagedSnapshotCapture @Inject constructor(
         if (prior != null) {
             val predecessor = SyncSnapshotRollbackCandidate.capture(
                 SyncSnapshotRollbackCandidate.Input(context.cut.syncSpaceId, lane, value),
-                prior.getValue("valueJson").jsonPrimitive.content,
+                confirmedPrior(input, value, prior),
             )
             context.writer.append(lane, "FIELD_VERSION", predecessor)
             context.writer.append(lane, "GENESIS", buildJsonObject { put("genesisBaselineId", predecessor.getValue("versionToken").jsonPrimitive.content.split('|')[1]) })
@@ -115,6 +154,17 @@ class SyncPagedSnapshotCapture @Inject constructor(
         }
     }
 
+    /** 老库撤销已完成时不会再触发寄存器修复，冻结捕获仍须按原身份的精确 token 核实旧值。 */
+    private fun confirmedPrior(input: Entity, value: JsonObject, prior: JsonObject): String {
+        val raw = prior.getValue("valueJson").jsonPrimitive.content
+        val baseline = ReaderRollbackBaseline.decode(raw)
+        if (baseline.token == null) return raw
+        val entity = input.entity
+        val key = ReaderEntityKey(input.context.cut.syncSpaceId, entity.entityType, entity.entitySyncId, entity.generation)
+        val scope = key.candidates(value.getValue("fieldId").jsonPrimitive.content)
+        return baseline.confirmed(fieldRows, scope).encoded()
+    }
+
     /** 有效历史逐条转为候选，并拒绝固定 cut 尚未覆盖的已应用操作。 */
     suspend fun retainHistory(context: Context) {
         val sql = database.openHelper.writableDatabase
@@ -135,22 +185,39 @@ class SyncPagedSnapshotCapture @Inject constructor(
             "REBASE_UNSAFE: materialized Operation exceeds fixed Snapshot cut: $lane/$actor/$sequence"
         }
         val payload = Json.parseToJsonElement(row.getValue("payloadJson").jsonPrimitive.content).jsonObject
-        val fields = when (row.getValue("operationType").jsonPrimitive.content) {
-            "FIELD_SET" -> mapOf(payload.getValue("field").jsonPrimitive.content to payload.getValue("value"))
-            "UPSERT", "RELATION_SET" -> (payload["fields"] as? JsonObject) ?: payload
-            else -> emptyMap()
-        }
+        val mutation = row.getValue("operationType").jsonPrimitive.content
+        if (mutation !in FIELD_MUTATIONS) return
+        val entity = ReaderEntityKey(context.cut.syncSpaceId, row.getValue("entityType").jsonPrimitive.content,
+            row.getValue("entitySyncId").jsonPrimitive.content, row.getValue("entityGeneration").jsonPrimitive.long)
+        val fields = ReaderFieldPayload.evidence(entity, mutation, payload)
+        val token = SyncVersionToken.operation(actor, lane, sequence)
         for ((field, value) in fields) {
-            database.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(SyncFieldVersionEntity(
-                syncSpaceId = context.cut.syncSpaceId, entityType = row.getValue("entityType").jsonPrimitive.content,
-                entitySyncId = row.getValue("entitySyncId").jsonPrimitive.content, fieldId = field,
-                entityGeneration = row.getValue("entityGeneration").jsonPrimitive.long,
-                versionToken = SyncVersionToken.operation(actor, lane, sequence),
+            val version = SyncFieldVersionEntity(
+                syncSpaceId = entity.space, entityType = entity.type, entitySyncId = entity.id, fieldId = field,
+                entityGeneration = entity.generation, versionToken = token,
                 sourceOperationId = row.getValue("operationId").jsonPrimitive.content,
-                valueJson = SyncOperationCanonicalizer.canonicalJson(value.toString()), updatedAt = context.cut.capturedAt,
+                valueJson = SyncOperationCanonicalizer.canonicalValue(value), updatedAt = context.cut.capturedAt,
                 causalContextJson = row.getValue("causalContextJson").jsonPrimitive.content,
                 logicalClock = row.getValue("logicalClock").jsonPrimitive.long,
-            )))
+            )
+            database.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(version))
+            if (entity.type == "feed" && field == "sourceType") restoreSignedSourceType(version, value.jsonPrimitive.content)
         }
+    }
+
+    /** 旧增量曾把 RSS 等枚举转为小写存入寄存器。冻结副本只修复同一 Dot，保留签名原值。 */
+    private suspend fun restoreSignedSourceType(version: SyncFieldVersionEntity, wire: String) {
+        if (wire == wire.trim().lowercase()) return
+        val dao = database.syncInboxDao()
+        val current = dao.findFieldVersion(version.syncSpaceId, version.entityType, version.entitySyncId, version.fieldId)
+            ?: return
+        if (current.entityGeneration == version.entityGeneration && current.versionToken == version.versionToken) {
+            dao.upsertFieldVersionRow(version)
+        }
+    }
+
+    private companion object {
+        /** 只有真实字段变更属于候选来源；删除有独立的墓碑证明。 */
+        val FIELD_MUTATIONS = setOf("FIELD_SET", "UPSERT", "RELATION_SET")
     }
 }

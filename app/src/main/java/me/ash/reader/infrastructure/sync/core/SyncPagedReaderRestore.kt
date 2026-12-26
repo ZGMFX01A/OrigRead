@@ -8,7 +8,6 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
-import me.ash.reader.domain.model.feed.SourceType
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.identity.SyncCanonicalIdentity
 
@@ -46,7 +45,8 @@ class SyncPagedReaderRestore @Inject constructor(
     private suspend fun feed(options: Options) {
         val fields = options.value.getValue("fields").jsonObject
         val parent = identities.parent(SyncPagedEntityIdentity.Parent(options.space, fields, "group"))
-        val sourceType = SourceType.valueOf(text(fields, "sourceType").uppercase())
+        val sourceType = readerSourceType(text(fields, "sourceType"))
+            ?: throw SnapshotCorruptedError("Unsupported Feed sourceType")
         val mapping = identities.materialize(SyncPagedEntityIdentity.Options(options.space, options.value, options.now,
             canonicalKey = SyncCanonicalIdentity.feedCandidateKey(sourceType, text(fields, "url"))))
         checkAccount(options, "feed", mapping.localId)

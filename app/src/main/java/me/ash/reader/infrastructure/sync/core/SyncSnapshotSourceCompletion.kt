@@ -5,7 +5,6 @@ import javax.inject.Inject
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
@@ -120,12 +119,8 @@ class SyncSnapshotSourceCompletion @Inject constructor(
     /** 检查签名载荷承诺的全部字段，不能只凭快照恰好携带的一个 effect 宣告整条操作完成。 */
     private fun requirePromisedEffects(manifest: SyncPagedSnapshotManifest, source: SyncOperationEnvelope) {
         val payload = Json.parseToJsonElement(source.payloadJson).jsonObject
-        val fields = when (source.operationType) {
-            "FIELD_SET" -> mapOf(payload.getValue("field").jsonPrimitive.content to payload.getValue("value"))
-            // 关系载荷与正式捕获器一致，全部签名关系字段都必须形成真实候选。
-            "UPSERT", "RELATION_SET" -> ((payload["fields"] as? JsonObject) ?: payload).toMap()
-            else -> error("SNAPSHOT_EFFECT_SOURCE_UNSUPPORTED: ${source.operationType}")
-        }
+        // 逐字段验签可识别旧版正式键映射，来源完成仍须核对原作者实际承诺的每个原始键。
+        val fields = ReaderFieldPayload.signed(source.operationType, payload)
         for ((field, value) in fields) {
             val encoded = SyncOperationCanonicalizer.canonicalValue(value)
             val metadata = SyncSnapshotFieldMetadata(bundle = manifest.snapshotBundleId, lane = source.replicationLaneId,

@@ -5,6 +5,9 @@ import androidx.sqlite.db.SimpleSQLiteQuery
 import kotlinx.coroutines.CancellationException
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
+/** 当前可投影并识别旧版修复的操作和载荷版本。 */
+private const val OPERATION_SCHEMA = 1
+
 /** 普通会话沿用原本的投影批量，LAN 监听器使用协商的协议上限。 */
 private const val DEFAULT_PROJECTION_LIMIT = 100
 
@@ -131,7 +134,7 @@ internal class SyncInboxProjection(
         decision.checkpoint?.let { inbox.markAuthorizationStable(op.operationId, it) }
         inbox.upsertApplyJournal(SyncApplyJournalEntity(op.operationId, space, "STARTED", now))
         // 只有业务写入可由后续修复替代，不能绕过授权、依赖或稳定性检查。
-        if (!isLegacyEmptyUpsertWithLaterRepair(op)) handler.apply(op)
+        handler.projectVerifiedOperation(database, op)
         return true
     }
 
@@ -168,16 +171,17 @@ internal class SyncInboxProjection(
         }
     }
 
-    /** 已知旧版空 UPSERT 仅在同代后续操作可完整修复时消费。 */
-    private suspend fun isLegacyEmptyUpsertWithLaterRepair(operation: SyncOperationEntity): Boolean {
-        if (operation.operationType != SyncMutationType.UPSERT.name || operation.payloadJson != "{\"fields\":{}}") return false
-        return database.syncOperationDao().hasLaterNonEmptyUpsert(operation.operationId)
-    }
-
     private companion object {
-        /** 当前可投影的操作及其载荷结构版本。 */
-        const val OPERATION_SCHEMA = 1
         /** 沿用原有 Inbox 错误记录长度。 */
         const val DIAGNOSTIC_LENGTH = 2_000
     }
+}
+
+/** Inbox 和两种快照尾部只在完成各自授权、依赖检查后调用。空操作的原回执仍由外层事务提交。 */
+internal suspend fun SyncRemoteApplyHandler.projectVerifiedOperation(database: AndroidDatabase, operation: SyncOperationEntity) {
+    // 只能由同一作者链、同实体代次、已签名且未被拒绝的后继操作替代业务写入。
+    if (operation.schemaVersion == OPERATION_SCHEMA && operation.payloadSchemaVersion == OPERATION_SCHEMA &&
+        operation.operationType == SyncMutationType.UPSERT.name && operation.payloadJson == """{"fields":{}}""" &&
+        database.syncOperationDao().hasLaterNonEmptyUpsert(operation.operationId)) return
+    apply(operation)
 }

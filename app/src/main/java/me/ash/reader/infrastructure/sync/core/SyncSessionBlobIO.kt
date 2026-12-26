@@ -71,10 +71,7 @@ internal class SyncSessionBlobIO(
     /** 本机驱逐与投影能力按引用过滤，不能因第一个拥有者被排除而跳过其余拥有者。 */
     suspend fun fetch(blob: SyncOwnedBlob) {
         val manifest = blob.manifest
-        val owners = blob.owners.filter { owner ->
-            business.shouldFetchBlob(peer.space, owner.ownerEntityType, owner.ownerEntitySyncId, owner.ownerEntityGeneration,
-                SyncPayloadBlobRefWire(field(owner.referenceKind), owner.referenceKind, manifest))
-        }
+        val owners = blob.owners.filter { owner -> business.shouldFetchBlob(peer.space, owner) }
         if (owners.isEmpty()) return
         if (owners.all { business.localBlobFile(it.ownerEntityType, manifest.hash) != null }) return
         val optional = owners.all { business.canApplyWithoutBlob(it.ownerEntityType, it.referenceKind) }
@@ -88,10 +85,10 @@ internal class SyncSessionBlobIO(
             return
         }
         downloadBytes(manifest, optional) { bytes ->
-            for (owner in owners) business.persistFetchedBlob(
-                peer.space, owner.ownerEntityType, owner.ownerEntitySyncId, owner.ownerEntityGeneration,
-                owner.referenceKind, manifest, bytes,
-            )
+            for (owner in owners) {
+                val input = AndroidSyncBusinessApplier.FetchedBlob(peer.space, owner, manifest)
+                business.persistFetchedBlob(input, bytes)
+            }
         }
     }
 
@@ -114,10 +111,6 @@ internal class SyncSessionBlobIO(
         }
         return resources.articles.publish(peer, manifest)
     }
-
-    /** 正文引用协议名称与业务字段名称不同。 */
-    private fun field(kind: String) =
-        if (kind == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND) SYNC_ARTICLE_FULL_CONTENT_FIELD else kind
 
     /** 接收断点文件，投影义务由正式字节发布路径持久保留。 */
     private suspend fun downloadFile(manifest: SyncBlobManifestWire, optional: Boolean) =
