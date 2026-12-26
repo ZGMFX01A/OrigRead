@@ -125,12 +125,14 @@ class SyncPagedSnapshotCapture @Inject constructor(
     /** 剔除本地存储字段后生成共享 FV；历史 Genesis 基线也必须进入因果观察索引。 */
     private suspend fun appendVersion(input: Entity, snapshot: SyncFrozenFieldHistory.Snapshot, value: JsonObject) {
         val (context, lane) = input
+        SyncConfigExport.checkVersion(value)
         val prior = snapshot.takePrior(value.getValue("fieldId").jsonPrimitive.content)
         if (prior != null) {
             val predecessor = SyncSnapshotRollbackCandidate.capture(
                 SyncSnapshotRollbackCandidate.Input(context.cut.syncSpaceId, lane, value),
                 confirmedPrior(input, value, prior),
             )
+            SyncConfigExport.checkVersion(predecessor)
             context.writer.append(lane, "FIELD_VERSION", predecessor)
             context.writer.append(lane, "GENESIS", buildJsonObject { put("genesisBaselineId", predecessor.getValue("versionToken").jsonPrimitive.content.split('|')[1]) })
         }

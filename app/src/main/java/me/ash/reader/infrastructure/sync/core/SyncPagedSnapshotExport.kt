@@ -15,6 +15,9 @@ class SyncPagedSnapshotExport @Inject constructor(
     data class Scope(val bundleId: String, val selectedLanes: Set<String>? = null)
     data class Page(val bundleId: String, val lane: String, val index: Int)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
+    private data class CheckedLane(val bundle: String, val root: String, val lane: String, val revision: Long)
+    // 连续请求同一域时只解码一次；不保留配置正文，页或索引变化会使证明失效。
+    @Volatile private var checkedLane: CheckedLane? = null
 
     /** 政策收窄产生独立签名身份，源页面在数据库内复制，不汇总任何正文。 */
     suspend fun manifest(options: Scope): SyncPagedSnapshotManifest {
@@ -69,9 +72,22 @@ class SyncPagedSnapshotExport @Inject constructor(
             "SNAPSHOT_CORRUPTED: requested page lane is outside published manifest"
         }
         require(options.index in lane.pageHashes.indices) { "SNAPSHOT_CORRUPTED: requested page index is outside published manifest" }
+        checkConfig(manifest, lane)
         check(store.hasVerifiedPage(manifest, options.lane, options.index)) { "SNAPSHOT_CORRUPTED: published page is missing" }
         return SyncSnapshotBytePage(options.lane, options.index,
             Base64.getEncoder().encodeToString(store.readPage(manifest.snapshotBundleId, options.lane, options.index)))
+    }
+
+    /** GET 可从任意页开始，按当前签名根检查整个请求域，其他未选中域不影响导出。 */
+    private fun checkConfig(manifest: SyncPagedSnapshotManifest, lane: SyncSnapshotLanePages) {
+        val name = lane.replicationLaneId
+        if (name !in SyncConfigExport.CONFIG_LANES) return
+        val id = manifest.snapshotBundleId
+        val key = CheckedLane(id, manifest.rootHash, name, store.derivedRevision(id))
+        if (checkedLane == key) return
+        SyncVerifiedConfigPages.check(lane) { store.readPage(id, name, it) }
+        check(store.derivedRevision(id) == key.revision) { "SNAPSHOT_CONFLICT: exported Snapshot changed during config inspection" }
+        checkedLane = key
     }
 
     /** 接收方暂存的别人的页面不允许冒充本机来源；已完成的 Reader 发布记录才可发送。 */

@@ -246,6 +246,24 @@ class LlmSyncIdentityMigrationTest {
         }
     }
 
+    /** Reader 建立 cut 后若在首次磁盘预约处中断，Chat 还没有建立冻结表。 */
+    @Test fun interruptedBeforeFirstChatFreezeCanRetireAndRestart(): Unit = runBlocking(Dispatchers.IO) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val cut = UUID.randomUUID().toString()
+        val db = Room.inMemoryDatabaseBuilder(context, LlmChatDatabase::class.java).build()
+        try {
+            val genesis = LlmFrozenGenesis(context, db)
+            genesis.retire(cut)
+            assertTrue(!genesis.ready(cut))
+            genesis.freeze(cut)
+            assertTrue(genesis.ready(cut))
+            genesis.retire(cut)
+            assertTrue(!genesis.ready(cut))
+        } finally {
+            db.close()
+        }
+    }
+
     /** 在两份真实 v23 库中完成冻结和首批复制，升级后只能接续同一份原始输入。 */
     @Test fun migration23To24_resumesOriginalChatCut(): Unit = runBlocking(Dispatchers.IO) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

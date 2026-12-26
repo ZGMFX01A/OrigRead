@@ -37,7 +37,9 @@ internal class SyncLegacyBaselineRecovery(
         val author = trustedAuthor(manifest.authorDeviceId)
         input.progress.report("SYNCING_SNAPSHOT")
         val result = try {
-            val loader = input.staging.stage(manifest, lanes)
+            // 固定原清单作者和协商域；服务端身份不能替代快照作者的实时授权。
+            val original = SyncSnapshotWireCodec.toInternalBundle(manifest)
+            val loader = input.staging.stage(manifest, lanes) { input.admission.requireAllowed(original, lanes) }
             val stream = SnapshotStreamInput(manifest, author, loader)
             installStream(stream, lanes)
         } catch (failure: Exception) {
@@ -71,9 +73,15 @@ internal class SyncLegacyBaselineRecovery(
         val author = trustedAuthor(snapshot.authorDeviceId)
         input.progress.report("SYNCING_SNAPSHOT")
         val result = try {
+            val original = SyncSnapshotWireCodec.toInternalBundle(snapshot)
             for (shard in snapshot.shards) {
-                if (shard.replicationLaneId in lanes) input.blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard))
+                if (shard.replicationLaneId !in lanes) continue
+                // 附件不能缩小原包准入范围；每个 GET 和物化均沿用安装器的同一准入。
+                input.blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard)) {
+                    input.admission.requireAllowed(original, lanes)
+                }
             }
+            input.admission.requireAllowed(original, lanes)
             SyncSnapshotInstallJournal.withSource(SyncInstallSource.outbound(peer), input.admission) {
                 input.installer.installWire(SnapshotInstallTarget(peer.account, peer.now, lanes), snapshot, author)
             }

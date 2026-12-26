@@ -1,6 +1,5 @@
 package me.ash.reader.infrastructure.sync.core
 
-import androidx.room.withTransaction
 import javax.inject.Inject
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -16,6 +15,7 @@ class SyncPagedGenesisPublication @Inject constructor(
     private val store: SyncPagedSnapshotStore,
     private val join: SyncSpaceJoinBaselineCapture,
 ) {
+    @Inject lateinit var commit: SyncReaderGenesisCommit
     @Inject lateinit var extensions: Set<@JvmSuppressWildcards SyncBusinessProjectionExtension>
     data class Options(val accountId: Int, val session: SyncGenesisSessionEntity,
         val cut: SyncGenesisCut, val manifest: SyncPagedSnapshotManifest)
@@ -28,36 +28,14 @@ class SyncPagedGenesisPublication @Inject constructor(
         extensions.forEach { it.markPagedGenesisIncluded(SyncProjectionGenesisInclusion(manifest.syncSpaceId,
             options.cut.laneFrontiers, manifest.capturedAt)) }
         if (options.session.genesisSessionId.startsWith("join-")) captureJoin(options)
-        database.withTransaction {
-            database.syncGenesisDao().upsertBundle(SyncSnapshotBundleEntity(snapshotBundleId = manifest.snapshotBundleId,
+        val bundle = SyncSnapshotBundleEntity(snapshotBundleId = manifest.snapshotBundleId,
                 syncSpaceId = manifest.syncSpaceId, snapshotClass = manifest.snapshotClass, schemaVersion = manifest.formatVersion,
                 snapshotEpoch = INITIAL_SNAPSHOT_EPOCH, crossDbCutId = manifest.crossDbCutId, replicationPolicyHash = manifest.policyHash,
                 requiredCoreShardIdsJson = json.encodeToString(manifest.requiredCoreShardIds), shardDescriptorsJson = json.encodeToString(manifest.lanes),
                 authStabilityCheckpointId = manifest.authStabilityCheckpoint, rootHash = manifest.rootHash,
-                createdByDeviceId = manifest.authorDeviceId, createdAt = manifest.capturedAt))
-            markReaderIncluded(options)
-            database.syncGenesisDao().upsertSession(options.session.copy(state = SyncGenesisStage.SNAPSHOT_BUILT.name,
-                crossDbCutId = manifest.crossDbCutId, cutFrontierJson = SyncGenesisCodec.encodeFrontiers(options.cut.laneFrontiers),
-                snapshotBundleId = manifest.snapshotBundleId, updatedAt = manifest.capturedAt))
-        }
-    }
-
-    /** inclusion 在数据库内按真实 cut 前缀更新，不能加载所有 Outbox 或给洞外操作补覆盖度。 */
-    private fun markReaderIncluded(options: Options) {
-        val sql = database.openHelper.writableDatabase
-        for ((lane, actors) in options.cut.laneFrontiers) for ((actor, prefix) in actors) {
-            sql.execSQL("""INSERT OR REPLACE INTO sync_genesis_operation_coverage(operationId,genesisSessionId,includedAt)
-                SELECT o.operationId,?,? FROM sync_operation_log o JOIN sync_outbox b
-                  ON b.syncSpaceId=o.syncSpaceId AND b.actorIncarnationId=o.actorIncarnationId
-                  AND b.replicationLaneId=o.replicationLaneId AND b.sequence=o.sequence
-                WHERE o.syncSpaceId=? AND o.replicationLaneId=? AND o.actorIncarnationId=? AND o.sequence<=?
-                  AND b.status IN ('PENDING_BUILD','BUILT') AND b.genesisIncludedAt IS NULL""",
-                arrayOf(options.cut.genesisSessionId, options.manifest.capturedAt, options.cut.syncSpaceId, lane, actor, prefix))
-            sql.execSQL("""UPDATE sync_outbox SET status='BUILT',genesisIncludedAt=?,updatedAt=?
-                WHERE syncSpaceId=? AND replicationLaneId=? AND actorIncarnationId=? AND sequence<=?
-                  AND status IN ('PENDING_BUILD','BUILT') AND genesisIncludedAt IS NULL""",
-                arrayOf(options.manifest.capturedAt, options.manifest.capturedAt, options.cut.syncSpaceId, lane, actor, prefix))
-        }
+                createdByDeviceId = manifest.authorDeviceId, createdAt = manifest.capturedAt)
+        val source = SyncGenesisExecution.Capture(options.accountId, options.session, options.cut)
+        commit.publish(source, bundle)
     }
 
     /** 按实体生成新空间操作；AI 完成 journal 使用稳定实体 key，Reader 回滚不会重复分配 Chat dot。 */

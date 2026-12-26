@@ -1,5 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
+import androidx.room.Room
+import me.ash.reader.infrastructure.db.AndroidDatabase
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -121,6 +123,49 @@ class SyncSnapshotSpaceOwnerTest {
         assertEquals(original.size, store.lifecycle.collect(space, Long.MAX_VALUE, protected))
         for (bundle in original) assertEquals(null, store.find(bundle))
         assertTrue(store.hasVerifiedPage(store.verifiedInput(space, roots.last()), "CORE_META", 0))
+    }
+
+    /** 旧安装的知识应跨过真实页面回收，不能靠永久持有每一代正文来保留旧 ID。 */
+    @Test fun replacedInstallationPreservesOnlyObservedIds() = withPageStore { store, space ->
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val reader = Room.inMemoryDatabaseBuilder(context, AndroidDatabase::class.java).build()
+        try {
+            runBlocking {
+                val dao = reader.syncGenesisDao()
+                val first = installedTarget(published(store, space, NOW))
+                val next = installedTarget(published(store, space, NOW + 1L))
+                dao.upsertBundle(first.bundle)
+                first.start(reader, store, SyncCoverageVector())
+                first.record(reader)
+                // READY 仅提交主库回执。与正式安装器一样，释放该代预算后旧根才可进入 GC。
+                assertTrue(store.lifecycle.hasUnreleasedWork(first.bundle.snapshotBundleId))
+                store.lifecycle.completed(first.bundle.snapshotBundleId)
+                assertFalse(store.lifecycle.hasUnreleasedWork(first.bundle.snapshotBundleId))
+                dao.upsertBundle(next.bundle)
+                next.start(reader, store, SyncCoverageVector())
+                val protected = dao.protectedRoots(space, SyncGenesisObservations.ARCHIVE).toSet()
+                assertEquals(setOf(next.bundle.snapshotBundleId), protected)
+                assertEquals(1, store.lifecycle.collect(space, Long.MAX_VALUE, protected))
+                assertEquals(null, store.find(first.bundle.snapshotBundleId))
+                // 最新一份仍处于 STARTED，只有刚被回收的旧根能提供观察。
+                val observed = SyncGenesisObservations.read(dao, space) { store }
+                assertEquals(mapOf("CORE_META" to listOf(space)), observed)
+            }
+        } finally {
+            reader.close()
+        }
+    }
+
+    /** 对照页库已发布的根构造 Reader 的安装目录。 */
+    private fun installedTarget(manifest: SyncPagedSnapshotManifest): SyncSnapshotInstallJournal.Target {
+        val bundle = SyncSnapshotBundleEntity(
+            snapshotBundleId = manifest.snapshotBundleId, syncSpaceId = manifest.syncSpaceId,
+            snapshotClass = manifest.snapshotClass, schemaVersion = manifest.formatVersion, snapshotEpoch = NOW,
+            crossDbCutId = manifest.crossDbCutId, replicationPolicyHash = manifest.policyHash, requiredCoreShardIdsJson = "[]",
+            shardDescriptorsJson = "[]", rootHash = manifest.rootHash, createdByDeviceId = manifest.authorDeviceId,
+            createdAt = manifest.capturedAt,
+        )
+        return SyncSnapshotInstallJournal.Target(bundle, manifest.lanes.map { it.replicationLaneId }.toSet(), manifest.capturedAt)
     }
 
     /** 断线不手工结清下载；下一份签名头取代旧头，只有实际的暂停输入继续占用原预约。 */

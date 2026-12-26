@@ -1,7 +1,8 @@
 package me.ash.reader.infrastructure.sync.core
 
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -27,13 +28,15 @@ object SyncGenesisCodec {
         return SyncOperationCanonicalizer.canonicalJson(json.encodeToString(rows))
     }
 
+    /** 历史对象与现有列表按真实 JSON 形状区分。列表损坏时保留原错误，不改用另一种格式重试。 */
     fun decodeFrontiers(value: String): Map<String, Map<String, Long>> {
-        runCatching {
-            return json.decodeFromString<List<SyncLaneFrontierSnapshot>>(value)
+        val input = json.parseToJsonElement(value)
+        if (input is JsonArray) {
+            return json.decodeFromJsonElement<List<SyncLaneFrontierSnapshot>>(input)
                 .associate { it.replicationLaneId to it.actorFrontiers.toSortedMap() }
                 .toSortedMap()
         }
-        val root = json.parseToJsonElement(value).jsonObject
+        val root = input.jsonObject
         return root.entries
             .sortedBy { it.key }
             .associate { (lane, actorsElement) ->

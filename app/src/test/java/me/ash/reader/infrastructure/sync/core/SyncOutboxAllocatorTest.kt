@@ -175,13 +175,6 @@ private class FakeSyncOutboxDao : SyncOutboxDao {
     override suspend fun listPending(syncSpaceId: String, limit: Int): List<SyncOutboxEntity> =
         outbox.filter { it.syncSpaceId == syncSpaceId && it.status == SyncOutboxStatus.PENDING_BUILD.name }.take(limit)
 
-    override suspend fun listGenesisCandidates(syncSpaceId: String): List<SyncOutboxEntity> =
-        outbox.filter {
-            it.syncSpaceId == syncSpaceId &&
-                it.status in setOf(SyncOutboxStatus.PENDING_BUILD.name, SyncOutboxStatus.BUILT.name) &&
-                it.genesisIncludedAt == null
-        }
-
     override suspend fun countBySpace(syncSpaceId: String): Int = outbox.count { it.syncSpaceId == syncSpaceId }
 
     override suspend fun markBuilt(outboxId: String, updatedAt: Long): Int {
@@ -193,20 +186,6 @@ private class FakeSyncOutboxDao : SyncOutboxDao {
             outbox[index].copy(
                 status = SyncOutboxStatus.BUILT.name,
                 updatedAt = updatedAt,
-            )
-        return 1
-    }
-
-    override suspend fun markGenesisIncluded(outboxId: String, includedAt: Long): Int {
-        val index = outbox.indexOfFirst {
-            it.outboxId == outboxId && it.status == SyncOutboxStatus.PENDING_BUILD.name && it.genesisIncludedAt == null
-        }
-        if (index < 0) return 0
-        outbox[index] =
-            outbox[index].copy(
-                status = SyncOutboxStatus.BUILT.name,
-                genesisIncludedAt = includedAt,
-                updatedAt = includedAt,
             )
         return 1
     }

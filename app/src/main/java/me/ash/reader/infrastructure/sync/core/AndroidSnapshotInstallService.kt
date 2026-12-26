@@ -55,6 +55,7 @@ class AndroidSnapshotInstallService @Inject constructor(
     @Inject lateinit var capture: SyncLocalCapture
     @Inject lateinit var reader: SyncLegacyReader
     @Inject lateinit var projections: SyncLegacyProjections
+    @Inject lateinit var pages: SyncPagedSnapshotStore
     @Inject lateinit var pagedInstaller: SyncPagedSnapshotInstaller
 
     /** 已完整验证的分页索引直接进入安装，LAN 调用方不得还原旧整包。 */
@@ -239,7 +240,7 @@ class AndroidSnapshotInstallService @Inject constructor(
         val dao = database.syncGenesisDao()
         dao.upsertBundle(scope.bundle)
         scope.manifestLanes.forEach { dao.upsertShard(scope.input.load(it)) }
-        SyncSnapshotInstallJournal.start(database, scope.bundle, scope.lanes, previous, scope.now)
+        SyncSnapshotInstallJournal.Target(scope.bundle, scope.lanes, scope.now).start(database, pages, previous)
         database.syncRuntimeDao().upsertBinding(
             scope.binding.copy(lifecycleState = SyncSpaceLifecycleState.REBASE_PREPARE.name, updatedAt = scope.now),
         )
@@ -249,7 +250,7 @@ class AndroidSnapshotInstallService @Inject constructor(
     private suspend fun publish(scope: LegacyInstallScope, previous: SyncCoverageVector) = runInTransaction {
         SyncSnapshotInstallJournal.requireAdmission(scope.bundle, scope.lanes)
         rebase.finish(scope, previous)
-        SyncSnapshotInstallJournal.record(database, scope.bundle, scope.lanes, scope.now)
+        SyncSnapshotInstallJournal.Target(scope.bundle, scope.lanes, scope.now).record(database)
         database.syncRuntimeDao().upsertBinding(
             scope.binding.copy(lifecycleState = SyncSpaceLifecycleState.STAGING.name, updatedAt = scope.now),
         )

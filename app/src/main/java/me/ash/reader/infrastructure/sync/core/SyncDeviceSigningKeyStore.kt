@@ -143,33 +143,38 @@ class SyncDeviceSigningKeyStore @Inject constructor() {
         publicKeySpkiBase64: String,
         material: ByteArray,
         signatureBase64: String,
-    ): Boolean =
-        runCatching {
-            val keyBytes = decodeBase64(publicKeySpkiBase64)
-            val sigBytes = decodeBase64(signatureBase64)
-            val publicKey =
-                KeyFactory.getInstance(EC_ALGORITHM)
-                    .generatePublic(X509EncodedKeySpec(keyBytes))
-            val verifier = Signature.getInstance(SIGNATURE_ALGORITHM)
-            verifier.initVerify(publicKey)
-            verifier.update(material)
-            verifier.verify(sigBytes)
-        }.getOrDefault(false)
+    ): Boolean = verifyChunksBase64(publicKeySpkiBase64, sequenceOf(material), signatureBase64)
 
+    /** 只有输入编码、公钥或签名无效才返回 false。分片加载失败与协程取消必须交还原调用者。 */
     fun verifyChunksBase64(
         publicKeySpkiBase64: String,
         chunks: Sequence<ByteArray>,
         signatureBase64: String,
-    ): Boolean =
-        runCatching {
-            val publicKey =
-                KeyFactory.getInstance(EC_ALGORITHM)
-                    .generatePublic(X509EncodedKeySpec(decodeBase64(publicKeySpkiBase64)))
-            val verifier = Signature.getInstance(SIGNATURE_ALGORITHM)
-            verifier.initVerify(publicKey)
-            chunks.forEach(verifier::update)
-            verifier.verify(decodeBase64(signatureBase64))
-        }.getOrDefault(false)
+    ): Boolean {
+        val verifier = Signature.getInstance(SIGNATURE_ALGORITHM)
+        val signature: ByteArray
+        try {
+            val key = X509EncodedKeySpec(decodeBase64(publicKeySpkiBase64))
+            verifier.initVerify(KeyFactory.getInstance(EC_ALGORITHM).generatePublic(key))
+            signature = decodeBase64(signatureBase64)
+        } catch (invalid: IllegalArgumentException) {
+            // 对端公钥或签名不是有效的 Base64。
+            return false
+        } catch (invalid: java.security.spec.InvalidKeySpecException) {
+            // 输入无法解码为约定的 EC 公钥。
+            return false
+        } catch (invalid: java.security.InvalidKeyException) {
+            // 输入公钥与协议算法不兼容。
+            return false
+        }
+        chunks.forEach(verifier::update)
+        return try {
+            verifier.verify(signature)
+        } catch (invalid: java.security.SignatureException) {
+            // 编码损坏的签名与签名不匹配都属于验证失败。
+            false
+        }
+    }
 
     private fun getPublicKey(deviceId: String): PublicKey {
         if (hasAndroidKeyStoreProvider()) {
@@ -242,19 +247,11 @@ class SyncDeviceSigningKeyStore @Inject constructor() {
         return "$KEY_ALIAS_PREFIX$deviceId"
     }
 
-    private fun encodeBase64(bytes: ByteArray): String =
-        runCatching {
-            java.util.Base64.getEncoder().encodeToString(bytes)
-        }.getOrElse {
-            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-        }
+    private fun encodeBase64(bytes: ByteArray): String = java.util.Base64.getEncoder().encodeToString(bytes)
 
+    /** 保留 Android 历史备份中的折行；其他格式错误不再交给第二套解析器重试。 */
     private fun decodeBase64(value: String): ByteArray =
-        runCatching {
-            java.util.Base64.getDecoder().decode(value)
-        }.getOrElse {
-            android.util.Base64.decode(value, android.util.Base64.DEFAULT)
-        }
+        java.util.Base64.getDecoder().decode(value.filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' })
 }
 
 private class AndroidSyncExactAliasKeyManager(

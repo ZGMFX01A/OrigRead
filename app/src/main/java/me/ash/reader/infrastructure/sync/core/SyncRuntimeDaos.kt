@@ -166,17 +166,6 @@ interface SyncOutboxDao {
     )
     suspend fun listPending(syncSpaceId: String, limit: Int): List<SyncOutboxEntity>
 
-    @Query(
-        """
-        SELECT * FROM sync_outbox
-        WHERE syncSpaceId = :syncSpaceId
-          AND status IN ('PENDING_BUILD', 'BUILT')
-          AND genesisIncludedAt IS NULL
-        ORDER BY createdAt ASC, actorIncarnationId ASC, replicationLaneId ASC, sequence ASC
-        """
-    )
-    suspend fun listGenesisCandidates(syncSpaceId: String): List<SyncOutboxEntity>
-
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE syncSpaceId = :syncSpaceId")
     suspend fun countBySpace(syncSpaceId: String): Int
 
@@ -187,17 +176,6 @@ interface SyncOutboxDao {
         """
     )
     suspend fun markBuilt(outboxId: String, updatedAt: Long): Int
-
-    @Query(
-        """
-        UPDATE sync_outbox
-        SET status = 'BUILT', genesisIncludedAt = :includedAt, updatedAt = :includedAt
-        WHERE outboxId = :outboxId
-          AND status IN ('PENDING_BUILD', 'BUILT')
-          AND genesisIncludedAt IS NULL
-        """
-    )
-    suspend fun markGenesisIncluded(outboxId: String, includedAt: Long): Int
 
     @Query(
         """
@@ -225,15 +203,24 @@ interface SyncGenesisDao {
     @androidx.room.Query("SELECT * FROM sync_genesis_session WHERE genesisSessionId = :sessionId LIMIT 1")
     suspend fun findSession(sessionId: String): SyncGenesisSessionEntity?
 
-    @androidx.room.Query(
-        """
-        SELECT * FROM sync_genesis_session
-        WHERE syncSpaceId = :syncSpaceId
-        ORDER BY updatedAt DESC, genesisSessionId DESC
-        LIMIT 1
-        """
-    )
-    suspend fun findLatestSession(syncSpaceId: String): SyncGenesisSessionEntity?
+    /** 回收仅保护仍依赖原始字节的快照；独立保留的基线 ID 已不需要原页面。 */
+    @Query("SELECT targetSnapshotBundleId FROM sync_recovery_capsule WHERE syncSpaceId=:space AND reason<>:observations")
+    suspend fun protectedRoots(space: String, observations: String): List<String>
+
+    /** 每个已发布的本机 Genesis 都覆盖初始六域，不能只记最近一次或把正在捕获的计入。 */
+    @Query("SELECT genesisBaselineId FROM sync_genesis_session WHERE syncSpaceId=:space AND snapshotBundleId IS NOT NULL")
+    suspend fun listPublishedBaselines(space: String): List<String>
+
+    /** 只选已物化的旧包回执和基线列，不加载分片正文；实际授权域按对应根的回执判定。 */
+    @Query("""
+        SELECT s.replicationLaneId AS lane, s.genesisCoverageJson AS coverage,
+               b.rootHash AS root, c.recoveryStateJson AS receipt
+        FROM sync_recovery_capsule c
+        JOIN sync_snapshot_bundle b ON b.syncSpaceId=c.syncSpaceId AND b.snapshotBundleId=c.targetSnapshotBundleId
+        JOIN sync_snapshot_shard s ON s.syncSpaceId=b.syncSpaceId AND s.snapshotBundleId=b.snapshotBundleId
+        WHERE c.syncSpaceId=:space AND c.reason IN ('SNAPSHOT_BASELINE_READY','SNAPSHOT_INSTALL_READY')
+    """)
+    suspend fun listInstalledLegacyObservations(space: String): List<SyncLegacyObservationRow>
 
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.REPLACE)
     suspend fun upsertBundle(bundle: SyncSnapshotBundleEntity)
@@ -284,6 +271,19 @@ interface SyncGenesisDao {
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.REPLACE)
     suspend fun upsertShard(shard: SyncSnapshotShardEntity)
 
+    /** 范围收窄产生新包，SQLite 直接复制选中分片，不在 JVM 再构造完整正文和字段历史。 */
+    @androidx.room.Query("""
+        INSERT OR REPLACE INTO sync_snapshot_shard(snapshotBundleId,syncSpaceId,replicationLaneId,
+            frontierByActorJson,receivedCoverageSummaryJson,entityStateJson,fieldVersionStateJson,
+            causalMergeMetadataJson,genesisCoverageJson,deletionSummaryJson,generationSummaryJson,
+            blobManifestIndexJson,blobReferenceIndexJson,shardHash)
+        SELECT :target,syncSpaceId,replicationLaneId,frontierByActorJson,receivedCoverageSummaryJson,
+            entityStateJson,fieldVersionStateJson,causalMergeMetadataJson,genesisCoverageJson,
+            deletionSummaryJson,generationSummaryJson,blobManifestIndexJson,blobReferenceIndexJson,shardHash
+        FROM sync_snapshot_shard WHERE snapshotBundleId=:source AND replicationLaneId IN (:lanes)
+    """)
+    suspend fun copyScopedShards(source: String, target: String, lanes: Set<String>)
+
     @androidx.room.Query(
         """
         SELECT * FROM sync_snapshot_shard
@@ -311,6 +311,13 @@ interface SyncGenesisDao {
         """
     )
     suspend fun findShard(bundleId: String, lane: String): SyncSnapshotShardEntity?
+
+    /** 流式上传先发附件；此时不读取分片里的实体正文和字段历史。 */
+    @androidx.room.Query("""
+        SELECT replicationLaneId, blobManifestIndexJson, blobReferenceIndexJson FROM sync_snapshot_shard
+        WHERE snapshotBundleId=:bundleId AND replicationLaneId=:lane
+    """)
+    suspend fun findBlobIndex(bundleId: String, lane: String): SyncSnapshotBlobIndex?
 
     @androidx.room.Query(
         """
@@ -398,9 +405,6 @@ interface SyncGenesisDao {
         """
     )
     suspend fun deleteExpiredStreamStages(cutoff: Long): Int
-
-    @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.REPLACE)
-    suspend fun upsertOperationCoverage(coverage: SyncGenesisOperationCoverageEntity)
 
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.REPLACE)
     suspend fun upsertRecoveryCapsule(capsule: SyncRecoveryCapsuleEntity)

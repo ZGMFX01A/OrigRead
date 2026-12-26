@@ -69,8 +69,8 @@ internal object SyncSnapshotRecoveryMergeEngine {
                     lane = lane,
                     local = localShard,
                     target = targetShard,
-                    localBaselineId = local.genesisBaselineId ?: "local-recovery-baseline",
-                    targetBaselineId = target.genesisBaselineId ?: "remote-recovery-baseline",
+                    localBaselineId = local.genesisBaselineId,
+                    targetBaselineId = target.genesisBaselineId,
                     localFrontier = local.coverage[lane].orEmpty(),
                     targetFrontier = target.coverage[lane].orEmpty(),
                     now = now,
@@ -86,12 +86,15 @@ internal object SyncSnapshotRecoveryMergeEngine {
         lane: String,
         local: SyncSnapshotShardWire,
         target: SyncSnapshotShardWire,
-        localBaselineId: String,
-        targetBaselineId: String,
+        localBaselineId: String?,
+        targetBaselineId: String?,
         localFrontier: Map<String, Long>,
         targetFrontier: Map<String, Long>,
         now: Long,
     ): SyncSnapshotShardWire {
+        // 旧包缺少包级 ID 时只沿用旧令牌生成规则，不能将兼容标签写进基线观察。
+        val localOrigin = localBaselineId ?: "local-recovery-baseline"
+        val targetOrigin = targetBaselineId ?: "remote-recovery-baseline"
         val generations =
             mergeGenerationMaps(
                 generationMap(local),
@@ -121,7 +124,7 @@ internal object SyncSnapshotRecoveryMergeEngine {
                     normalizeFieldVersions(
                         shard = local,
                         entities = entities,
-                        baselineId = localBaselineId,
+                        baselineId = localOrigin,
                         lane = lane,
                     )
             }
@@ -138,18 +141,18 @@ internal object SyncSnapshotRecoveryMergeEngine {
                             normalizeFieldVersions(
                                 local,
                                 localEntities,
-                                localBaselineId,
+                                localOrigin,
                                 lane,
                             ),
                         targetVersions =
                             normalizeFieldVersions(
                                 target,
                                 targetEntities,
-                                targetBaselineId,
+                                targetOrigin,
                                 lane,
                             ),
-                        localBaselineId = localBaselineId,
-                        targetBaselineId = targetBaselineId,
+                        localBaselineId = localOrigin,
+                        targetBaselineId = targetOrigin,
                         tombstones = tombstones,
                     )
                 entities = merged.first
@@ -209,8 +212,10 @@ internal object SyncSnapshotRecoveryMergeEngine {
                     put(
                         "genesisBaselines",
                         buildJsonArray {
-                            setOf(localBaselineId, targetBaselineId)
-                                .toSortedSet()
+                            // 历史分片可同时证明多代基线；只保留最近两个 ID 会令后续日志永远等待旧代。
+                            (SyncGenesisObservations.baselines(local.genesisCoverageJson) +
+                                SyncGenesisObservations.baselines(target.genesisCoverageJson) +
+                                listOfNotNull(localBaselineId, targetBaselineId)).toSortedSet()
                                 .forEach { add(JsonPrimitive(it)) }
                         },
                     )

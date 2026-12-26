@@ -53,6 +53,7 @@ class AndroidSyncSessionCoordinatorTest {
         val installer: AndroidSnapshotInstallService = mock()
         val paged: SyncPagedSessionSnapshots = mock()
         val exporter: SyncGenesisSnapshotService = mock()
+        val legacyPromotion: LegacySnapshotPromotion = mock()
         val gc: SyncStableGcCoordinator = mock()
         private val state = SyncBlobStateService(db)
         private val capture = SyncLocalCapture(builder, applier, signer)
@@ -60,7 +61,7 @@ class AndroidSyncSessionCoordinatorTest {
         private val endpoints = SyncLogEndpoints(db, capture, projection).also { it.remote = remote }
         val snapshots = SyncSessionSnapshots(db, installer, paged).also {
             it.remote = remote
-            it.genesis = exporter
+            it.legacySources = SyncLegacyPublication.Sources(exporter, mock(), legacyPromotion).also { sources -> sources.export = mock() }
             it.owners = mock()
             it.auth = auth
             it.policy = SyncLocalLanePolicy(db)
@@ -171,7 +172,7 @@ class AndroidSyncSessionCoordinatorTest {
             whenever(auth.getAuthLedger("space")).thenReturn(history.copy(authStabilityCheckpointId = "proof"))
             val cut = SyncGenesisCutoverResult("space", "session", "baseline", "cut", "working", 0)
             whenever(exporter.runPaged(any())).thenReturn(cut)
-            whenever(exporter.run(any(), anyOrNull(), any(), any())).thenReturn(cut)
+            whenever(exporter.run(any(), any(), any())).thenReturn(cut)
         }
 
         /** 模拟日志已获 ACK、附件仍留在本轮队列的时点，不预置任何分页正文。 */
@@ -206,6 +207,33 @@ class AndroidSyncSessionCoordinatorTest {
     }
 
     /** 进度消费者失败必须停止协议，不能继续协商并最终报告成功。 */
+    /** 稳定前缀支配零操作目标，仍不能省略该目标独有的旧 Genesis。 */
+    @Test fun recoveryMergesAnObservedTargetEvenWithNoOperationGap(): Unit = runBlocking {
+        val f = Fixture()
+        f.owner()
+        val peer = SyncSessionHandshake(f.db, SyncLocalLanePolicy(f.db), f.auth).open("space", f.session, SyncSessionOptions())
+        val sources = f.snapshots.legacySources
+        val push = mock<SyncLogPush>()
+        val lanes = setOf("CORE_META", "AUTH")
+        val target = SyncSnapshotBundleWire(
+            snapshotBundleId = "old", syncSpaceId = "space", snapshotClass = "WORKING",
+            rootHash = "old-root", policyHash = "policy", capturedAt = 1L, shards = emptyList(),
+            genesisBaselineId = "older", authorDeviceId = "peer", crossDbCutId = "cut",
+        )
+        val merged = target.copy(snapshotBundleId = "merged", rootHash = "merged-root")
+        whenever(sources.merge.persist(any())).thenReturn("merged")
+        whenever(sources.export.manifest("merged", lanes)).thenReturn(SyncSnapshotWireCodec.toStreamManifest(merged))
+        whenever(sources.export.wire("merged", lanes)).thenReturn(merged)
+        whenever(push.refresh()).thenReturn(emptyMap())
+        val output = SyncLegacyPublication.Output(mock(), push, mock()) { original, scope ->
+            assertEquals(target.rootHash, original?.rootHash)
+            assertEquals(lanes, scope)
+        }
+        SyncLegacyPublication(peer, sources, output).recover(lanes, target)
+        verify(sources.merge).persist(argThat { source == "working" && this.target == target })
+        verify(f.session).pushSnapshot(merged)
+    }
+
     @Test fun progressFailureStopsBeforeNegotiation(): Unit = runBlocking {
         val f = Fixture()
         val failure = IllegalStateException("progress failed")
@@ -589,7 +617,7 @@ class AndroidSyncSessionCoordinatorTest {
         val caps = SyncPeerCapabilities(replicationLanes = listOf("CORE_META", "LIBRARY", "ARTICLE_STATE", "CONFIG", "AUTH"))
         whenever(f.session.negotiateProtocolAndCapabilities()).thenReturn(SyncSessionNegotiation("space", "local", "peer", caps))
         val failure = IllegalStateException("promotion failed")
-        whenever(f.exporter.promoteToGcBaselinePersisted(any(), any(), any(), anyOrNull())).thenThrow(failure)
+        whenever(f.legacyPromotion.promote(any(), eq(SyncSnapshotClass.GC_BASELINE))).thenThrow(failure)
         val error = runCatching { f.coordinator.run("space", f.session, SyncSessionOptions(automaticMaintenance = true)) }.exceptionOrNull()
         assertSame(failure, error)
         verifyNoInteractions(f.gc)

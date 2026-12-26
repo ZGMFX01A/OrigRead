@@ -13,11 +13,15 @@ class SyncOperationSigner @Inject constructor(
     private val database: AndroidDatabase,
     private val keyStore: SyncDeviceSigningKeyStore,
 ) {
+    // 多个端点推送与切点封口共享同一个空间的待签队列，同一条原操作只由一个签名者领取。
+    private val signing = SyncPeerSessions()
+
+    /** 固定一批本机草稿，签名与自校验在写事务外完成。 */
     suspend fun signPending(
         syncSpaceId: String,
-        limit: Int = 100,
+        limit: Int = SIGNING_BATCH,
         now: Long = System.currentTimeMillis(),
-    ): Int {
+    ): Int = signing.run(syncSpaceId) {
         val device = checkNotNull(database.syncRuntimeDao().findDeviceIdentity()) {
             "Device identity must exist before signing Sync operations"
         }
@@ -52,7 +56,12 @@ class SyncOperationSigner @Inject constructor(
                 }
             }
         }
-        return pending.size
+        pending.size
+    }
+
+    private companion object {
+        /** 后台单批签名数；安装与捕获会继续消费直至封口。 */
+        const val SIGNING_BATCH = 100
     }
 
     fun publicKeySpkiBase64(deviceId: String): String = keyStore.publicKeySpkiBase64(deviceId)

@@ -11,14 +11,21 @@ internal class SyncStreamStaging(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     /** 只获取协商域，写入 READY 后仍从暂存库逐片读取，避免聚合整份快照。 */
-    suspend fun stage(manifest: SyncSnapshotStreamManifestWire, lanes: Set<String>): (String) -> SyncSnapshotShardWire {
+    suspend fun stage(
+        manifest: SyncSnapshotStreamManifestWire,
+        lanes: Set<String>,
+        authorize: suspend () -> Unit,
+    ): (String) -> SyncSnapshotShardWire {
+        authorize()
         val stage = begin(manifest)
         val descriptors = manifest.shardDescriptors.associateBy { it.replicationLaneId }
         for (descriptor in manifest.shardDescriptors) {
             if (descriptor.replicationLaneId !in lanes) continue
-            val shard = stored(manifest.snapshotBundleId, descriptor) ?: receive(manifest, descriptor)
-            blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard))
+            val shard = stored(manifest.snapshotBundleId, descriptor) ?: receive(manifest, descriptor, authorize)
+            // 重用已暂存分片也必须以同一作者和原协商域获取附件。
+            blobs.fetch(SyncSnapshotBlobIndex.fromShard(shard)) { authorize() }
         }
+        authorize()
         dao.upsertStreamStage(stage.copy(state = "READY", updatedAt = System.currentTimeMillis()))
         return { lane ->
             val descriptor = requireNotNull(descriptors[lane]) { "SNAPSHOT_CORRUPTED: descriptor is missing for lane $lane" }
@@ -61,9 +68,13 @@ internal class SyncStreamStaging(
     private suspend fun receive(
         manifest: SyncSnapshotStreamManifestWire,
         descriptor: SyncSnapshotShardDescriptorWire,
+        authorize: suspend () -> Unit,
     ): SyncSnapshotShardWire {
+        // 本地查询和前一个分片均可跨过撤销，紧邻请求和返回后的持久化重新复核。
+        authorize()
         val shard = peer.session.fetchSnapshotStreamShard(manifest.sourceSnapshotBundleId, descriptor.replicationLaneId)
         verify(shard, descriptor)
+        authorize()
         dao.upsertStreamShard(SyncSnapshotStreamShardEntity(
             peer.space, manifest.snapshotBundleId, descriptor.replicationLaneId, descriptor.contentHash,
             json.encodeToString(SyncSnapshotShardWire.serializer(), shard), System.currentTimeMillis(),

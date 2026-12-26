@@ -52,14 +52,16 @@ class ReaderBodyInstallDeviceTest {
                 val article = seed(account)
                 val offline = article.copy(id = "reader-offline-item", title = "离线正文", link = "https://example.org/offline")
                 db.articleDao().insert(offline)
-                val space = app.syncManager.activateGenesis().syncSpaceId
+                val space = activateAfterConfigurationRepair(article)
                 val mapping = checkNotNull(db.syncIdentityMappingDao().findByLocalId(space, "article", article.id))
                 val other = checkNotNull(db.syncIdentityMappingDao().findByLocalId(space, "article", offline.id))
                 for (text in texts) {
                     graph.readerCache().writeContentToCache(text, article)
                     graph.readerCache().writeContentToCache(if (text == original) original else delayed, offline)
-                    graph.capture().buildPending(space)
-                    graph.signing().signPending(space)
+                    if (text == original) sealWithGenesis(space) else {
+                        graph.capture().buildPending(space)
+                        graph.signing().signPending(space)
+                    }
                 }
                 certifyOperations(space, setOf(mapping.syncId, other.syncId))
                 replayLoser(mapping)
@@ -76,6 +78,44 @@ class ReaderBodyInstallDeviceTest {
                 assertEquals(current, graph.readerCache().readFullContent(article).getOrThrow())
                 verifyOfflineRecovery(space, offline)
             }
+        }
+    }
+
+    /** 旧订阅在首次冻结后被拒绝。用户修正 URL 后须重取共同切点，不能混用旧页或旧前缀。 */
+    private suspend fun activateAfterConfigurationRepair(article: Article): String {
+        val feed = checkNotNull(db.feedDao().queryById(article.feedId))
+        val blocked = feed.copy(url = feed.url + "?token=" + java.util.UUID.randomUUID())
+        db.feedDao().update(blocked)
+        val failure = runCatching { app.syncManager.activateGenesis() }.exceptionOrNull()
+        assertTrue(failure.toString(), failure is SyncConfigExportFailure)
+        val binding = checkNotNull(db.syncRuntimeDao().findBinding(article.accountId))
+        val session = checkNotNull(db.syncGenesisDao().findSession(checkNotNull(binding.genesisSessionId)))
+        val oldCut = checkNotNull(session.crossDbCutId)
+        assertTrue(!SyncRawSnapshotFreeze.complete(db, oldCut))
+        assertEquals(blocked.url, db.feedDao().queryById(feed.id)?.url)
+        db.feedDao().update(feed)
+        val result = app.syncManager.activateGenesis()
+        assertEquals(session.genesisSessionId, result.genesisSessionId)
+        assertTrue(result.crossDbCutId != oldCut)
+        return result.syncSpaceId
+    }
+
+    /** 模拟准备期间尚未构建的两次正文修改，切点必须写出可独立验签的真实来源。 */
+    private suspend fun sealWithGenesis(space: String) {
+        val first = db.syncGenesisDao().listPublishedBaselines(space).single()
+        val pending = db.syncOutboxDao().listPending(space, texts.size)
+        assertEquals(texts.size, pending.size)
+        val cut = app.syncManager.activateGenesis()
+        assertEquals(space, cut.syncSpaceId)
+        // AUTH 没有字段候选可补救，两次捕获的基线必须直接出现在该域的真实 GENESIS 索引。
+        val auth = graph.pages().records(SyncPagedSnapshotStore.RecordFilter(cut.snapshotBundleId, "AUTH", "GENESIS"))
+        assertEquals(setOf(first, cut.genesisBaselineId), auth.map { it.value.getValue("genesisBaselineId").jsonPrimitive.content }.toSet())
+        for (draft in pending) {
+            val op = checkNotNull(db.syncOperationDao().findByDot(
+                draft.actorIncarnationId, draft.replicationLaneId, draft.sequence,
+            ))
+            assertEquals("SIGNED", op.buildStatus)
+            assertTrue(graph.signing().verify(graph.signing().publicKeySpkiBase64(op.authorDeviceId), op))
         }
     }
 

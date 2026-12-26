@@ -52,6 +52,10 @@ class SyncPagedSnapshotTransfer @Inject constructor(private val store: SyncPaged
     private suspend fun pushPinned(options: Options) {
         val manifest = options.manifest
         options.authorize()
+        // 续传也先覆盖整条记录，不能把已收页和待发页分别当作独立配置。
+        for (lane in manifest.lanes) {
+            SyncVerifiedConfigPages.check(lane) { store.readPage(manifest.snapshotBundleId, lane.replicationLaneId, it) }
+        }
         options.session.pushPagedSnapshotManifest(manifest)
         options.authorize()
         val status = options.session.getSnapshotPageStatus(manifest.snapshotBundleId)

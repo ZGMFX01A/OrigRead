@@ -41,22 +41,25 @@ internal class SyncReferencedBlobRefill(
     /** 复用校验副本或下载一次；物化失败不能把未完成的附件误标为可用。 */
     private suspend fun refill(peer: SyncSessionPeer, candidate: SyncBlobRetryCandidate) {
         val manifest = candidate.manifest
+        val lanes = candidate.references.mapTo(mutableSetOf()) { it.replicationLaneId }
+        val request = io.downloadRequest(manifest, lanes)
+        val publish: suspend (ByteArray) -> Unit = { bytes ->
+            io.publishOwners(request, candidate.references) { owner ->
+                business.refillExtension(owner, manifest, bytes)
+            }
+        }
         val local = candidate.references.firstNotNullOfOrNull { business.readLocalBlob(it.ownerEntityType, manifest.hash) }
         if (local != null && local.size.toLong() == manifest.totalBytes) {
             try {
-                persist(candidate, local)
+                request.authorize()
+                publish(local)
                 resources.state.markReadyVerified(manifest.hash, manifest.totalBytes, peer.now)
             } catch (error: Throwable) {
                 // 保留具体投影错误和可重入状态。
                 resources.transfer.failTransfer(manifest.hash, error, peer.now)
             }
         } else if (peer.capabilities.blobTransfer) {
-            io.downloadBytes(manifest, optional = true) { persist(candidate, it) }
+            io.downloadBytes(request, optional = true, persist = publish)
         }
-    }
-
-    /** 按每个拥有者复核当前引用并交给所属投影。 */
-    private suspend fun persist(candidate: SyncBlobRetryCandidate, bytes: ByteArray) {
-        for (owner in candidate.references) business.refillExtension(owner, candidate.manifest, bytes)
     }
 }

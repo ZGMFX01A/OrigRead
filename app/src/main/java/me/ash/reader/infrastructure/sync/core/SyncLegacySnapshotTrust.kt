@@ -49,6 +49,7 @@ class SyncLegacySnapshotTrust @Inject constructor(
             ) {
                 "Snapshot shard belongs to a different bundle or space"
             }
+            SyncGenesisObservations.baselines(shard.genesisCoverageJson)
             val material = GenesisShardHashMaterial(
                 replicationLaneId = shard.replicationLaneId,
                 frontierByActorJson = shard.frontierByActorJson,
@@ -84,7 +85,7 @@ class SyncLegacySnapshotTrust @Inject constructor(
     internal suspend fun verify(input: SnapshotStreamInput): LegacySnapshotInput {
         val (manifest, author, load) = input
         requireProof(SyncSnapshotWireCodec.fromStreamManifest(manifest, emptyList()), author)
-        SyncSnapshotWireCodec.verifyRichStream(manifest, author.publicKeySpkiBase64, signingKeys, load)
+        SyncSnapshotWireCodec.verifyRichStream(input, signingKeys)
         val descriptors = manifest.shardDescriptors.map {
             GenesisShardDescriptor(it.replicationLaneId, it.contentHash, it.frontierJson)
         }

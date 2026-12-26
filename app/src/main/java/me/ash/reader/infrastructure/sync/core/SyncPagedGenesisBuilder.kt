@@ -11,7 +11,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.ash.reader.infrastructure.db.AndroidDatabase
-import me.ash.reader.infrastructure.sync.identity.LibraryGenesisIdentityBackfill
 
 /** 分页捕获持有既有 Genesis barrier，Reader 与扩展逐记录参与同一个逻辑固定视图。 */
 class SyncPagedGenesisBuilder @Inject constructor(
@@ -22,7 +21,6 @@ class SyncPagedGenesisBuilder @Inject constructor(
     private val liveDatabase = database
     private val database get() = SyncFrozenSourceContext.database(liveDatabase)
     @Inject lateinit var frozenReaderFactory: SyncFrozenReaderFactory
-    @Inject lateinit var backfill: LibraryGenesisIdentityBackfill
     @Inject lateinit var reader: SyncReaderSnapshotSource
     @Inject lateinit var config: SyncConfigSnapshotSource
     @Inject lateinit var content: SyncSnapshotArticleContent
@@ -30,22 +28,14 @@ class SyncPagedGenesisBuilder @Inject constructor(
     @Inject lateinit var capture: SyncPagedSnapshotCapture
     @Inject lateinit var metadata: SyncSnapshotMetadataSource
     @Inject lateinit var publication: SyncPagedGenesisPublication
-    @Inject lateinit var signer: SyncOperationSigner
-    @Inject lateinit var feedIconRepair: SyncFeedIconRepair
     @Inject internal lateinit var originalSource: SyncSnapshotOriginalSource
     @Inject lateinit var extensions: Set<@JvmSuppressWildcards SyncBusinessProjectionExtension>
     data class Options(val accountId: Int, val session: SyncGenesisSessionEntity, val cut: SyncGenesisCut)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
-    /** 旧缓存迁移先于 cut，正常 mutation 的引用已与业务写入同事务提交。 */
+    /** 冻结之前准备扩展映射；两种格式的日志封口由共同切点负责。 */
     suspend fun prepare(input: SyncSnapshotArticleContent.Preparation) {
-        // 先恢复原签名承诺的可空字段，固定 cut 不得捕获旧版误编码的业务值。
-        feedIconRepair.repair(input.space)
-        val report = backfill.backfill(input.space, input.accountId, input.now)
-        check(report.conflicts.isEmpty()) { "Genesis identity conflicts require resolution" }
-        content.prepare(input)
         for (extension in extensions) extension.prepareRawGenesis(input.space, input.now)
-        while (signer.signPending(input.space) > 0) { /* 原始操作先签名，再取得共同 cut。 */ }
     }
 
     /** 页面先完整落盘，发布失败可从不可变的已验证清单继续提交 Reader journal。 */
@@ -140,6 +130,12 @@ class SyncPagedGenesisBuilder @Inject constructor(
             }
             budget.sourceProgress(bundleId, SyncSnapshotResourceBudget.SourceProgress(ready = true))
             SyncFrozenSourceContext.run(sources) { captureRecords(options, bundleId) }
+        } catch (failure: Exception) {
+            // 仅配置内容被拒绝时放弃这份不可修正的旧副本；断电、磁盘和取消仍从原切点续传。
+            if (failure is SyncConfigExportFailure) withContext(NonCancellable) {
+                SyncRawSnapshotFreeze.invalidate(liveDatabase, options.cut.crossDbCutId)
+            }
+            throw failure
         } finally {
             // 无论转换成功、失败或取消，真正关闭全部副本执行连接后才返回。
             for (source in sources.values) source.close()
@@ -190,8 +186,6 @@ class SyncPagedGenesisBuilder @Inject constructor(
     }
 
     companion object {
-        /** 冲突错误仅展示少量身份示例，完整冲突结果仍来自既有 backfill。 */
-        private const val CONFLICT_EXAMPLE_COUNT = 3
         /** CORE 空间描述没有业务重建代次，使用共享初始代次。 */
         private const val INITIAL_CORE_GENERATION = 0L
     }

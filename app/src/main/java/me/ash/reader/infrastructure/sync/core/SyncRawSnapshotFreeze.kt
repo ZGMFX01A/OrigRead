@@ -12,6 +12,8 @@ object SyncRawSnapshotFreeze {
     /** 发布和 Tail 激活后按有界批次回收 cut 派生行，删除不会冒充物理磁盘释放。 */
     suspend fun retire(database: RoomDatabase, cut: String) {
         val sql = database.openHelper.writableDatabase
+        // 建立切点后、预约磁盘前也可能中断，此时扩展库还没有任何冻结回执。
+        prepare(sql)
         val receipt = sql.query("SELECT schema_version FROM sync_snapshot_raw_cut WHERE cut_id=?", arrayOf(cut)).use {
             if (it.moveToFirst()) it.getInt(0) else return
         }

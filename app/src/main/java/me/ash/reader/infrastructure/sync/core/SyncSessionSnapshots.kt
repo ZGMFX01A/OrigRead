@@ -17,7 +17,7 @@ class SyncSessionSnapshots @Inject constructor(
     private val installer: AndroidSnapshotInstallService,
     private val paged: SyncPagedSessionSnapshots,
 ) {
-    @Inject lateinit var genesis: SyncGenesisSnapshotService
+    @Inject internal lateinit var legacySources: SyncLegacyPublication.Sources
     @Inject lateinit var remote: SyncRemoteApplyCoordinator
     @Inject lateinit var owners: SyncSnapshotSpaceOwner
     @Inject lateinit var auth: AndroidSyncAuthLedgerService
@@ -144,12 +144,13 @@ class SyncSessionSnapshots @Inject constructor(
     internal fun open(peer: SyncSessionPeer, view: SyncRemoteWindow, links: Links): SyncSnapshotExchange {
         if (!peer.paged) return legacy(peer, view, links)
         val lanes = view.lanes
+        val authorize: suspend () -> Unit = { links.auth.authorize(lanes, view) }
         val context = SyncPagedSessionSnapshots.Context(
             session = peer.session,
             now = peer.now,
-            authorize = { links.auth.authorize(lanes, view) },
-            fetchBlobs = links.blobs::fetchPaged,
-            uploadBlobs = links.blobs::upload,
+            authorize = authorize,
+            fetchBlobs = { index -> links.blobs.fetchPaged(index, authorize) },
+            uploadBlobs = { index -> links.blobs.upload(index, authorize) },
             identity = SyncPagedMergeSession(peer.space, peer.account, peer.negotiation.remoteDeviceId, peer.options.endpointId, lanes),
             refreshCoverage = { links.push.refresh(); Unit },
             tailReady = links.tailReady,
@@ -164,8 +165,12 @@ class SyncSessionSnapshots @Inject constructor(
             remote = remote, installer = installer, staging = staging, blobs = links.blobs, progress = links.progress,
             admission = legacyAdmission(peer, view),
         )
-        val output = SyncLegacyPublication.Output(links.blobs, links.push, links.auth)
-        return SyncLegacyBaselineRecovery(peer, input, SyncLegacyPublication(peer, genesis, output))
+        val output = SyncLegacyPublication.Output(links.blobs, links.push, links.auth) { target, lanes ->
+            requireBinding(peer)
+            links.auth.authorize(lanes, view)
+            if (target != null) input.admission.requireAllowed(target, lanes)
+        }
+        return SyncLegacyBaselineRecovery(peer, input, SyncLegacyPublication(peer, legacySources, output))
     }
 
     /** 尾部检查完成后仍由安装器在事务中复核 journal 与绑定。 */
@@ -243,7 +248,7 @@ internal class SyncPagedExchange(
             baseline = SyncPagedSessionSnapshots.Baseline(input.peer.account, input.peer.space, lanes),
             pushOperations = input.links.push::push,
             retained = input.links.push::refresh,
-            accept = input.links.auth::accept,
+            accept = { id, coverage -> input.links.auth.accept(id, coverage, context.authorize) },
         ))
     }
 

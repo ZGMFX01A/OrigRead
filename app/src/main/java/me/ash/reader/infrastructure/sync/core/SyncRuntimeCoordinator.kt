@@ -5,23 +5,11 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.jsonPrimitive
 import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.identity.SyncIdentityBackfillSupport
 
 class SyncActorRollbackDetectedException(message: String) : IllegalStateException(message)
-
-/** 各数据域的原始 Genesis 观察独立于操作前缀，即使前缀为零也必须保留。 */
-private val GENESIS_BASELINE_LANES =
-    listOf(
-        SyncReplicationLane.CORE_META,
-        SyncReplicationLane.LIBRARY,
-        SyncReplicationLane.ARTICLE_STATE,
-        SyncReplicationLane.CONFIG,
-        SyncReplicationLane.AI_HISTORY,
-        SyncReplicationLane.AUTH,
-    )
 
 /** 管理账户绑定与捕获屏障；设备见证和写者代次由 SyncActorAuthority 统一裁决。 */
 @Singleton
@@ -235,26 +223,21 @@ class SyncRuntimeCoordinator @Inject constructor(
         }
     }
 
-    /** Capture the durable per-lane Genesis cut. Repeating the call returns the original cut. */
-    suspend fun captureGenesisCut(
-        localAccountId: Int,
-        now: Long = System.currentTimeMillis(),
-    ): SyncGenesisCut =
-        mutex.withLock { captureGenesisCutLocked(localAccountId, now) }
+    /** cut 必须在冻结前把两库已经分配的序号全部落实为签名日志。 */
+    data class GenesisBarrier(val accountId: Int, val now: Long, val seal: suspend () -> Unit)
 
-    /** Capture the cut and keep the mutation-capture mutex held while the fixed Snapshot view is read. */
+    /** 先封住写者，完成最后一批本机签名，再取前缀。已有固定来源不重复封口或抬高原 cut。 */
     suspend fun <T> captureGenesisCutWithBarrier(
-        localAccountId: Int,
-        now: Long = System.currentTimeMillis(),
+        input: GenesisBarrier,
         block: suspend (SyncGenesisCut, SyncGenesisSessionEntity) -> T,
-    ): T =
-        mutex.withLock {
-            val cut = captureGenesisCutLocked(localAccountId, now)
-            val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
-            val sessionId = checkNotNull(binding.genesisSessionId)
-            val session = checkNotNull(database.syncGenesisDao().findSession(sessionId))
-            block(cut, session)
-        }
+    ): T = mutex.withLock {
+        val binding = checkNotNull(database.syncRuntimeDao().findBinding(input.accountId))
+        val sessionId = checkNotNull(binding.genesisSessionId)
+        val session = checkNotNull(database.syncGenesisDao().findSession(sessionId))
+        if (session.crossDbCutId == null) input.seal()
+        val cut = captureGenesisCutLocked(input.accountId, input.now)
+        block(cut, checkNotNull(database.syncGenesisDao().findSession(sessionId)))
+    }
 
     /** 在同一事务读取 Reader 写者与已应用前缀，并冻结可重放的原始 cut。 */
     private suspend fun captureGenesisCutLocked(
@@ -374,26 +357,9 @@ class SyncRuntimeCoordinator @Inject constructor(
     suspend fun observedGenesisBaselines(syncSpaceId: String): Map<String, List<String>> =
         mutex.withLock { observedGenesisBaselinesLocked(syncSpaceId) }
 
-    private suspend fun observedGenesisBaselinesLocked(syncSpaceId: String): Map<String, List<String>> {
-        val observed = linkedMapOf<String, MutableSet<String>>()
-        val session = database.syncGenesisDao().findLatestSession(syncSpaceId)
-        if (session?.state in setOf(SyncGenesisStage.SNAPSHOT_BUILT.name, SyncGenesisStage.TAIL_REPLAY.name, SyncGenesisStage.ACTIVE.name)) {
-            for (lane in GENESIS_BASELINE_LANES) observed.getOrPut(lane.wireName) { linkedSetOf() }.add(requireNotNull(session).genesisBaselineId)
-        }
-        // 只读取 Reader 已发布的分页 bundle；私有接收索引尚未安装时不能抬高本机因果观察。
-        for (bundle in database.syncGenesisDao().listPagedBundleIds(syncSpaceId, PAGED_SNAPSHOT_FORMAT)) {
-            for ((lane, baselines) in pagedObservations(bundle)) observed.getOrPut(lane) { linkedSetOf() }.addAll(baselines)
-        }
-        return observed.mapValues { (_, baselines) -> baselines.sorted() }
-    }
-
-    /** GENESIS 记录是轻量基线身份；候选正文与页面编号不参与因果观察。 */
-    private fun pagedObservations(bundleId: String): Map<String, List<String>> =
-        GENESIS_BASELINE_LANES.associate { lane ->
-            val records = pagedSnapshotStore.records(SyncPagedSnapshotStore.RecordFilter(bundleId = bundleId,
-                lane = lane.wireName, kind = "GENESIS"))
-            lane.wireName to records.map { it.value.getValue("genesisBaselineId").jsonPrimitive.content }.distinct().toList()
-        }
+    /** 运行中写者与快照生成方必须看到相同的已发布基线，私有接收页不进入因果上下文。 */
+    private suspend fun observedGenesisBaselinesLocked(syncSpaceId: String) =
+        SyncGenesisObservations.read(database.syncGenesisDao(), syncSpaceId) { pagedSnapshotStore }
 
     private fun SyncGenesisSessionEntity.toGenesisCut(): SyncGenesisCut =
         SyncGenesisCut(

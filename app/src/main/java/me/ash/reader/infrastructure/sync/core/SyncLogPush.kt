@@ -75,6 +75,8 @@ internal class SyncLogPush(
     private suspend fun send(batch: List<SyncOperationEnvelope>) {
         output.blobs.upload(batch)
         output.progress.report("SYNCING_OPERATIONS")
+        // 附件回执和进度通知都会挂起；发送日志前按实际批次重新核对授权和本机暂停域。
+        output.authority.authorize(batch.mapTo(mutableSetOf()) { it.replicationLaneId }, view)
         val result = peer.session.pushOperations(batch)
         val valid = checkedReceipts(batch, result)
         acknowledged += valid

@@ -250,6 +250,7 @@ class AndroidSnapshotInstallServiceTest {
     private class DatabaseFixture(val accountId: Int, val syncSpaceId: String) {
         val database: AndroidDatabase = mock(AndroidDatabase::class.java)
         val syncRuntimeDao: SyncRuntimeDao = mock(SyncRuntimeDao::class.java)
+        val pages: SyncPagedSnapshotStore = mock(SyncPagedSnapshotStore::class.java)
         val syncGenesisDao: SyncGenesisDao = mock(SyncGenesisDao::class.java)
         val groupDao: GroupDao = mock(GroupDao::class.java)
         val feedDao: FeedDao = mock(FeedDao::class.java)
@@ -471,6 +472,9 @@ class AndroidSnapshotInstallServiceTest {
                     Unit
                 }.`when`(syncInboxDao).upsertFieldCandidates(org.mockito.kotlin.any())
 
+                `when`(syncGenesisDao.listPublishedBaselines(syncSpaceId)).thenReturn(emptyList())
+                `when`(syncGenesisDao.listInstalledLegacyObservations(syncSpaceId)).thenReturn(emptyList())
+                `when`(syncGenesisDao.listPagedBundleIds(syncSpaceId, PAGED_SNAPSHOT_FORMAT)).thenReturn(emptyList())
                 `when`(syncGenesisDao.listRecoveryCapsules(syncSpaceId)).thenAnswer { insertedRecoveryCapsules.toList() }
                 `when`(syncGenesisDao.findRecoveryCapsule(org.mockito.kotlin.eq(syncSpaceId), org.mockito.kotlin.any())).thenAnswer { call ->
                     insertedRecoveryCapsules.firstOrNull { it.capsuleId == call.getArgument<String>(1) }
@@ -498,6 +502,7 @@ class AndroidSnapshotInstallServiceTest {
             val capsules = SyncLegacyRecoveryCapsules(database, config)
             val rebase = SyncLegacyRebase(database, capsules, SyncPagedInstallCoverage(database))
             return AndroidSnapshotInstallService(database, trust, rebase).also { service ->
+                service.pages = pages
                 service.capture = SyncLocalCapture(builder, captureBusiness, signer)
                 val authority = SyncOperationAuthority(database, SyncValidatedAuthObjects(), signingKeys)
                 val sources = SyncLegacySourceAuthority(database, remote, authority).also {
@@ -585,13 +590,13 @@ class AndroidSnapshotInstallServiceTest {
         `when`(f.syncGenesisDao.findBundle(full.snapshotBundleId)).thenReturn(full)
         `when`(f.syncInboxDao.listPending("space-1", 1)).thenReturn(emptyList())
         val lanes = setOf("CORE_META", "AUTH", "AI_HISTORY")
-        SyncSnapshotInstallJournal.start(f.database, full, lanes, SyncCoverageVector(), 1L)
+        SyncSnapshotInstallJournal.Target(full, lanes, 1L).start(f.database, f.pages, SyncCoverageVector())
         f.binding = f.binding.copy(lifecycleState = "REBASE_PREPARE")
         assertThrows(IllegalStateException::class.java) {
             runBlocking { installer.activateAfterTail(SnapshotActivation(1), core.snapshotBundleId) }
         }
         assertEquals("REBASE_PREPARE", f.binding.lifecycleState)
-        SyncSnapshotInstallJournal.record(f.database, full, lanes, 2L)
+        SyncSnapshotInstallJournal.Target(full, lanes, 2L).record(f.database)
         f.binding = f.binding.copy(lifecycleState = "STAGING")
         assertThrows(IllegalStateException::class.java) {
             runBlocking { installer.activateAfterTail(SnapshotActivation(1), core.snapshotBundleId) }
@@ -718,29 +723,8 @@ class AndroidSnapshotInstallServiceTest {
         val fixture = DatabaseFixture(accountId = 1, syncSpaceId = "space-1")
         val (bundle, shards) = createValidBundleAndShards(syncSpaceId = "space-1")
         val keys = SyncDeviceSigningKeyStore()
-        val wire = SyncSnapshotWireCodec.toWire(
-            bundle = bundle,
-            shards = shards,
-            coverage = SyncSnapshotWireCodec.coverageFromShards(
-                shards.map { shard ->
-                    SyncSnapshotShardWire(
-                        replicationLaneId = shard.replicationLaneId,
-                        frontierJson = shard.frontierByActorJson,
-                        entityStateJson = shard.entityStateJson,
-                        fieldVersionStateJson = shard.fieldVersionStateJson,
-                        causalMetadataJson = shard.causalMergeMetadataJson,
-                        genesisCoverageJson = shard.genesisCoverageJson,
-                        deletionGenerationSummaryJson = "{}",
-                        contentHash = shard.shardHash,
-                        deletionSummaryJson = shard.deletionSummaryJson,
-                        generationSummaryJson = shard.generationSummaryJson,
-                        blobManifestIndexJson = shard.blobManifestIndexJson,
-                        blobReferenceIndexJson = shard.blobReferenceIndexJson,
-                    )
-                },
-            ),
-            keyStore = keys,
-        )
+        val wire = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(bundle, shards), keys)
+        assertEquals(SyncSnapshotWireCodec.coverageFromShards(wire.shards), wire.coverage)
         val installer = fixture.createInstaller(keys)
         installer.transactionRunner = { it() }
         val result = installer.installWire(
@@ -758,7 +742,8 @@ class AndroidSnapshotInstallServiceTest {
         val (bundle, shards) = createValidBundleAndShards()
         val keys = SyncDeviceSigningKeyStore()
         val coverage = shards.associate { it.replicationLaneId to mapOf("actor-1" to 10L) }
-        val wire = SyncSnapshotWireCodec.toWire(bundle, shards, coverage, keys)
+        val wire = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(bundle, shards), keys)
+        assertEquals(coverage, wire.coverage)
         val manifest = SyncSnapshotWireCodec.toStreamManifest(wire)
         val author = SyncPeerKey(keys.publicKeySpkiBase64("device-1"))
         val byLane = wire.shards.associateBy { it.replicationLaneId }
@@ -791,7 +776,8 @@ class AndroidSnapshotInstallServiceTest {
         installer.install(SnapshotInstallTarget(1), bundle, shards)
         fixture.binding = fixture.binding.copy(lifecycleState = "ACTIVE")
         val coverage = shards.associate { it.replicationLaneId to mapOf("actor-1" to 10L) }
-        val wire = SyncSnapshotWireCodec.toWire(bundle, shards, coverage, keys)
+        val wire = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(bundle, shards), keys)
+        assertEquals(coverage, wire.coverage)
         val frontier = SyncCoverageEntity("space-1", "ARTICLE_STATE", "actor-1", stableGcPrefix = 11L, updatedAt = 3)
         `when`(fixture.syncInboxDao.listCoverage("space-1")).thenReturn(listOf(frontier))
         val ref = SyncBlobReferenceEntity(
@@ -845,8 +831,9 @@ class AndroidSnapshotInstallServiceTest {
         `when`(fixture.syncAuthLedgerDao.list("space-1")).thenReturn(listOf(authRoot("space-1"), c1, c2).map {
             SyncAuthLedgerEntity(it.authObjectId, it.syncSpaceId, it.authEpoch, json.encodeToString(it), 1L)
         })
-        val wire = SyncSnapshotWireCodec.toWire(bundle.copy(snapshotClass = "GC_BASELINE",
-            authStabilityCheckpointId = c1.authObjectId), shards, coverage, keys)
+        val stable = bundle.copy(snapshotClass = "GC_BASELINE", authStabilityCheckpointId = c1.authObjectId)
+        val wire = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(stable, shards), keys)
+        assertEquals(coverage, wire.coverage)
         val installer = fixture.createInstaller(keys).also { it.transactionRunner = { block -> block() } }
         val result = installer.installWire(SnapshotInstallTarget(1), wire, SyncPeerKey(keys.publicKeySpkiBase64("device-1")))
         assertEquals(3, result.materializedEntities)
@@ -1080,7 +1067,7 @@ class AndroidSnapshotInstallServiceTest {
         val f = DatabaseFixture(1, "space-1")
         val (bundle, shards) = createValidBundleAndShards(includeAi = true)
         val lanes = shards.map { it.replicationLaneId }.toSet()
-        SyncSnapshotInstallJournal.start(f.database, bundle, lanes, SyncCoverageVector(), 1L)
+        SyncSnapshotInstallJournal.Target(bundle, lanes, 1L).start(f.database, f.pages, SyncCoverageVector())
         SyncSnapshotInstallJournal.baselineReady(f.database, bundle, 2L)
         f.binding = f.binding.copy(lifecycleState = "REBASE_PREPARE")
         val op = SyncOperationEntity(
@@ -1156,7 +1143,8 @@ class AndroidSnapshotInstallServiceTest {
             val op = f.memberOperation(keys)
             val (bundle, shards) = memberSnapshot(op)
             val coverage = shards.associate { it.replicationLaneId to mapOf("actor-1" to 10L) }
-            val wire = SyncSnapshotWireCodec.toWire(bundle, shards, coverage, keys)
+            val wire = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(bundle, shards), keys)
+            assertEquals(coverage, wire.coverage)
             val author = SyncPeerKey(keys.publicKeySpkiBase64("device-1"))
             val target = SnapshotInstallTarget(1, 1234L)
             val installer = f.createInstaller(keys).also { it.transactionRunner = { work -> work() } }
@@ -1208,7 +1196,8 @@ class AndroidSnapshotInstallServiceTest {
             if (row.replicationLaneId == "LIBRARY") row.copy(fieldVersionStateJson = json.encodeToString(listOf(candidate))) else row
         }
         val coverage = shards.associate { it.replicationLaneId to mapOf("actor-1" to 10L) }
-        val wire = SyncSnapshotWireCodec.toWire(bundle, shards, coverage, keys)
+        val wire = SyncSnapshotWireCodec.toWire(SyncSnapshotWireCodec.Export(bundle, shards), keys)
+        assertEquals(coverage, wire.coverage)
         val author = SyncPeerKey(keys.publicKeySpkiBase64("device-1"))
         val root = authRoot("space-1")
         val grant = SyncAuthWireCodec.sign(root.copy(

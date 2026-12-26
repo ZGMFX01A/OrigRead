@@ -273,6 +273,15 @@ interface SyncBlobDao {
     )
     suspend fun listReferencesForLane(syncSpaceId: String, lane: String): List<SyncBlobReferenceEntity>
 
+    /** 按域一次读取去重后的业务附件。与引用表在同一切点对齐，操作载荷不进入实体索引。 */
+    @Query("""
+        SELECT * FROM sync_blob_manifest WHERE hash IN (
+            SELECT hash FROM sync_blob_reference WHERE syncSpaceId=:space AND replicationLaneId=:lane
+            AND ownerEntityType != '__operation__'
+        ) ORDER BY hash
+    """)
+    suspend fun snapshotManifests(space: String, lane: String): List<SyncBlobManifestEntity>
+
     /** 分页 baseline 清理每次只读取一个 owner 引用，避免复制整 lane 引用集合。 */
     @Query("SELECT * FROM sync_blob_reference WHERE syncSpaceId=:syncSpaceId AND replicationLaneId=:lane AND ownerEntityType<>'__operation__' LIMIT 1")
     suspend fun findMaterializedLaneReference(syncSpaceId: String, lane: String): SyncBlobReferenceEntity?
@@ -613,14 +622,17 @@ class SyncBlobStateService @Inject constructor(
         }
     }
 
+    /** 保留原有索引排序；每个域只查两次，缺少清单的引用仍明确阻止发布。 */
     suspend fun snapshotIndexes(syncSpaceId: String, lane: String): SyncBlobSnapshotIndexes {
         val refs =
             database.syncBlobDao().listReferencesForLane(syncSpaceId, lane)
                 .filter { it.ownerEntityType != "__operation__" }
-        val manifests = refs.map { it.hash }.distinct().sorted().map { hash ->
-            val manifest = requireNotNull(database.syncBlobDao().findManifest(hash)) {
-                "Snapshot Blob reference $hash has no manifest"
-            }
+        val saved = database.syncBlobDao().snapshotManifests(syncSpaceId, lane)
+        val referenced = refs.mapTo(mutableSetOf()) { it.hash }
+        check(saved.size == referenced.size) {
+            "Snapshot Blob reference has no manifest: ${referenced.minus(saved.map { it.hash }).first()}"
+        }
+        val manifests = saved.map { manifest ->
             SyncBlobManifestWire(
                 hash = manifest.hash,
                 totalBytes = manifest.totalBytes,

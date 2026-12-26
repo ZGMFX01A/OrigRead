@@ -375,22 +375,13 @@ class LlmSyncBusinessProjection @Inject constructor(
             )
         }
 
+    /** 两种格式由同一批已确认的 Chat 写者日志推进，不扫描或伪造未构建草稿的回执。 */
     override suspend fun markGenesisIncluded(
         syncSpaceId: String,
         laneFrontiers: Map<String, Map<String, Long>>,
         now: Long,
     ) {
-        val frontier = laneFrontiers["AI_HISTORY"] ?: return
-        chatDatabase.withTransaction {
-            chatDatabase.syncOutboxDao().listGenesisCandidates(syncSpaceId)
-                .filter { outbox ->
-                    outbox.replicationLaneId == "AI_HISTORY" &&
-                        outbox.sequence <= (frontier[outbox.actorIncarnationId] ?: 0L)
-                }
-                .forEach { outbox ->
-                    chatDatabase.syncOutboxDao().markGenesisIncluded(outbox.outboxId, now)
-                }
-        }
+        pagedGenesisInclusion.mark(me.ash.reader.infrastructure.sync.core.SyncProjectionGenesisInclusion(syncSpaceId, laneFrontiers, now))
     }
 
     override suspend fun buildPendingOperations(

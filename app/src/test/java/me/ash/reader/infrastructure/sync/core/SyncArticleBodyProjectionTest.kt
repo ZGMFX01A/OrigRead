@@ -19,7 +19,11 @@ import org.mockito.kotlin.*
 class SyncArticleBodyProjectionTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private class Fixture(cache: ReaderContentCache, options: SyncSessionOptions = SyncSessionOptions(now = 7L)) {
+    private class Fixture(
+        cache: ReaderContentCache,
+        options: SyncSessionOptions = SyncSessionOptions(now = 7L),
+        capabilities: SyncPeerCapabilities = SyncPeerCapabilities(),
+    ) {
         val database: AndroidDatabase = mock()
         val runtime: SyncRuntimeDao = mock()
         val inbox: SyncInboxDao = mock()
@@ -40,7 +44,7 @@ class SyncArticleBodyProjectionTest {
         }
         val peer = SyncSessionPeer(
             session = session,
-            negotiation = SyncSessionNegotiation("space", "local", "remote", SyncPeerCapabilities()),
+            negotiation = SyncSessionNegotiation("space", "local", "remote", capabilities),
             binding = SyncLocalSpaceBindingEntity(1, "space", "ACTIVE", createdAt = 1, updatedAt = 1),
             options = options, localPolicy = emptyMap(),
         )
@@ -90,6 +94,89 @@ class SyncArticleBodyProjectionTest {
             SyncSessionBlobIO(peer, resources, SyncSessionBlobIO.Events(view, SyncSessionProgressLog(peer), authority))
     }
 
+    /** 首个附件已发送时撤销旧快照发布资格，同一片的下一项也不能再预约。 */
+    @Test fun revokedSnapshotCannotReserveNextBlob(): Unit = runBlocking {
+        val f = Fixture(mock(), capabilities = SyncPeerCapabilities(blobUploadReservations = true))
+        f.prepare()
+        val other = SyncBlobPayloadCodec.articleFullContentReference("另一篇正文").manifest
+        val first = SyncBlobReferenceWire(
+            replicationLaneId = "ARTICLE_STATE", ownerEntityType = "article", ownerEntitySyncId = "first",
+            ownerEntityGeneration = 1L, referenceKind = f.first.referenceKind, hash = f.manifest.hash,
+        )
+        val second = first.copy(ownerEntitySyncId = "second", hash = other.hash)
+        val index = SyncSnapshotBlobIndex(
+            "ARTICLE_STATE", Json.encodeToString(listOf(f.manifest, other)), Json.encodeToString(listOf(first, second)),
+        )
+        whenever(f.state.transferAllowed("space", f.manifest.hash, f.view.policy)).thenReturn(true)
+        whenever(f.business.readLocalBlob("article", f.manifest.hash)).thenReturn("新正文".toByteArray())
+        var active = true
+        whenever(f.session.pushBlob(any())).thenAnswer {
+            active = false
+            null
+        }
+        val snapshots = SyncSnapshotBlobs(f.business, f.io(f.resources()))
+        val error = runCatching { snapshots.upload(index) { check(active) { "AUTH_REVOKED" } } }.exceptionOrNull()
+        assertEquals("AUTH_REVOKED", error?.message)
+        verify(f.session).reserveBlobUpload(SyncBlobUploadReservationWire(f.manifest, listOf(first)))
+        verify(f.session, never()).reserveBlobUpload(argThat { manifest.hash == other.hash })
+        verify(f.session).getBlobStatus(f.manifest.hash)
+        verify(f.session, never()).getBlobStatus(other.hash)
+        verify(f.session).pushBlob(any())
+    }
+
+    /** 分片导出时获准不代表取到本机文件后仍获准；读盘期间撤销不能发第一块。 */
+    @Test fun revokedSnapshotStopsAfterLocalRead(): Unit = runBlocking {
+        val f = Fixture(mock())
+        f.prepare()
+        val file = temp.newFile().apply { writeText("新正文") }
+        whenever(f.state.transferAllowed("space", f.manifest.hash, f.view.policy)).thenReturn(true)
+        var active = true
+        whenever(f.business.localBlobFile("article", f.manifest.hash)).thenAnswer {
+            active = false
+            file
+        }
+        val snapshots = SyncSnapshotBlobs(f.business, f.io(f.resources()))
+        val error = runCatching {
+            snapshots.upload(f.index(f.first)) { check(active) { "AUTH_REVOKED" } }
+        }.exceptionOrNull()
+        assertEquals("AUTH_REVOKED", error?.message)
+        verify(f.session).getBlobStatus(f.manifest.hash)
+        verify(f.session, never()).pushBlob(any())
+        verify(f.business, never()).readLocalBlob(any(), any())
+    }
+
+    /** 两个域共用一份必传内容，远端状态应答期间其中一域暂停，不能借另一域发包。 */
+    @Test fun operationStatusWaitRechecksEveryOwnerLane(): Unit = runBlocking {
+        val f = Fixture(mock(), capabilities = SyncPeerCapabilities(blobUploadReservations = true))
+        f.prepare()
+        val ref = SyncBlobPayloadCodec.articleFullContentReference("新正文")
+        val article = SyncOperationEnvelope(
+            operationId = "article-op", syncSpaceId = "space", authorDeviceId = "local", actorIncarnationId = "actor",
+            replicationLaneId = "ARTICLE_STATE", sequence = 1L, logicalClock = 1L, causalContextJson = "{}", dependencyDotsJson = "[]",
+            entityType = "article", entitySyncId = "first", entityGeneration = 1L, operationType = "UPSERT",
+            payloadSchemaVersion = 1, payloadJson = Json.encodeToString(mapOf("blobRefs" to listOf(ref))),
+            schemaVersion = 1, createdWallClock = 1L, payloadHash = "hash", signingDigest = "digest", authorSignature = "sig",
+        )
+        val message = article.copy(
+            operationId = "message-op", replicationLaneId = "AI_HISTORY", entityType = "message", entitySyncId = "message",
+            payloadJson = Json.encodeToString(mapOf("blobRefs" to listOf(ref.copy(referenceKind = "context")))),
+        )
+        whenever(f.state.transferAllowed("space", f.manifest.hash, f.view.policy)).thenReturn(true)
+        whenever(f.business.readLocalBlob("article", f.manifest.hash)).thenReturn("新正文".toByteArray())
+        var active = true
+        val lanes = setOf("ARTICLE_STATE", "AI_HISTORY")
+        whenever(f.authority.authorize(lanes, f.view)).thenAnswer { check(active) { "LANE_POLICY_BLOCKED" } }
+        whenever(f.session.getBlobStatus(f.manifest.hash)).thenAnswer {
+            active = false
+            null
+        }
+        val queue = SyncOperationBlobs(f.view, f.business, f.io(f.resources()))
+        val error = runCatching { queue.upload(listOf(article, message)) }.exceptionOrNull()
+        assertEquals("LANE_POLICY_BLOCKED", error?.message)
+        verify(f.session).reserveBlobUpload(argThat { references.map { it.replicationLaneId }.toSet() == lanes })
+        verify(f.session, never()).pushBlob(any())
+    }
+
     /** 使用真实文件缓存，以首次写入的旧正文检验命中路径是否会覆盖。 */
     private fun cache(): ReaderContentCache {
         val context = mock<Context>()
@@ -105,8 +192,10 @@ class SyncArticleBodyProjectionTest {
         cache.write("旧正文", "first", 1)
         whenever(f.business.localBlobFile("article", f.manifest.hash)).thenReturn(temp.newFile())
         val snapshots = SyncSnapshotBlobs(f.business, f.io(f.resources()))
-        snapshots.fetchPaged(f.index(f.first))
-        snapshots.fetchPaged(f.index(f.second))
+        val lanes = f.view.lanes
+        snapshots.fetchPaged(f.index(f.first)) { f.authority.authorize(lanes, f.view) }
+        snapshots.fetchPaged(f.index(f.second)) { f.authority.authorize(lanes, f.view) }
+        verify(f.authority).authorize(lanes, f.view)
         assertEquals("新正文", cache.read("first", 1))
         assertEquals("新正文", cache.read("second", 1))
         verify(f.store).readVerified(f.manifest.hash)
@@ -129,11 +218,44 @@ class SyncArticleBodyProjectionTest {
             whenever(f.blobs.listReferencesForBlob("space", f.manifest.hash)).thenReturn(listOf(f.second))
             call.getArgument<suspend (File) -> Unit>(2).invoke(file)
         }
-        SyncSnapshotBlobs(f.business, f.io(f.resources(transfer))).fetchPaged(f.index(f.first))
-        verify(f.business).installFetchedArticleBlob(f.manifest.hash, file)
-        verify(f.authority, times(2)).authorize(setOf("ARTICLE_STATE"), f.view)
+        val lanes = f.view.lanes
+        SyncSnapshotBlobs(f.business, f.io(f.resources(transfer))).fetchPaged(f.index(f.first)) {
+            f.authority.authorize(lanes, f.view)
+        }
+        // 此处替换了分块传输，单独验证文件就位后仍先核实权限再读取正式副本。
+        val publication = inOrder(f.business, f.authority, f.store)
+        publication.verify(f.business).installFetchedArticleBlob(f.manifest.hash, file)
+        publication.verify(f.authority).authorize(lanes, f.view)
+        publication.verify(f.store).readVerified(f.manifest.hash)
         assertEquals("后来写入", cache.read("first", 1))
         assertEquals("新正文", cache.read("second", 1))
+    }
+
+    /** 纯正文和非正文引用都走文件请求，传输边界必须拿到完整分页授权而非单一文章域。 */
+    @Test fun pagedArticleRequestsRetainTheFullScope(): Unit = runBlocking {
+        for (kind in listOf(SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, "attachment")) {
+            val f = Fixture(mock())
+            f.prepare()
+            val lanes = f.view.lanes
+            val transfer = mock<SyncBlobTransferCoordinator>()
+            whenever(f.business.shouldFetchBlob(eq("space"), any())).thenReturn(true)
+            whenever(f.business.createArticleBlobStagingFile(f.manifest.hash)).thenReturn(temp.newFile())
+            whenever(f.authority.authorize(lanes, f.view)).thenThrow(IllegalStateException("LANE_POLICY_BLOCKED"))
+            // 仅取出文件请求执行其真实准入回调，不替代正式文件发布。
+            whenever(transfer.fetchToFile(any(), any(), any())).doSuspendableAnswer { call ->
+                call.getArgument<SyncBlobTransferCoordinator.Request>(0).authorize()
+                fail("Article-only authorization bypassed paged scope")
+            }
+            val blobs = SyncSnapshotBlobs(f.business, f.io(f.resources(transfer)))
+            val index = f.index(f.first.copy(referenceKind = kind))
+            val error = runCatching {
+                blobs.fetchPaged(index) { f.authority.authorize(lanes, f.view) }
+            }.exceptionOrNull()
+            assertEquals("LANE_POLICY_BLOCKED", error?.message)
+            verify(transfer).fetchToFile(any(), any(), any())
+            verify(f.business, never()).installFetchedArticleBlob(any(), any())
+            verifyNoInteractions(f.store)
+        }
     }
 
     /** 旧代次、驱逐和域暂停均不能恢复已弃用的阅读缓存。 */

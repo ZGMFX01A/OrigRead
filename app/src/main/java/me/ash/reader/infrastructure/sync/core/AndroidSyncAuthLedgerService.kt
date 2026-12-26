@@ -18,7 +18,7 @@ data class SyncConfirmedIdentity(
 )
 
 /** 恢复变体的签名确认；外部覆盖必须与被接受的快照 ID 一起传递。 */
-data class SyncSnapshotAcceptance(val bundleId: String, val coverage: SyncCoverage?)
+data class SyncSnapshotAcceptance(val bundleId: String, val coverage: SyncCoverage?, val authorize: suspend () -> Unit)
 
 /** OWNER 负责签发证明，授权链负责验签和排序约束，账本存储统一管理事务及发布。 */
 @Singleton
@@ -40,6 +40,8 @@ class AndroidSyncAuthLedgerService @Inject constructor(
             val head = history.lastOrNull() ?: return@withTransaction null
             val device = database.syncRuntimeDao().findDeviceIdentity() ?: return@withTransaction null
             if (head.ownerDeviceId != device.deviceId) return@withTransaction null
+            // 外部切点必须在签发事务内复核。此前的网络交换可能已撤销作者或暂停某个域。
+            acceptance?.authorize?.invoke()
             val previous = latestCheckpointCoverage(history)
             val accepted = mergeCoverage(previous, retainedCoverage(syncSpaceId), acceptance?.coverage.orEmpty())
             val contiguous = signedPrefixes(syncSpaceId, accepted)

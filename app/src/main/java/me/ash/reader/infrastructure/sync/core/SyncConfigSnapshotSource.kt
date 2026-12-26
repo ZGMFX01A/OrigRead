@@ -39,13 +39,19 @@ class SyncConfigSnapshotSource @Inject constructor(
     @Inject lateinit var websitePreferences: WebsiteParsePreferenceRepository
     @Inject lateinit var subscriptions: RssHubSubscriptionRepository
     @Inject lateinit var aliases: AndroidSyncAliasResolver
-    data class Options(val space: String, val accountId: Int, val consume: suspend (SyncGenesisProjectionEntity) -> Unit)
+    internal data class Options(
+        val space: String,
+        val accountId: Int,
+        /** 单包已有完整 CORE_META 映射，分页格式则只按需读取冻结源。 */
+        val legacy: LegacyMappings? = null,
+        val consume: suspend (SyncGenesisProjectionEntity) -> Unit,
+    )
     private data class Absence(val options: Options, val row: JsonObject, val parent: JsonObject,
         val activeIds: Set<String>, val feedIds: Set<String>)
     private val json = Json { encodeDefaults = true }
 
     /** 与旧格式复用相同产品来源和载荷字段，父 Feed 的身份按需查询。 */
-    suspend fun forEach(options: Options) {
+    internal suspend fun forEach(options: Options) {
         appendFilters(options)
         for (rule in websiteRules.listSyncRules()) append(options, "website_rule" to rule.id,
             buildJsonObject { put("rule", json.parseToJsonElement(json.encodeToString(WebsiteRule.serializer(), rule))) })
@@ -58,7 +64,7 @@ class SyncConfigSnapshotSource @Inject constructor(
     /** 过滤规则保留可空 Feed 绑定，关联丢失属于身份错误而不是自动降级为全局规则。 */
     private suspend fun appendFilters(options: Options) {
         for (rule in filters.getAll()) {
-            val feed = rule.feedId?.let { mapping(options.space, "feed", it) }
+            val feed = rule.feedId?.let { mapping(options, "feed", it) }
             append(options, "filter_rule" to rule.id, buildJsonObject {
                 put("keyword", rule.keyword); put("type", rule.type.name); put("enabled", rule.enabled)
                 put("feedSyncId", feed?.syncId?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: JsonNull)
@@ -71,16 +77,13 @@ class SyncConfigSnapshotSource @Inject constructor(
     /** 用户配置各读取一次；轻量 Feed ID 集合避免每条 Feed 都重新扫描配置文件。 */
     private suspend fun appendFeedSettings(options: Options) {
         val sql = database.openHelper.writableDatabase
-        val ids = sql.query("SELECT id FROM feed WHERE accountId=?", arrayOf(options.accountId)).use { cursor ->
+        val ids = sql.query("SELECT id FROM feed WHERE accountId=? ORDER BY rowid", arrayOf(options.accountId)).use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
         val preferences = websitePreferences.listUserSyncStates(ids)
         val sources = subscriptions.listSyncSources(ids)
-        rows.forEachRowId(SyncSnapshotSqlRows.Selection(sql,
-            "SELECT rowid FROM feed WHERE accountId=? ORDER BY rowid", arrayOf(options.accountId))) { id ->
-            val row = rows.readRow(SyncSnapshotSqlRows.Row(sql, "feed", id))
-            val localId = row.getValue("id").jsonPrimitive.content
-            val feed = mapping(options.space, "feed", localId)
+        for (localId in ids) {
+            val feed = mapping(options, "feed", localId)
             val preference = preferences[localId]
             if (preference != null) append(options, "website_parse_preference" to feed.syncId, buildJsonObject {
                 put("preference", buildJsonObject {
@@ -97,7 +100,11 @@ class SyncConfigSnapshotSource @Inject constructor(
                 })
             })
         }
-        appendAbsences(options, mapOf("website_parse_preference" to preferences.keys, "rsshub_subscription_source" to sources.keys), ids)
+        // 旧格式的 CONFIG 只含现存配置；显式缺席寄存器仅属于分页格式的因果历史。
+        if (options.legacy == null) {
+            val active = mapOf("website_parse_preference" to preferences.keys, "rsshub_subscription_source" to sources.keys)
+            appendAbsences(options, active, ids)
+        }
     }
 
     /** 已删除用户配置仍携带缺席寄存器与旧候选，不能因产品行消失而重置因果历史。 */
@@ -136,14 +143,16 @@ class SyncConfigSnapshotSource @Inject constructor(
 
     /** 配置输出沿用已 backfill 的身份，不能在固定视图内临时创造新的映射。 */
     private suspend fun append(options: Options, identity: Pair<String, String>, fields: JsonObject) {
-        val mapping = mapping(options.space, identity.first, identity.second)
+        val mapping = mapping(options, identity.first, identity.second)
         options.consume(SyncGenesisProjectionEntity(identity.first, mapping.syncId, mapping.generation, fields.toString()))
     }
 
     /** 每条配置只持有自己的身份，不将整个 mapping 表装入内存。 */
-    private suspend fun mapping(space: String, type: String, localId: String): SyncIdentityMappingEntity =
-        database.syncIdentityMappingDao().findByLocalId(space, type, localId)
+    private suspend fun mapping(options: Options, type: String, localId: String): SyncIdentityMappingEntity {
+        if (options.legacy != null) return options.legacy.requireLocal(type, localId)
+        return database.syncIdentityMappingDao().findByLocalId(options.space, type, localId)
             ?: error("Missing Genesis CONFIG mapping: $type/$localId")
+    }
 
     /** RSSHub 的真实配置列表由产品仓库持有，输出协议既有字段。 */
     private fun settings(value: RssHubSettings): JsonObject = buildJsonObject {

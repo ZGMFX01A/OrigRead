@@ -117,7 +117,7 @@ class SyncPagedSnapshotInstaller @Inject constructor(
             requireAdmission(options)
             if (started == null) {
                 database.syncGenesisDao().upsertBundle(bundle)
-                SyncSnapshotInstallJournal.start(database, bundle, lanes, recovery.previous, options.now)
+                SyncSnapshotInstallJournal.Target(bundle, lanes, options.now).start(database, store, recovery.previous)
                 database.syncRuntimeDao().upsertBinding(binding.copy(lifecycleState = "REBASE_PREPARE", updatedAt = options.now))
             }
         }
@@ -208,7 +208,7 @@ class SyncPagedSnapshotInstaller @Inject constructor(
                     val currentBinding = checkNotNull(database.syncRuntimeDao().findBinding(options.accountId))
                     check(currentBinding.syncSpaceId == binding.syncSpaceId) { "SPACE_MISMATCH: install binding changed" }
                     coverage.finish(SyncPagedInstallCoverage.Finish(manifest, previous, options.now))
-                    SyncSnapshotInstallJournal.record(database, bundle(manifest), manifest.lanes.map { it.replicationLaneId }.toSet(), options.now)
+                    SyncSnapshotInstallJournal.Target(bundle(manifest), manifest.lanes.map { it.replicationLaneId }.toSet(), options.now).record(database)
                     // 后继安装可以替换空间 READY，因此在同一事务保留本次 preview 的独立交付回执。
                     deliveries.installed(manifest)
                     database.syncRuntimeDao().upsertBinding(currentBinding.copy(lifecycleState = "STAGING", updatedAt = options.now))

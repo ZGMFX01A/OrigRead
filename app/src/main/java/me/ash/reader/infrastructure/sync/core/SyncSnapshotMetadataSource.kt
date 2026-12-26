@@ -29,16 +29,11 @@ class SyncSnapshotMetadataSource @Inject constructor(
         appendTombstones(options)
         appendAliases(options)
         appendBlobs(options)
-        // 捕获已持有投影锁，只查询已发布 bundle，避免重入 Runtime mutex。
-        for (bundle in database.syncGenesisDao().listPagedBundleIds(options.context.cut.syncSpaceId, PAGED_SNAPSHOT_FORMAT)) {
-            for (lane in SyncReplicationLane.entries) {
-                for (record in store.records(SyncPagedSnapshotStore.RecordFilter(bundle, lane.wireName, "GENESIS"))) {
-                    options.context.writer.append(lane.wireName, "GENESIS", record.value)
-                }
-            }
+        val cut = options.context.cut
+        val previous = SyncGenesisObservations.read(database.syncGenesisDao(), cut.syncSpaceId) { store }
+        for ((lane, ids) in SyncGenesisObservations.including(previous, cut.genesisBaselineId)) {
+            for (id in ids) options.context.writer.append(lane, "GENESIS", buildJsonObject { put("genesisBaselineId", id) })
         }
-        for (lane in SyncReplicationLane.entries) options.context.writer.append(lane.wireName, "GENESIS",
-            buildJsonObject { put("genesisBaselineId", options.context.cut.genesisBaselineId) })
     }
 
     /** AUTH 对象独立落页，账本大小不再要求一次 HTTP 传输或一个 CursorWindow。 */

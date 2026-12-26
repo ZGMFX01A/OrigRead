@@ -15,83 +15,77 @@ import kotlinx.serialization.json.jsonObject
  * object except authorSignature itself.
  */
 object SyncSnapshotWireCodec {
+    /** V2 同时承诺合并证据、删除代次及正文索引。 */
     const val HASH_SCHEMA_VERSION = 2
+    /** 与其他签名消息隔离的快照协议域。 */
     private const val SIGNING_DOMAIN = "ORIGREAD_SNAPSHOT_V1"
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
-    fun toWire(
-        bundle: SyncSnapshotBundleEntity,
-        shards: List<SyncSnapshotShardEntity>,
-        coverage: SyncCoverage,
-        keyStore: SyncDeviceSigningKeyStore,
-        selectedLanes: Set<String>? = null,
-    ): SyncSnapshotBundleWire {
+    /** 两种传输格式用同一个已持久化的范围；收窄时重新计算策略、身份和根摘要。 */
+    data class Export(
+        val bundle: SyncSnapshotBundleEntity,
+        val shards: List<SyncSnapshotShardEntity>,
+        val selectedLanes: Set<String>? = null,
+    )
+
+    /** 单包把选中分片装入内存。未选中域不参与业务正文转码或签名。 */
+    fun toWire(input: Export, keyStore: SyncDeviceSigningKeyStore): SyncSnapshotBundleWire {
+        val (bundle, shards, lanes) = input
         require(shards.all { it.snapshotBundleId == bundle.snapshotBundleId && it.syncSpaceId == bundle.syncSpaceId })
-        val manifestLanes = shards.map { it.replicationLaneId }.toSet()
-        val effectiveLanes = selectedLanes ?: manifestLanes
-        require(manifestLanes.containsAll(effectiveLanes)) {
+        val descriptors = shards.map { SyncSnapshotShardDescriptorRow(it.replicationLaneId, it.frontierByActorJson, it.shardHash) }
+        val manifest = projectManifest(bundle, descriptors, lanes)
+        val payload = shards.filter { lanes == null || it.replicationLaneId in lanes }.map(::toWireShard)
+        val unsigned = fromStreamManifest(manifest, payload)
+        return unsigned.copy(authorSignature = keyStore.signBase64(
+            bundle.createdByDeviceId, signingMaterial(unsigned).toByteArray(Charsets.UTF_8),
+        ))
+    }
+
+    /** 描述符由各真实分片读取；覆盖度只取已选择的 writer 前缀，不能由调用者传入。 */
+    internal fun projectManifest(
+        bundle: SyncSnapshotBundleEntity,
+        descriptors: List<SyncSnapshotShardDescriptorRow>,
+        selectedLanes: Set<String>?,
+    ): SyncSnapshotStreamManifestWire {
+        val available = descriptors.map { it.replicationLaneId }.toSet()
+        val lanes = selectedLanes ?: available
+        val required = json.decodeFromString<List<String>>(bundle.requiredCoreShardIdsJson)
+        require(available.isNotEmpty() && available.containsAll(lanes)) {
             "Snapshot scope contains a lane that is absent from the persisted manifest"
         }
-        val requiredCoreShardIds =
-            json.decodeFromString<List<String>>(bundle.requiredCoreShardIdsJson)
-        require(effectiveLanes.containsAll(requiredCoreShardIds)) {
-            "Snapshot scope must include required core shards"
-        }
-        val wireShards =
-            shards.filter { it.replicationLaneId in effectiveLanes }.map(::toWireShard)
-        val isScoped = effectiveLanes != manifestLanes
-        val policyHash =
-            if (isScoped) {
-                scopedPolicyHash(bundle.replicationPolicyHash, effectiveLanes)
-            } else {
-                bundle.replicationPolicyHash
-            }
-        val snapshotBundleId =
-            if (isScoped) scopedSnapshotBundleId(bundle.snapshotBundleId, policyHash)
-            else bundle.snapshotBundleId
-        val scopedCoverage =
-            normalizeCoverage(coverage).filterKeys { it in effectiveLanes }
-        require(scopedCoverage == coverageFromShards(wireShards)) {
-            "Snapshot scoped coverage does not match selected shard frontiers"
-        }
-        val unsigned = SyncSnapshotBundleWire(
-            snapshotBundleId = snapshotBundleId,
-            syncSpaceId = bundle.syncSpaceId,
-            snapshotClass = bundle.snapshotClass,
-            genesisBaselineId = genesisBaselineId(bundle),
-            rootHash = "",
-            policyHash = policyHash,
-            capturedAt = bundle.createdAt,
-            shards = wireShards,
-            coverage = scopedCoverage,
-            hashSchemaVersion = HASH_SCHEMA_VERSION,
-            schemaVersion = bundle.schemaVersion,
-            snapshotEpoch = bundle.snapshotEpoch,
-            crossDbCutId = bundle.crossDbCutId,
-            requiredCoreShardIds = requiredCoreShardIds,
-            coverageCommitment =
-                if (bundle.snapshotClass == SyncSnapshotClass.BOOTSTRAP_RECOVERY.name) {
-                    coverageCommitment(scopedCoverage)
-                } else {
-                    null
-                },
-            authStabilityCheckpoint = bundle.authStabilityCheckpointId,
-            authorDeviceId = bundle.createdByDeviceId,
-            authorSignature = null,
+        require(lanes.containsAll(required)) { "Snapshot scope must include required core shards" }
+        val selected = descriptors.filter { it.replicationLaneId in lanes }
+        val scoped = lanes != available
+        val policy = if (scoped) scopedPolicyHash(bundle.replicationPolicyHash, lanes) else bundle.replicationPolicyHash
+        val id = if (scoped) scopedSnapshotBundleId(bundle.snapshotBundleId, policy) else bundle.snapshotBundleId
+        val coverage = coverageFromDescriptors(selected)
+        val manifest = SyncSnapshotStreamManifestWire(
+            sourceSnapshotBundleId = bundle.snapshotBundleId, snapshotBundleId = id, syncSpaceId = bundle.syncSpaceId,
+            snapshotClass = bundle.snapshotClass, genesisBaselineId = genesisBaselineId(bundle), rootHash = "",
+            policyHash = policy, capturedAt = bundle.createdAt,
+            shardDescriptors = selected.map { SyncSnapshotShardDescriptorWire(it.replicationLaneId, it.shardHash, it.frontierByActorJson) },
+            coverage = coverage, hashSchemaVersion = HASH_SCHEMA_VERSION, schemaVersion = bundle.schemaVersion,
+            snapshotEpoch = bundle.snapshotEpoch, crossDbCutId = bundle.crossDbCutId, requiredCoreShardIds = required,
+            coverageCommitment = if (bundle.snapshotClass == SyncSnapshotClass.BOOTSTRAP_RECOVERY.name) coverageCommitment(coverage) else null,
+            authStabilityCheckpoint = bundle.authStabilityCheckpointId, authorDeviceId = bundle.createdByDeviceId, authorSignature = null,
         )
-        val withRoot = unsigned.copy(rootHash = richRootHash(unsigned))
-        if (!isScoped) {
-            require(withRoot.rootHash == bundle.rootHash) {
-                "Persisted Snapshot rootHash does not match exported full manifest"
-            }
-        }
-        return withRoot.copy(
-            authorSignature = keyStore.signBase64(
-                bundle.createdByDeviceId,
-                signingMaterial(withRoot).toByteArray(Charsets.UTF_8),
-            ),
-        )
+        val root = bundleHash(toInternalBundle(manifest))
+        require(scoped || root == bundle.rootHash) { "Persisted Snapshot rootHash does not match exported full manifest" }
+        return manifest.copy(rootHash = root)
     }
+
+    /** 持久分片和传输分片的根承诺使用完全相同的字段与规范化编码。 */
+    internal fun bundleHash(bundle: SyncSnapshotBundleEntity): String {
+        val material = GenesisBundleHashMaterial(
+            schemaVersion = bundle.schemaVersion, snapshotEpoch = bundle.snapshotEpoch, crossDbCutId = bundle.crossDbCutId,
+            replicationPolicyHash = bundle.replicationPolicyHash, requiredCoreShardIdsJson = bundle.requiredCoreShardIdsJson,
+            shardDescriptorsJson = bundle.shardDescriptorsJson,
+        )
+        return SyncGenesisCodec.hashCanonicalJson(json.encodeToString(material))
+    }
+
+    /** 收窄范围视图沿用既有 16 位策略摘要后缀。 */
+    private const val POLICY_SUFFIX_LENGTH = 16
 
     fun scopedPolicyHash(basePolicyHash: String, lanes: Set<String>): String =
         SyncGenesisCodec.hashCanonicalJson(
@@ -104,74 +98,22 @@ object SyncSnapshotWireCodec {
         )
 
     fun scopedSnapshotBundleId(baseSnapshotBundleId: String, scopedPolicyHash: String): String =
-        baseSnapshotBundleId + ":scope:" + scopedPolicyHash.take(16)
+        baseSnapshotBundleId + ":scope:" + scopedPolicyHash.take(POLICY_SUFFIX_LENGTH)
 
-    fun verifyRichWire(
-        wire: SyncSnapshotBundleWire,
-        publicKeySpkiBase64: String,
-        keyStore: SyncDeviceSigningKeyStore,
-    ) {
-        require(wire.hashSchemaVersion == HASH_SCHEMA_VERSION) {
-            "REBASE_UNSAFE: unsupported snapshot hash schema " + wire.hashSchemaVersion
+    /** 单包和流式均校验根、前缀、完整作者签名、每片摘要。 */
+    fun verifyRichWire(wire: SyncSnapshotBundleWire, publicKeySpkiBase64: String, keyStore: SyncDeviceSigningKeyStore) {
+        val manifest = toStreamManifest(wire)
+        verifyManifest(manifest)
+        val signature = checkNotNull(wire.authorSignature)
+        if (!keyStore.verifyBase64(publicKeySpkiBase64, signingMaterial(wire).toByteArray(Charsets.UTF_8), signature)) {
+            throw SnapshotCorruptedError("Snapshot author signature verification failed")
         }
-        require(!wire.authorDeviceId.isNullOrBlank() && !wire.authorSignature.isNullOrBlank()) {
-            "REBASE_UNSAFE: snapshot author signature is missing"
-        }
-        require(!wire.crossDbCutId.isNullOrBlank()) {
-            "REBASE_UNSAFE: snapshot crossDbCutId is missing"
-        }
-        require(wire.requiredCoreShardIds.isNotEmpty()) {
-            "REBASE_UNSAFE: snapshot required core shard manifest is missing"
-        }
-        val signatureValid = keyStore.verifyBase64(
-            publicKeySpkiBase64,
-            signingMaterial(wire).toByteArray(Charsets.UTF_8),
-            checkNotNull(wire.authorSignature),
-        )
-        if (!signatureValid) throw SnapshotCorruptedError("Snapshot author signature verification failed")
-
-        for (shard in wire.shards) {
-            val expected = richShardHash(shard)
-            if (expected != shard.contentHash) {
-                throw SnapshotCorruptedError(
-                    "Shard contentHash mismatch for lane " + shard.replicationLaneId +
-                        ": expected " + expected + ", got " + shard.contentHash,
-                )
-            }
-        }
-        val expectedRoot = richRootHash(wire)
-        if (expectedRoot != wire.rootHash) {
-            throw SnapshotCorruptedError(
-                "Snapshot rootHash mismatch: expected " + expectedRoot + ", got " + wire.rootHash,
-            )
-        }
-        val frontierCoverage = coverageFromShards(wire.shards)
-        if (normalizeCoverage(wire.coverage) != frontierCoverage) {
-            throw SnapshotCorruptedError("Snapshot coverage does not match shard frontiers")
-        }
+        wire.shards.forEach(::verifyContent)
     }
 
-    fun toInternalBundle(wire: SyncSnapshotBundleWire): SyncSnapshotBundleEntity {
-        val descriptors =
-            wire.shards.map {
-                GenesisShardDescriptor(it.replicationLaneId, it.contentHash, it.frontierJson)
-            }.sortedBy(GenesisShardDescriptor::replicationLaneId)
-        return SyncSnapshotBundleEntity(
-            snapshotBundleId = wire.snapshotBundleId,
-            syncSpaceId = wire.syncSpaceId,
-            snapshotClass = wire.snapshotClass,
-            schemaVersion = wire.schemaVersion,
-            snapshotEpoch = wire.snapshotEpoch,
-            crossDbCutId = checkNotNull(wire.crossDbCutId),
-            replicationPolicyHash = wire.policyHash,
-            requiredCoreShardIdsJson = SyncGenesisCodec.encodeStringList(wire.requiredCoreShardIds),
-            shardDescriptorsJson = json.encodeToString(descriptors),
-            authStabilityCheckpointId = wire.authStabilityCheckpoint,
-            rootHash = wire.rootHash,
-            createdByDeviceId = checkNotNull(wire.authorDeviceId),
-            createdAt = wire.capturedAt,
-        )
-    }
+    /** 单包和流式只有分片加载方式不同，持久化目录完全相同。 */
+    fun toInternalBundle(wire: SyncSnapshotBundleWire): SyncSnapshotBundleEntity =
+        toInternalBundle(toStreamManifest(wire))
 
     fun toInternalBundle(manifest: SyncSnapshotStreamManifestWire): SyncSnapshotBundleEntity {
         val descriptors =
@@ -371,71 +313,47 @@ object SyncSnapshotWireCodec {
         yield("}".toByteArray(Charsets.UTF_8))
     }
 
-    fun verifyRichStream(
-        manifest: SyncSnapshotStreamManifestWire,
-        publicKeySpkiBase64: String,
-        keyStore: SyncDeviceSigningKeyStore,
-        shardLoader: (String) -> SyncSnapshotShardWire,
-    ) {
+    /** 摘要与作者签名消费同一次读取获得的分片，避免每次校验都解码两次大正文。 */
+    fun verifyRichStream(input: SnapshotStreamInput, keyStore: SyncDeviceSigningKeyStore) {
+        val manifest = input.manifest
+        verifyManifest(manifest)
+        val chunks = signingMaterialChunks(manifest) { lane -> input.load(lane).also(::verifyContent) }
+        val signature = checkNotNull(manifest.authorSignature)
+        if (!keyStore.verifyChunksBase64(input.author.publicKeySpkiBase64, chunks, signature)) {
+            throw SnapshotCorruptedError("Snapshot author signature verification failed")
+        }
+    }
+
+    /** 先校验描述符能独立证明的承诺；后续加载时还须检查每个域的真实字节。 */
+    private fun verifyManifest(manifest: SyncSnapshotStreamManifestWire) {
         require(manifest.hashSchemaVersion == HASH_SCHEMA_VERSION) {
             "REBASE_UNSAFE: unsupported snapshot hash schema " + manifest.hashSchemaVersion
         }
         require(!manifest.authorDeviceId.isNullOrBlank() && !manifest.authorSignature.isNullOrBlank()) {
             "REBASE_UNSAFE: snapshot author signature is missing"
         }
-        require(!manifest.crossDbCutId.isNullOrBlank()) {
-            "REBASE_UNSAFE: snapshot crossDbCutId is missing"
+        require(!manifest.crossDbCutId.isNullOrBlank()) { "REBASE_UNSAFE: snapshot crossDbCutId is missing" }
+        require(manifest.requiredCoreShardIds.isNotEmpty()) { "REBASE_UNSAFE: snapshot required core shard manifest is missing" }
+        val rows = manifest.shardDescriptors.map {
+            SyncSnapshotShardDescriptorRow(it.replicationLaneId, it.frontierJson, it.contentHash)
         }
-        require(manifest.requiredCoreShardIds.isNotEmpty()) {
-            "REBASE_UNSAFE: snapshot required core shard manifest is missing"
-        }
-        require(
-            manifest.shardDescriptors.map { it.replicationLaneId }.distinct().size ==
-                manifest.shardDescriptors.size
-        ) { "REBASE_UNSAFE: duplicate streamed snapshot lane" }
-
-        val lightweightShards =
-            manifest.shardDescriptors.map { descriptor ->
-                val shard = shardLoader(descriptor.replicationLaneId)
-                require(
-                    shard.replicationLaneId == descriptor.replicationLaneId &&
-                        shard.contentHash == descriptor.contentHash &&
-                        shard.frontierJson == descriptor.frontierJson
-                ) {
-                    "SNAPSHOT_CORRUPTED: streamed shard does not match its descriptor"
-                }
-                val expected = richShardHash(shard)
-                if (expected != shard.contentHash) {
-                    throw SnapshotCorruptedError(
-                        "Shard contentHash mismatch for lane " + shard.replicationLaneId
-                    )
-                }
-                SyncSnapshotShardWire(
-                    replicationLaneId = descriptor.replicationLaneId,
-                    frontierJson = descriptor.frontierJson,
-                    entityStateJson = "",
-                    fieldVersionStateJson = "",
-                    causalMetadataJson = "",
-                    genesisCoverageJson = "",
-                    deletionGenerationSummaryJson = "",
-                    contentHash = descriptor.contentHash,
-                )
-            }
-        val lightweight = fromStreamManifest(manifest, lightweightShards)
-        if (richRootHash(lightweight) != manifest.rootHash) {
+        require(rows.distinctBy { it.replicationLaneId }.size == rows.size) { "REBASE_UNSAFE: duplicate snapshot lane" }
+        if (bundleHash(toInternalBundle(manifest)) != manifest.rootHash) {
             throw SnapshotCorruptedError("Snapshot rootHash mismatch")
         }
-        if (normalizeCoverage(manifest.coverage) != coverageFromShards(lightweightShards)) {
+        if (normalizeCoverage(manifest.coverage) != coverageFromDescriptors(rows)) {
             throw SnapshotCorruptedError("Snapshot coverage does not match shard frontiers")
         }
-        if (
-            !keyStore.verifyChunksBase64(
-                publicKeySpkiBase64,
-                signingMaterialChunks(manifest, shardLoader),
-                checkNotNull(manifest.authorSignature),
+    }
+
+    /** 完整摘要包含删除、代次与附件索引，不能仅信任清单内声明的 hash。 */
+    private fun verifyContent(shard: SyncSnapshotShardWire) {
+        SyncGenesisObservations.baselines(shard.genesisCoverageJson)
+        val expected = richShardHash(shard)
+        if (expected != shard.contentHash) {
+            throw SnapshotCorruptedError(
+                "Shard contentHash mismatch for lane ${shard.replicationLaneId}: expected $expected, got ${shard.contentHash}",
             )
-        ) {
-            throw SnapshotCorruptedError("Snapshot author signature verification failed")
         }
     }
 
@@ -470,12 +388,18 @@ object SyncSnapshotWireCodec {
         return SyncGenesisCodec.hashCanonicalJson(json.encodeToString(material))
     }
 
-    fun coverageFromShards(shards: List<SyncSnapshotShardWire>): SyncCoverage {
+    /** 收到的分片与本地清单共用相同的非零前缀规则。 */
+    fun coverageFromShards(shards: List<SyncSnapshotShardWire>): SyncCoverage = coverageFromDescriptors(
+        shards.map { SyncSnapshotShardDescriptorRow(it.replicationLaneId, it.frontierJson, it.contentHash) },
+    )
+
+    /** 捕获切点可能显式包含零前缀，网络覆盖度只承诺已连续接收的非空区间。 */
+    private fun coverageFromDescriptors(descriptors: List<SyncSnapshotShardDescriptorRow>): SyncCoverage {
         val result = linkedMapOf<String, Map<String, Long>>()
-        for (shard in shards) {
-            val decoded = SyncGenesisCodec.decodeFrontiers(shard.frontierJson)
-            val laneCoverage = (decoded[shard.replicationLaneId] ?: emptyMap()).filterValues { it > 0L }
-            if (laneCoverage.isNotEmpty()) result[shard.replicationLaneId] = laneCoverage.toSortedMap()
+        for (row in descriptors) {
+            val decoded = SyncGenesisCodec.decodeFrontiers(row.frontierByActorJson)
+            val laneCoverage = decoded[row.replicationLaneId].orEmpty().filterValues { it > 0L }
+            if (laneCoverage.isNotEmpty()) result[row.replicationLaneId] = laneCoverage.toSortedMap()
         }
         return result.toSortedMap()
     }

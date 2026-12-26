@@ -40,6 +40,7 @@ internal class SyncSnapshotOriginalSource @Inject constructor(
             ("protocolVersion" to JsonPrimitive(SYNC_PROTOCOL_VERSION)))
         // 同一正式 DTO 处理缺省/null，不调用额外规范编码或更改历史签名。
         val envelope = json.decodeFromJsonElement(SyncOperationEnvelope.serializer(), source)
+        SyncConfigExport.checkSigned(envelope.entityType, envelope.operationType, envelope.payloadJson)
         return json.encodeToJsonElement(SyncOperationEnvelope.serializer(), envelope) as JsonObject
     }
 }

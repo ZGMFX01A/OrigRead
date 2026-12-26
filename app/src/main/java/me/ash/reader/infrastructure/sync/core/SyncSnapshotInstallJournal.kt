@@ -81,23 +81,25 @@ object SyncSnapshotInstallJournal {
         database.syncGenesisDao().upsertRecoveryCapsule(started.copy(reason = "SNAPSHOT_BASELINE_READY", createdAt = now))
     }
 
-    suspend fun start(database: AndroidDatabase, bundle: SyncSnapshotBundleEntity, lanes: Set<String>,
-                      coverage: SyncCoverageVector, now: Long) {
-        database.syncGenesisDao().upsertRecoveryCapsule(SyncRecoveryCapsuleEntity(
-            capsuleId = "snapshot-install:${bundle.syncSpaceId}", syncSpaceId = bundle.syncSpaceId,
-            targetSnapshotBundleId = bundle.snapshotBundleId, coverageJson = Json.encodeToString(coverage),
-            operationIdsJson = "[]", pendingOutboxIdsJson = "[]",
-            recoveryStateJson = encodeScope(bundle, lanes),
-            reason = "SNAPSHOT_INSTALL_STARTED", createdAt = now,
-        ))
-    }
+    /** 同一根在固定的已安装域内从 STARTED 转到 READY，两种快照格式共用这个提交入口。 */
+    internal class Target(val bundle: SyncSnapshotBundleEntity, val lanes: Set<String>, val now: Long) {
+        /** 先保存旧根的轻量知识再交接安装槽；仅真实的当前安装继续占用页面。 */
+        suspend fun start(database: AndroidDatabase, pages: SyncPagedSnapshotStore, coverage: SyncCoverageVector) {
+            val dao = database.syncGenesisDao()
+            read(database, bundle.syncSpaceId)?.let { SyncGenesisObservations.archive(dao, it, pages) }
+            dao.upsertRecoveryCapsule(receipt("SNAPSHOT_INSTALL_STARTED", Json.encodeToString(coverage)))
+        }
 
-    suspend fun record(database: AndroidDatabase, bundle: SyncSnapshotBundleEntity, lanes: Set<String>, now: Long) {
-        database.syncGenesisDao().upsertRecoveryCapsule(SyncRecoveryCapsuleEntity(
+        /** 与 STAGING 在同一事务提交，覆盖度已经转入业务进度。 */
+        suspend fun record(database: AndroidDatabase) {
+            database.syncGenesisDao().upsertRecoveryCapsule(receipt("SNAPSHOT_INSTALL_READY", "{}"))
+        }
+
+        private suspend fun receipt(reason: String, coverage: String) = SyncRecoveryCapsuleEntity(
             capsuleId = "snapshot-install:${bundle.syncSpaceId}", syncSpaceId = bundle.syncSpaceId,
-            targetSnapshotBundleId = bundle.snapshotBundleId, coverageJson = "{}", operationIdsJson = "[]",
-            pendingOutboxIdsJson = "[]", recoveryStateJson = encodeScope(bundle, lanes),
-            reason = "SNAPSHOT_INSTALL_READY", createdAt = now,
-        ))
+            targetSnapshotBundleId = bundle.snapshotBundleId, coverageJson = coverage,
+            operationIdsJson = "[]", pendingOutboxIdsJson = "[]", recoveryStateJson = encodeScope(bundle, lanes),
+            reason = reason, createdAt = now,
+        )
     }
 }

@@ -397,25 +397,26 @@ class SyncPairingEndpointsDeviceTest {
 
     /** 首次领取捕获后尚未写入绑定就暂停或失败，重开控制库必须按原会话进入捕获。 */
     @Test fun preparingBindingRecoversClaimBeforeSessionWasWritten(): Unit = runBlocking(Dispatchers.IO) {
-        resumeInterruptedCapture(CancellationException("paused before binding"))
-        resumeInterruptedCapture(IllegalStateException("root creation failed"))
+        resumeInterruptedCapture(CancellationException("paused before binding"), active = false)
+        resumeInterruptedCapture(IllegalStateException("root creation failed"), active = true)
     }
 
     /** 在真实控制库领取作业，再让 Genesis 执行到写完会话后的文件准备边界。 */
-    private suspend fun resumeInterruptedCapture(interruption: Exception) {
+    private suspend fun resumeInterruptedCapture(interruption: Exception, active: Boolean) {
         val db = Room.inMemoryDatabaseBuilder(app, AndroidDatabase::class.java).build()
         try {
             val account = db.accountDao().insert(Account(name = "settings", type = AccountType.Local)).toInt()
             val actors = SyncActorAuthority(db.syncRuntimeDao(), AndroidSyncRollbackWitnessStore(app), setOf(db.syncOutboxDao()))
             val runtime = SyncRuntimeCoordinator(db, actors)
             val space = runtime.prepareSpace(account).syncSpaceId
+            if (active) runtime.markActive(account)
             val session = UUID.randomUUID().toString()
             val input = SyncSnapshotSpaceOwner.Input(space, "capture:$session", "CAPTURE")
             val owner = SyncSnapshotSpaceOwner(app)
             val stopped = runCatching { owner.run(input) { throw interruption } }.exceptionOrNull()
             assertEquals(interruption, stopped)
             val before = requireNotNull(db.syncRuntimeDao().findBinding(account))
-            assertEquals("PREPARING", before.lifecycleState)
+            assertEquals(if (active) "ACTIVE" else "PREPARING", before.lifecycleState)
             assertEquals(null, before.genesisSessionId)
 
             val execution = SyncGenesisExecution(db, runtime, ledger(db, SyncDeviceSigningKeyStore()))
@@ -424,7 +425,15 @@ class SyncPairingEndpointsDeviceTest {
             val options = SyncGenesisExecution.Options(account, space, prepare = { throw afterBinding }) {
                 error("File preparation must stop before snapshot construction")
             }
-            val resumed = runCatching { execution.run(options) }.exceptionOrNull()
+            // Cloud 接管暂停空间时必须先恢复分页捕获，不能拿原会话去创建旧单包。
+            val requested = if (active) options.copy(source = SyncGenesisExecution.Source.LIVE,
+                prepare = { error("Interrupted job must keep its original format") }) else options
+            val resumed = runCatching {
+                execution.run(requested) { kind ->
+                    assertEquals(SyncGenesisExecution.Source.FROZEN, kind)
+                    options
+                }
+            }.exceptionOrNull()
             assertEquals(afterBinding, resumed)
             assertEquals(session, db.syncRuntimeDao().findBinding(account)?.genesisSessionId)
             assertEquals(space, db.syncGenesisDao().findSession(session)?.syncSpaceId)
@@ -432,6 +441,21 @@ class SyncPairingEndpointsDeviceTest {
         } finally {
             db.close()
         }
+    }
+
+    /** 快照验签后原作者被撤销，OWNER 不能再把该作者带来的外部前缀签为稳定历史。 */
+    @Test fun revokedSnapshotAuthorCannotAcquireRecoveryAcceptance() = revocationCase {
+        val source = device
+        val acceptance = SyncSnapshotAcceptance("recovery", mapOf(lane to mapOf("author" to 1L))) {
+            check(db.inTransaction())
+            check(ledger.findActiveGrant("reader", source) != null) { "AUTH_REVOKED" }
+        }
+        assertTrue(ledger.findActiveGrant("reader", source) != null)
+        revoke()
+        val before = history()
+        val error = runCatching { ledger.issueStabilityCheckpoint("reader", NOW, acceptance) }.exceptionOrNull()
+        assertEquals("AUTH_REVOKED", error?.message)
+        assertEquals(before, history())
     }
 
     /** 真实 Room 账本及签名，所有授权投影均使用当前测试的内存数据库。 */

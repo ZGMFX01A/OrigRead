@@ -97,13 +97,7 @@ internal object SyncSnapshotCapturedSources {
             "SNAPSHOT_CORRUPTED: field index differs from captured fact"
         }
         val entry = SyncSnapshotSourcePool.Entry(input.bundle, key.lane, record)
-        val inline = deps.sources.prepare(entry)
-        check(key.sourceKey == null || inline.key == null || key.sourceKey == inline.key) { "SNAPSHOT_CORRUPTED: retained field sources differ" }
-        val retained = key.sourceKey ?: inline.key
-        val material = grouping.material(key, retained?.let { { if (inline.key == it && inline.encoded != null)
-            SyncSnapshotSourcePool.Canonical(it, inline.encoded) else deps.sources.readCanonical(it) } })
-        check(retained == null || material?.key == retained) { "DOT_COLLISION: fixed source differs from retained field source" }
-        val source = deps.sources.prepareCanonical(entry, material)
+        val source = grouping.bind(key, entry, deps.sources)
         val encoding = SyncSnapshotRecordFragments.Input(source.compact, source.encoded)
         // 原捕获批次已提交轻事实，只有旧内嵌来源转换需要改正文并重建派生列。
         val inlineSource = record.value["sourceOperation"]
@@ -119,6 +113,23 @@ internal object SyncSnapshotCapturedSources {
     private class Grouping(private val input: Input) {
         private var identity: Pair<String, String>? = null
         private var source: SyncSnapshotSourcePool.Canonical? = null
+
+        /** 来源池、旧内嵌信封和原日志必须承诺同一个签名操作；协议输出保留完整原文。 */
+        fun bind(key: Key, entry: SyncSnapshotSourcePool.Entry, pool: SyncSnapshotSourcePool): SyncSnapshotSourcePool.Prepared {
+            val inline = pool.prepare(entry)
+            check(key.sourceKey == null || inline.key == null || key.sourceKey == inline.key) {
+                "SNAPSHOT_CORRUPTED: retained field sources differ"
+            }
+            val retained = key.sourceKey ?: inline.key
+            val original = material(key, retained?.let { id ->
+                {
+                    if (inline.key == id && inline.encoded != null) SyncSnapshotSourcePool.Canonical(id, inline.encoded)
+                    else pool.readCanonical(id)
+                }
+            })
+            check(retained == null || original?.key == retained) { "DOT_COLLISION: fixed source differs from retained field source" }
+            return pool.prepareCanonical(entry, original)
+        }
 
         /** 旧来源重入仍与当前字段 Dot/空间绑定，缺失来源由既有 coverage 校验显式裁决。 */
         fun material(key: Key, retained: (() -> SyncSnapshotSourcePool.Canonical)?): SyncSnapshotSourcePool.Canonical? {
@@ -147,6 +158,7 @@ internal object SyncSnapshotCapturedSources {
                 source.getValue("replicationLaneId").jsonPrimitive.content == dot.replicationLaneId &&
                 source.getValue("sequence").jsonPrimitive.long == dot.sequence &&
                 source.getValue("authorSignature").jsonPrimitive.content.isNotBlank()) { "SNAPSHOT_CORRUPTED: retained source does not match field Dot" }
+            SyncConfigExport.checkSource(source)
         }
     }
 

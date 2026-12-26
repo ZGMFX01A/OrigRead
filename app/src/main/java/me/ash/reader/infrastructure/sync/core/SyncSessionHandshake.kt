@@ -177,8 +177,8 @@ internal class SyncSessionAuthority(
     suspend fun isOwner() = ledger.findActiveGrant(peer.space, peer.negotiation.localDeviceId)?.isOwner == true
 
     /** 接受历史缺口必须绑定恢复变体及其已核实的外部覆盖。 */
-    suspend fun accept(id: String, coverage: SyncCoverage?): SyncAuthProtocolObject {
-        val issued = ledger.issueStabilityCheckpoint(peer.space, peer.now, SyncSnapshotAcceptance(id, coverage))
+    suspend fun accept(id: String, coverage: SyncCoverage?, authorize: suspend () -> Unit): SyncAuthProtocolObject {
+        val issued = ledger.issueStabilityCheckpoint(peer.space, peer.now, SyncSnapshotAcceptance(id, coverage, authorize))
             ?: throw SyncRebaseUnsafeException("REBASE_UNSAFE: current device is not OWNER for Recovery acceptance")
         exchange()
         return issued

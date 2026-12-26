@@ -83,9 +83,7 @@ class SyncPagedSessionSnapshots @Inject constructor(
 
     /** 保留跨库恢复义务、当前 Genesis 和 Reader 仍会选出的出站头，特别是下次压缩的稳定基线。 */
     private suspend fun protectedRoots(space: String): MutableSet<String> {
-        val protected = database.openHelper.writableDatabase.query(
-            "SELECT targetSnapshotBundleId FROM sync_recovery_capsule WHERE syncSpaceId=?", arrayOf(space),
-        ).use { cursor -> mutableSetOf<String>().apply { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+        val protected = database.syncGenesisDao().protectedRoots(space, SyncGenesisObservations.ARCHIVE).toMutableSet()
         protected.addAll(deliveries.protectedRoots(space))
         val binding = database.syncRuntimeDao().findBindingBySpace(space)
         val active = binding?.genesisSessionId?.let { database.syncGenesisDao().findSession(it) }

@@ -31,7 +31,8 @@ class SyncPagedOperationEvidence @Inject constructor(
             ?: return JsonObject(emptyMap())
         check(operation.syncSpaceId == space) { "SNAPSHOT_CORRUPTED: original operation belongs to another space" }
         check(operation.buildStatus == "SIGNED" && operation.authorSignature != null) { "REBASE_UNSAFE: Snapshot original operation is not signed" }
-        return JsonObject(mapOf("sourceOperation" to json.parseToJsonElement(SyncOperationWireCodec.encode(SyncOperationWireCodec.toWire(operation)))))
+        val source = SyncConfigExport.envelope(operation)
+        return JsonObject(mapOf("sourceOperation" to json.parseToJsonElement(SyncOperationWireCodec.encode(source))))
     }
 
     /** 完整页面通过后、业务安装前逐字段重新核对当前 cutoff 和原始载荷。 */
