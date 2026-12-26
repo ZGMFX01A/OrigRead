@@ -25,13 +25,21 @@ internal class LlmPagedDeletion @Inject constructor(
     suspend fun delete(options: Options) {
         val subject = options.subject
         val mapping = chat.syncIdentityMappingDao().findBySyncId(subject.syncSpaceId, subject.entityType, subject.entitySyncId)
-        if (mapping != null && mapping.generation > subject.entityGeneration) return
         val receipt = options.operation?.operationId ?: "snapshot-delete:" + SyncOperationCanonicalizer.sha256Hex(
             "${subject.syncSpaceId}\n${subject.entityType}\n${subject.entitySyncId}\n${subject.entityGeneration}\n${options.token}")
-        reader.syncInboxDao().upsertTombstone(SyncTombstoneEntity(subject.syncSpaceId, subject.entityType,
-            subject.entitySyncId, subject.entityGeneration, options.token, options.operation?.operationId, options.deletedAt))
-        blobs.removeOwnerReferences(subject.syncSpaceId, "AI_HISTORY", subject.entityType, subject.entitySyncId, subject.entityGeneration)
-        if (mapping != null) {
+        // 旧代删除到达时新代可能已经存在。旧墓碑和旧正文解绑仍需提交，业务删除仅限原代次。
+        reader.withTransaction {
+            reader.syncInboxDao().upsertTombstone(SyncTombstoneEntity(
+                syncSpaceId = subject.syncSpaceId, entityType = subject.entityType, entitySyncId = subject.entitySyncId,
+                entityGeneration = subject.entityGeneration, versionToken = options.token,
+                sourceOperationId = options.operation?.operationId, updatedAt = options.deletedAt,
+            ))
+            blobs.removeOwnerReferences(
+                syncSpaceId = subject.syncSpaceId, lane = "AI_HISTORY", ownerEntityType = subject.entityType,
+                ownerEntitySyncId = subject.entitySyncId, ownerEntityGeneration = subject.entityGeneration,
+            )
+        }
+        if (mapping != null && mapping.generation <= subject.entityGeneration) {
             prepare(receipt, subject, mapping.localId)
             chat.withTransaction {
                 rows.roots(subject.entityType, mapping.localId) { rows.delete(it) }

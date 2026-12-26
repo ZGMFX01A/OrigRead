@@ -12,6 +12,9 @@ import me.ash.reader.infrastructure.filter.ArticleFilterRepository
 import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionRepository
 import me.ash.reader.infrastructure.website.WebsiteParsePreferenceRepository
 
+/** 限定单批身份数量，低于 Android SQLite 参数上限，批内不保留任何实体正文。 */
+private const val TOMBSTONE_BATCH = 256
+
 /** 元数据逐条恢复，清空引用只能在 lane 开始发生一次。 */
 class SyncPagedMetadataRestore @Inject constructor(
     private val database: AndroidDatabase,
@@ -75,23 +78,61 @@ class SyncPagedMetadataRestore @Inject constructor(
 
     /** 外层按反向实体依赖执行，单条删除摘要保留原始代次和 token。 */
     suspend fun restoreTombstones(options: Options, type: String) {
-        val space = options.manifest.syncSpaceId
-        for (record in store.records(SyncPagedSnapshotStore.RecordFilter(options.manifest.snapshotBundleId, options.lane, "TOMBSTONE", type))) {
-            val value = record.value
-            val id = value.getValue("entitySyncId").jsonPrimitive.content
-            val generation = value.getValue("generation").jsonPrimitive.long
-            val token = value.getValue("versionToken").jsonPrimitive.content
-            val deletedAt = value.getValue("deletedAt").jsonPrimitive.long
-            val extension = extensions.firstOrNull { it.owns(type) }
-            database.syncProjectionMutex.withLock {
-                database.withTransaction {
-                    database.syncInboxDao().upsertTombstone(SyncTombstoneEntity(space, type, id, generation, token, null, deletedAt))
-                    if (extension == null) deleteReader(Delete(space, type, id, generation))
+        val filter = SyncPagedSnapshotStore.RecordFilter(
+            bundleId = options.manifest.snapshotBundleId, lane = options.lane, kind = "TOMBSTONE", entityType = type,
+        )
+        val extension = extensions.firstOrNull { it.owns(type) }
+        for (batch in store.records(filter).chunked(TOMBSTONE_BATCH)) {
+            val live = if (extension == null) emptyMap() else liveGenerations(filter, batch)
+            for (record in batch) {
+                val id = record.value.getValue("entitySyncId").jsonPrimitive.content
+                val deletion = SyncProjectionDeletion(
+                    space = options.manifest.syncSpaceId, type = type, id = id,
+                    generation = record.value.getValue("generation").jsonPrimitive.long, liveGeneration = live[id],
+                )
+                database.syncProjectionMutex.withLock {
+                    applyDeletion(deletion, record, extension)
+                    aliases.reconcileDeleteWins(syncSpaceId = deletion.space, entityType = type, syncId = id,
+                        generation = deletion.generation, now = options.now)
                 }
-                if (extension != null) extension.materializeSnapshotTombstone(syncSpaceId = space, entityType = type,
-                    entitySyncId = id, generation = generation, versionToken = token, deletedAt = deletedAt)
-                aliases.reconcileDeleteWins(syncSpaceId = space, entityType = type, syncId = id, generation = generation, now = options.now)
             }
+        }
+    }
+
+    /** 同一不可变 bundle 内仅 ENTITY 能证明重建；直接批读业务索引，不解码关系、父边和正文。 */
+    private fun liveGenerations(
+        filter: SyncPagedSnapshotStore.RecordFilter,
+        batch: List<SyncSnapshotRecord>,
+    ): Map<String, Long> {
+        val ids = batch.map { it.value.getValue("entitySyncId").jsonPrimitive.content }
+        val placeholders = ids.joinToString(",") { "?" }
+        val sql = """SELECT entity_sync_id,MAX(generation) FROM sync_paged_snapshot_record
+            WHERE snapshot_bundle_id=? AND replication_lane_id=? AND entity_type=? AND kind='ENTITY'
+            AND entity_sync_id IN ($placeholders) GROUP BY entity_sync_id"""
+        val scope = listOf(filter.bundleId, checkNotNull(filter.lane), checkNotNull(filter.entityType))
+        return store.database.rawQuery(sql, (scope + ids).toTypedArray()).use { cursor ->
+            buildMap { while (cursor.moveToNext()) put(cursor.getString(0), cursor.getLong(1)) }
+        }
+    }
+
+    /** Reader 删除、扩展库见证和别名裁决按单条原始 token 串行，重入不伪造更高代次。 */
+    private suspend fun applyDeletion(
+        deletion: SyncProjectionDeletion,
+        record: SyncSnapshotRecord,
+        extension: SyncBusinessProjectionExtension?,
+    ) {
+        val (space, type, id, generation) = deletion
+        val token = record.value.getValue("versionToken").jsonPrimitive.content
+        val deletedAt = record.value.getValue("deletedAt").jsonPrimitive.long
+        if (extension == null) {
+            database.withTransaction {
+                database.syncInboxDao().upsertTombstone(SyncTombstoneEntity(space, type, id, generation, token, null, deletedAt))
+                deleteReader(Delete(space, type, id, generation))
+            }
+            return
+        }
+        check(extension.materializeSnapshotTombstone(deletion, token, deletedAt)) {
+            "REBASE_UNSAFE: projection declined Snapshot tombstone $type/$id"
         }
     }
 

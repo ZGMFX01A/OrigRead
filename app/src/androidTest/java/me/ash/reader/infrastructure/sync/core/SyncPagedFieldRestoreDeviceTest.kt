@@ -20,6 +20,55 @@ class SyncPagedFieldRestoreDeviceTest {
     private val lane = "ARTICLE_STATE"
     private val contextJson = """{"schemaVersion":1,"lanes":[]}"""
 
+    /** 分页和单包使用相同的重建证明；其它包即使有同身份、更高代实体也不能作为本包证据。 */
+    @Test fun deletionBindsOnlyLiveEntitiesFromThisBundle(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AndroidDatabase::class.java).build()
+        val store = SyncPagedSnapshotStore(context)
+        val other = "other:$space"
+        val history = "AI_HISTORY"
+        try {
+            for (source in listOf(bundle, other)) store.beginCapture(SyncPagedSnapshotStore.Capture(source, space, INITIAL))
+            for (id in listOf("same", "absent")) {
+                store.writeRecord(bundle, history, projectionRecord("TOMBSTONE", id, 0L))
+                store.writeRecord(other, history, projectionRecord("ENTITY", id, 2L))
+            }
+            store.writeRecord(bundle, history, projectionRecord("ENTITY", "same", 1L))
+            val calls = mutableListOf<SyncProjectionDeletion>()
+            val extension = object : SyncBusinessProjectionExtension {
+                override fun owns(entityType: String) = entityType == "conversation"
+                override suspend fun apply(operation: SyncOperationEntity) = error("不能伪造操作")
+                override suspend fun materializeSnapshotTombstone(deletion: SyncProjectionDeletion, versionToken: String, deletedAt: Long) =
+                    calls.add(deletion)
+            }
+            val restore = SyncPagedMetadataRestore(db, store, SyncBlobStateService(db)).apply {
+                aliases = AndroidSyncAliasResolver(db)
+                extensions = setOf(extension)
+            }
+            restore.restoreTombstones(SyncPagedMetadataRestore.Options(manifest(), history, INITIAL), "conversation")
+            assertEquals(mapOf("same" to 1L, "absent" to null), calls.associate { it.id to it.liveGeneration })
+            assertTrue(calls.all { it.generation == 0L })
+        } finally {
+            db.close()
+            store.discardCapture(bundle)
+            store.discardCapture(other)
+            store.database.close()
+        }
+    }
+
+    /** 使用产品的记录身份和真实版本令牌，使数据写入正式轻索引。 */
+    private fun projectionRecord(kind: String, id: String, generation: Long): SyncSnapshotRecord {
+        val value = buildJsonObject {
+            put("entityType", "conversation"); put("entitySyncId", id); put("generation", generation)
+            if (kind == "ENTITY") put("fields", buildJsonObject { put("title", id) })
+            else {
+                put("deletedAt", INITIAL)
+                put("versionToken", SyncVersionToken.operation("actor", "AI_HISTORY", 1L))
+            }
+        }
+        return SyncSnapshotRecord(kind, SyncSnapshotRecordCodec.key(kind, value), value)
+    }
+
     /** 最后一个候选与胜者同批失败后，重入只能提交尾批，且要重查首批胜者的真实来源。 */
     @Test fun resumeWithEarlierWinner(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

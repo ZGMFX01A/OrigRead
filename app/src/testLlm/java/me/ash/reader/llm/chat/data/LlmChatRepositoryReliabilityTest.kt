@@ -66,7 +66,7 @@ class LlmChatRepositoryReliabilityTest {
         val reader = mock<me.ash.reader.infrastructure.db.AndroidDatabase>()
         val chat = mock<LlmChatDatabase>()
         val capture = LlmSyncMutationCapture(
-            chatDatabase = chat, accountService = accounts, allocator = mock(), readerDatabase = reader,
+            accountService = accounts, journal = mock(),
             coordinator = me.ash.reader.infrastructure.sync.core.unboundCoordinator(),
         )
         return LlmChatRepository(

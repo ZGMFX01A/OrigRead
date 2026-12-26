@@ -7,7 +7,7 @@ import org.junit.Test
 import org.mockito.kotlin.mock
 
 class ReaderOperationBuilderTest {
-    private val builder = ReaderOperationBuilder(mock<AndroidDatabase>())
+    private val builder = ReaderOperationBuilder(mock<AndroidDatabase>(), mock(), mock())
 
     @Test
     fun `buildOperation freezes Dot causal payload and pre-signing state`() {
@@ -30,7 +30,7 @@ class ReaderOperationBuilderTest {
                 updatedAt = 1234,
             )
 
-        val operation = builder.buildOperation(outbox, authorDeviceId = "device-1", now = 2000)
+        val operation = builder.buildOperation(outbox, SyncOperationAuthor("device-1", null, null), now = 2000)
 
         assertEquals(
             SyncOperationCanonicalizer.operationId(
@@ -57,7 +57,7 @@ class ReaderOperationBuilderTest {
     }
 
     @Test
-    fun `buildOperation injects active grant and rejects unauthorized device under strict mode`() {
+    fun `buildOperation injects active grant and rejects unauthorized device before building`() {
         val outbox =
             SyncOutboxEntity(
                 outboxId = "actor-1:ARTICLE_STATE:1",
@@ -77,18 +77,19 @@ class ReaderOperationBuilderTest {
                 updatedAt = 1000,
             )
 
-        // 1. 未授权且 strictAuth 时抛出异常
+        // 没有真实授权就不能为生产写入创建作者身份。
         var thrown = false
         try {
-            builder.buildOperation(outbox, authorDeviceId = "device-1", now = 2000, activeGrant = null, strictAuth = true)
+            SyncOperationAuthor.active("device-1", null)
         } catch (e: SyncAuthNotGrantedException) {
+            // 只接受明确的授权失败。
             thrown = true
         }
         assertEquals(true, thrown)
 
         // 2. 注入活跃 grant 时，封包真实的 authGrantId 和 authEpoch
         val grant = ActiveAuthGrant(authGrantId = "auth1:root-1", authEpoch = 0L, isOwner = true)
-        val operation = builder.buildOperation(outbox, authorDeviceId = "device-1", now = 2000, activeGrant = grant, strictAuth = true)
+        val operation = builder.buildOperation(outbox, SyncOperationAuthor.active("device-1", grant), now = 2000)
         assertEquals("auth1:root-1", operation.authGrantId)
         assertEquals(0L, operation.authEpoch)
     }

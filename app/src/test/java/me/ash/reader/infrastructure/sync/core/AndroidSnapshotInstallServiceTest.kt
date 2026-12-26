@@ -63,43 +63,13 @@ class AndroidSnapshotInstallServiceTest {
         return withId.copy(signingDigest = SyncAuthWireCodec.signingDigest(withId))
     }
 
+    /** 先生成每个域的真实摘要，再由有序描述符构造工作快照。 */
     private fun createValidBundleAndShards(
         syncSpaceId: String = "space-1",
-        baselineId: String = "baseline-1",
         includeOrphanArticle: Boolean = false,
         includeAi: Boolean = false,
     ): Pair<SyncSnapshotBundleEntity, List<SyncSnapshotShardEntity>> {
-        val bundleId = "genesis:v1:$baselineId"
-        val now = 1000L
-
-        val groupSnapshot = GenesisGroupSnapshot(syncId = "group-sync-1", name = "Tech")
-        val feedSnapshot = GenesisFeedSnapshot(
-            syncId = "feed-sync-1",
-            groupSyncId = "group-sync-1",
-            name = "Hacker News",
-            url = "https://news.ycombinator.com/rss",
-            sourceType = "RSS",
-            isNotification = true,
-            isFullContent = false,
-            isBrowser = true,
-        )
-        val articleSnapshot = GenesisArticleSnapshot(
-            syncId = "article-sync-1",
-            feedSyncId = if (includeOrphanArticle) "non-existent-feed-sync" else "feed-sync-1",
-            title = "Cool News",
-            author = "author",
-            link = "https://news.ycombinator.com/item?id=1",
-            date = 1600000000000L,
-            isUnread = true,
-            isStarred = false,
-            isReadLater = false,
-        )
-        val rssHubSettingsSyncId =
-            SyncCanonicalIdentity.configRuleSyncId(
-                SyncEntityType.RSSHUB_SETTINGS,
-                "rsshub-settings",
-            )
-
+        val input = SnapshotInput(syncSpaceId, includeOrphanArticle)
         val lanes = listOf(
             SyncReplicationLane.CORE_META,
             SyncReplicationLane.CONFIG,
@@ -107,77 +77,8 @@ class AndroidSnapshotInstallServiceTest {
             SyncReplicationLane.LIBRARY,
             SyncReplicationLane.ARTICLE_STATE,
         )
-
-        val shards = (lanes + if (includeAi) listOf(SyncReplicationLane.AI_HISTORY) else emptyList()).map { lane ->
-            val frontierJson =
-                SyncGenesisCodec.encodeFrontiers(
-                    mapOf(lane.wireName to mapOf("actor-1" to 10L)),
-                )
-            val entityStateJson = when (lane) {
-                SyncReplicationLane.CORE_META -> json.encodeToString(
-                    GenesisCoreState(genesisBaselineId = baselineId, mappings = emptyList()),
-                )
-                SyncReplicationLane.CONFIG ->
-                    """{"schemaVersion":1,"lane":"CONFIG","entities":[{"entityType":"${SyncEntityType.RSSHUB_SETTINGS.wireName}","entitySyncId":"$rssHubSettingsSyncId","generation":0,"fields":{"settings":{"enabled":true,"instances":[]}}}]}"""
-                SyncReplicationLane.AUTH -> {
-                    val root = authRoot(syncSpaceId)
-                    """{"schemaVersion":1,"lane":"AUTH","entities":[{"entityType":"auth_ledger","entitySyncId":"$syncSpaceId:auth","generation":0,"fields":{"objects":[${json.encodeToString(root)}]}}]}"""
-                }
-                SyncReplicationLane.LIBRARY -> json.encodeToString(
-                    GenesisLibraryState(groups = listOf(groupSnapshot), feeds = listOf(feedSnapshot)),
-                )
-                SyncReplicationLane.ARTICLE_STATE -> json.encodeToString(
-                    GenesisArticleState(articles = listOf(articleSnapshot)),
-                )
-                SyncReplicationLane.AI_HISTORY -> """{"entities":[{"entityType":"conversation","entitySyncId":"conversation-1","generation":0,"fields":{}}]}"""
-                else -> "{}"
-            }
-            val fieldVersionStateJson = when (lane) {
-                SyncReplicationLane.LIBRARY -> json.encodeToString(
-                    listOf(
-                        GenesisFieldVersionSnapshot(
-                            entitySyncId = "group-sync-1",
-                            fieldId = "name",
-                            valueJson = "\"Tech\"",
-                            versionToken = SyncVersionToken.genesis(baselineId, lane.wireName, "group-sync-1", "name"),
-                        ),
-                    ),
-                )
-                else -> "[]"
-            }
-            val causalMetadata = """{"schemaVersion":1,"genesisBaselineId":"$baselineId"}"""
-            val genesisCoverageJson = """["$baselineId"]"""
-            val material = GenesisShardHashMaterial(
-                replicationLaneId = lane.wireName,
-                frontierByActorJson = frontierJson,
-                entityStateJson = entityStateJson,
-                fieldVersionStateJson = fieldVersionStateJson,
-                causalMergeMetadataJson = causalMetadata,
-                genesisCoverageJson = genesisCoverageJson,
-                deletionSummaryJson = "[]",
-                generationSummaryJson = "{}",
-                blobManifestIndexJson = "[]",
-                blobReferenceIndexJson = "[]",
-            )
-            val shardHash = SyncGenesisCodec.hashCanonicalJson(json.encodeToString(material))
-            SyncSnapshotShardEntity(
-                snapshotBundleId = bundleId,
-                syncSpaceId = syncSpaceId,
-                replicationLaneId = lane.wireName,
-                frontierByActorJson = frontierJson,
-                receivedCoverageSummaryJson = frontierJson,
-                entityStateJson = entityStateJson,
-                fieldVersionStateJson = fieldVersionStateJson,
-                causalMergeMetadataJson = causalMetadata,
-                genesisCoverageJson = genesisCoverageJson,
-                deletionSummaryJson = "[]",
-                generationSummaryJson = "{}",
-                blobManifestIndexJson = "[]",
-                blobReferenceIndexJson = "[]",
-                shardHash = shardHash,
-            )
-        }
-
+        val domains = if (includeAi) lanes + SyncReplicationLane.AI_HISTORY else lanes
+        val shards = domains.map { input.shard(it) }
         val descriptors = shards.map {
             GenesisShardDescriptor(it.replicationLaneId, it.shardHash, it.frontierByActorJson)
         }.sortedBy(GenesisShardDescriptor::replicationLaneId)
@@ -194,7 +95,7 @@ class AndroidSnapshotInstallServiceTest {
         val rootHash = SyncGenesisCodec.hashCanonicalJson(json.encodeToString(bundleMaterial))
 
         val bundle = SyncSnapshotBundleEntity(
-            snapshotBundleId = bundleId,
+            snapshotBundleId = input.bundleId,
             syncSpaceId = syncSpaceId,
             snapshotClass = "WORKING",
             schemaVersion = 1,
@@ -205,10 +106,127 @@ class AndroidSnapshotInstallServiceTest {
             shardDescriptorsJson = descriptorsJson,
             rootHash = rootHash,
             createdByDeviceId = "device-1",
-            createdAt = now,
+            createdAt = input.now,
         )
 
         return bundle to shards
+    }
+
+    /** 构造同一时点的来源数据；孤立文章和聊天重建分别验证依赖与代次。 */
+    private inner class SnapshotInput(val syncSpaceId: String, includeOrphanArticle: Boolean) {
+        private val baselineId = "baseline-1"
+        val bundleId = "genesis:v1:$baselineId"
+        val now = 1000L
+        private val groupSnapshot = GenesisGroupSnapshot(syncId = "group-sync-1", name = "Tech")
+        private val feedSnapshot = GenesisFeedSnapshot(
+            syncId = "feed-sync-1",
+            groupSyncId = "group-sync-1",
+            name = "Hacker News",
+            url = "https://news.ycombinator.com/rss",
+            sourceType = "RSS",
+            isNotification = true,
+            isFullContent = false,
+            isBrowser = true,
+        )
+        private val articleSnapshot = GenesisArticleSnapshot(
+            syncId = "article-sync-1",
+            feedSyncId = if (includeOrphanArticle) "non-existent-feed-sync" else "feed-sync-1",
+            title = "Cool News",
+            author = "author",
+            link = "https://news.ycombinator.com/item?id=1",
+            date = 1600000000000L,
+            isUnread = true,
+            isStarred = false,
+            isReadLater = false,
+        )
+        private val rssHubSettingsSyncId =
+            SyncCanonicalIdentity.configRuleSyncId(
+                SyncEntityType.RSSHUB_SETTINGS,
+                "rsshub-settings",
+            )
+
+        /** 不同域持有各自的业务实体，聊天保留旧墓碑和当前代次。 */
+        private fun entities(lane: SyncReplicationLane): String {
+            return when (lane) {
+                SyncReplicationLane.CORE_META -> json.encodeToString(
+                    GenesisCoreState(genesisBaselineId = baselineId, mappings = emptyList()),
+                )
+                SyncReplicationLane.CONFIG ->
+                    """{"schemaVersion":1,"lane":"CONFIG","entities":[{"entityType":"${SyncEntityType.RSSHUB_SETTINGS.wireName}","entitySyncId":"$rssHubSettingsSyncId","generation":0,"fields":{"settings":{"enabled":true,"instances":[]}}}]}"""
+                SyncReplicationLane.AUTH -> {
+                    val root = authRoot(syncSpaceId)
+                    """{"schemaVersion":1,"lane":"AUTH","entities":[{"entityType":"auth_ledger","entitySyncId":"$syncSpaceId:auth","generation":0,"fields":{"objects":[${json.encodeToString(root)}]}}]}"""
+                }
+                SyncReplicationLane.LIBRARY -> json.encodeToString(
+                    GenesisLibraryState(groups = listOf(groupSnapshot), feeds = listOf(feedSnapshot)),
+                )
+                SyncReplicationLane.ARTICLE_STATE -> json.encodeToString(
+                    GenesisArticleState(articles = listOf(articleSnapshot)),
+                )
+                SyncReplicationLane.AI_HISTORY -> """{"entities":[{"entityType":"conversation","entitySyncId":"conversation-1","generation":1,"fields":{}}]}"""
+            }
+        }
+
+        /** 分组使用原始 Genesis 字段令牌，其余域仅靠实体恢复。 */
+        private fun versions(lane: SyncReplicationLane): String {
+            return when (lane) {
+                SyncReplicationLane.LIBRARY -> json.encodeToString(
+                    listOf(
+                        GenesisFieldVersionSnapshot(
+                            entitySyncId = "group-sync-1",
+                            fieldId = "name",
+                            valueJson = "\"Tech\"",
+                            versionToken = SyncVersionToken.genesis(baselineId, lane.wireName, "group-sync-1", "name"),
+                        ),
+                    ),
+                )
+                else -> "[]"
+            }
+        }
+
+        /** 对原始字段和删除见证一起计算承诺，避免测试加载与摘要不同的分片。 */
+        fun shard(lane: SyncReplicationLane): SyncSnapshotShardEntity {
+            val frontierJson =
+                SyncGenesisCodec.encodeFrontiers(
+                    mapOf(lane.wireName to mapOf("actor-1" to 10L)),
+                )
+            val entityStateJson = entities(lane)
+            val fieldVersionStateJson = versions(lane)
+            val causalMetadata = """{"schemaVersion":1,"genesisBaselineId":"$baselineId"}"""
+            val genesisCoverageJson = """["$baselineId"]"""
+            val deletions = if (lane == SyncReplicationLane.AI_HISTORY) {
+                """[{"entityType":"conversation","entitySyncId":"conversation-1","generation":0,"deletedAt":999,"versionToken":"old-delete"}]"""
+            } else "[]"
+            val material = GenesisShardHashMaterial(
+                replicationLaneId = lane.wireName,
+                frontierByActorJson = frontierJson,
+                entityStateJson = entityStateJson,
+                fieldVersionStateJson = fieldVersionStateJson,
+                causalMergeMetadataJson = causalMetadata,
+                genesisCoverageJson = genesisCoverageJson,
+                deletionSummaryJson = deletions,
+                generationSummaryJson = "{}",
+                blobManifestIndexJson = "[]",
+                blobReferenceIndexJson = "[]",
+            )
+            val shardHash = SyncGenesisCodec.hashCanonicalJson(json.encodeToString(material))
+            return SyncSnapshotShardEntity(
+                snapshotBundleId = bundleId,
+                syncSpaceId = syncSpaceId,
+                replicationLaneId = lane.wireName,
+                frontierByActorJson = frontierJson,
+                receivedCoverageSummaryJson = frontierJson,
+                entityStateJson = entityStateJson,
+                fieldVersionStateJson = fieldVersionStateJson,
+                causalMergeMetadataJson = causalMetadata,
+                genesisCoverageJson = genesisCoverageJson,
+                deletionSummaryJson = deletions,
+                generationSummaryJson = "{}",
+                blobManifestIndexJson = "[]",
+                blobReferenceIndexJson = "[]",
+                shardHash = shardHash,
+            )
+        }
     }
 
     private class DatabaseFixture(val accountId: Int, val syncSpaceId: String) {
@@ -585,14 +603,37 @@ class AndroidSnapshotInstallServiceTest {
         assertEquals(scope, SyncSnapshotInstallJournal.scope(ready).installedLanes.toSet())
     }
 
+    /** 旧格式 AI 墓碑也会走正式别名组件查询。该用例没有别名边，只提供空的组件查询结果。 */
+    private fun DatabaseFixture.withoutConversationAliases() {
+        val helper = mock(androidx.sqlite.db.SupportSQLiteOpenHelper::class.java)
+        val sql = mock(androidx.sqlite.db.SupportSQLiteDatabase::class.java)
+        `when`(database.openHelper).thenReturn(helper)
+        `when`(helper.writableDatabase).thenReturn(sql)
+        `when`(sql.query(
+            org.mockito.ArgumentMatchers.startsWith("SELECT aliasSyncId FROM sync_entity_alias"),
+            org.mockito.kotlin.any<Array<Any?>>(),
+        )).thenAnswer { mock(android.database.Cursor::class.java) }
+    }
+
+    /** 交错写入不能丢尾部，重试时仍需用原包证明旧墓碑对应的会话已重建。 */
     @Test fun interruptedProjectionReplaysNewLocalOperations(): Unit = runBlocking {
         val fixture = DatabaseFixture(1, "space-1")
+        fixture.withoutConversationAliases()
         val (bundle, shards) = createValidBundleAndShards(includeAi = true)
         var failProjection = true
         var projected = false
+        val expected = SyncProjectionDeletion(space = "space-1", type = "conversation", id = "conversation-1",
+            generation = 0L, liveGeneration = 1L)
+        val applied = mutableListOf<SyncProjectionDeletion>()
         val extension = object : SyncBusinessProjectionExtension {
             override fun owns(entityType: String) = entityType == "conversation"
             override suspend fun apply(operation: SyncOperationEntity) = Unit
+            // 预检和真正的跨库恢复均须来自同一包中的 ENTITY，不能把旧墓碑当成现存代次。
+            override suspend fun validateSnapshotTombstone(deletion: SyncProjectionDeletion) {
+                assertEquals(expected, deletion)
+            }
+            override suspend fun materializeSnapshotTombstone(deletion: SyncProjectionDeletion, versionToken: String, deletedAt: Long) =
+                applied.add(deletion)
             override suspend fun materializeSnapshotEntity(syncSpaceId: String, entity: SyncGenesisProjectionEntity, now: Long): Boolean {
                 if (failProjection) error("LLM database interrupted")
                 projected = true
@@ -603,6 +644,9 @@ class AndroidSnapshotInstallServiceTest {
         val first = fixture.createInstaller(extensions = setOf(extension), applier = applier)
             .also { it.transactionRunner = { block -> block() } }
         assertEquals("LLM database interrupted", runCatching { first.install(1, bundle, shards) }.exceptionOrNull()?.message)
+        // 单包先处理墓碑再写实体。中断前必须已校验一次；重启后仍按同一见证重放一次。
+        assertEquals(listOf(expected), applied)
+        applied.clear()
         assertEquals("REBASE_PREPARE", fixture.binding.lifecycleState)
         assertTrue(fixture.insertedCoverages.isNotEmpty())
         val lateOperation = SyncOperationEntity(
@@ -617,6 +661,7 @@ class AndroidSnapshotInstallServiceTest {
             .also { it.transactionRunner = { block -> block() } }
         retry.install(1, bundle, shards)
         assertTrue(projected)
+        assertEquals(listOf(expected), applied)
         verify(applier).apply(lateOperation)
         assertEquals("STAGING", fixture.binding.lifecycleState)
     }

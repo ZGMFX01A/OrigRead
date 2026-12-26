@@ -37,16 +37,14 @@ import me.ash.reader.infrastructure.sync.core.SyncBusinessProjectionExtension
 import me.ash.reader.infrastructure.sync.core.SyncGenesisProjectionEntity
 import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
 import me.ash.reader.infrastructure.sync.core.SyncMutationType
-import me.ash.reader.infrastructure.sync.core.SyncOperationBuildStatus
 import me.ash.reader.infrastructure.sync.core.SyncOperationCanonicalizer
+import me.ash.reader.infrastructure.sync.core.SyncProjectionDeletion
 import me.ash.reader.infrastructure.sync.core.SyncOperationEntity
 import me.ash.reader.infrastructure.sync.core.SyncOperationWireCodec
 import me.ash.reader.infrastructure.sync.core.SyncPayloadMerge
-import me.ash.reader.infrastructure.sync.core.SyncFieldVersionEntity
 import me.ash.reader.infrastructure.sync.core.SyncLocalRecoverySnapshotRequiredException
 import me.ash.reader.infrastructure.sync.core.SyncProjectionGenesisCutEntity
 import me.ash.reader.infrastructure.sync.core.SyncTombstoneEntity
-import me.ash.reader.infrastructure.sync.core.SyncVersionToken
 import me.ash.reader.infrastructure.sync.identity.SyncCanonicalIdentity
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 import me.ash.reader.infrastructure.sync.identity.SyncIdentityMappingDao
@@ -67,10 +65,13 @@ class LlmSyncBusinessProjection @Inject constructor(
     private val liveChatDatabase = chatDatabase
     private val readerDatabase get() = me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext.database(liveReaderDatabase)
     private val chatDatabase get() = me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext.database(liveChatDatabase, "chat")
+    @Inject lateinit var payloads: LlmOperationPayloads
     @Inject internal lateinit var frozenGenesis: LlmFrozenGenesis
     @Inject internal lateinit var pagedOperationMerge: LlmPagedOperationMerge
     @Inject internal lateinit var pagedDeletion: LlmPagedDeletion
+    @Inject lateinit var stableOutbox: LlmStableOutbox
     @Inject internal lateinit var smallFieldUpdate: LlmSmallFieldUpdate
+    @Inject internal lateinit var chatRows: LlmCascadeRows
     @Inject lateinit var pagedGenesisSource: LlmGenesisPayloadSource
     @Inject lateinit var pagedGenesisInclusion: LlmPagedGenesisInclusion
     @Inject internal lateinit var snapshotBodies: LlmSnapshotBodies
@@ -174,7 +175,7 @@ class LlmSyncBusinessProjection @Inject constructor(
                     ?: throw IllegalStateException(
                         "Missing Genesis AI_HISTORY mapping for ${type.wireName}/$localId"
                     )
-            val resolved = resolvePayloadReferences(syncSpaceId, payloadJson)
+            val resolved = payloads.resolve(syncSpaceId, payloadJson)
             SyncBlobPayloadCodec.references(resolved).forEach { ref ->
                 val bytes =
                     localBlobStore.readVerified(ref.manifest.hash)
@@ -315,7 +316,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         options: me.ash.reader.infrastructure.sync.core.SyncProjectionGenesisStream): SyncGenesisProjectionEntity {
         val mapping = chatDatabase.syncIdentityMappingDao().findByLocalId(options.syncSpaceId, seed.type.wireName, seed.localId)
             ?: error("Missing Genesis AI_HISTORY mapping for ${seed.type.wireName}/${seed.localId}")
-        val resolved = resolvePayloadReferences(options.syncSpaceId, seed.payloadJson)
+        val resolved = payloads.resolve(options.syncSpaceId, seed.payloadJson)
         for (ref in SyncBlobPayloadCodec.references(resolved)) {
             // 生产固定捕获只登记引用，发布阶段再沿冻结索引验证全部必需文件。
             if (!options.deferBlobVerification) {
@@ -401,69 +402,28 @@ class LlmSyncBusinessProjection @Inject constructor(
     override suspend fun hasPendingOutbox(syncSpaceId: String): Boolean =
         chatDatabase.syncOutboxDao().listPending(syncSpaceId, 1).isNotEmpty()
 
+    /** 两库分开提交，只有删除事实持久化后才能清除扩展库的本地草稿。 */
     override suspend fun compactStableCoverage(
         syncSpaceId: String,
         stableCoverage: me.ash.reader.infrastructure.sync.core.SyncCoverage,
-    ) {
-        val aiCoverage = stableCoverage["AI_HISTORY"] ?: return
-        chatDatabase.withTransaction {
-            aiCoverage.forEach { (actor, prefix) ->
-                chatDatabase.syncOutboxDao().deleteBuiltThroughPrefix(
-                    syncSpaceId = syncSpaceId,
-                    lane = "AI_HISTORY",
-                    actor = actor,
-                    prefix = prefix,
-                )
-            }
-        }
-    }
+    ) = stableOutbox.compact(syncSpaceId, stableCoverage)
 
+    /** 旧单包与分页快照共用实体投影，不再为快照伪造作者、序号或 SIGNED 操作。 */
     override suspend fun materializeSnapshotEntity(
         syncSpaceId: String,
         entity: SyncGenesisProjectionEntity,
         now: Long,
     ): Boolean {
         if (!owns(entity.entityType)) return false
-        validateSnapshotEntity(syncSpaceId, entity)
-        val operationType =
-            when (entity.entityType) {
-                SyncEntityType.CONVERSATION_ARTICLE.wireName,
-                SyncEntityType.CITATION_ANNOTATION_REF.wireName,
-                -> SyncMutationType.RELATION_SET.name
-                else -> SyncMutationType.UPSERT.name
+        val subject = LlmProjectionSubject.snapshot(syncSpaceId, entity)
+        if (deleted(subject, snapshot = true)) return true
+        val payload = materializeSubjectPayload(subject, entity.fieldsJson)
+        withContext(prepareReaderReferences(syncSpaceId, payload)) {
+            chatDatabase.withTransaction {
+                materializeSubject(subject, payload)
+                chatDatabase.syncApplyJournalDao().resetMaterialization(syncSpaceId, entity.entityType, entity.entitySyncId)
             }
-        val payloadHash = SyncOperationCanonicalizer.sha256Hex(entity.fieldsJson)
-        apply(
-            SyncOperationEntity(
-                operationId =
-                    "snapshot-materialize:" +
-                        SyncOperationCanonicalizer.sha256Hex(
-                            "$syncSpaceId\n${entity.entityType}\n${entity.entitySyncId}\n${entity.generation}"
-                        ),
-                syncSpaceId = syncSpaceId,
-                authorDeviceId = "snapshot",
-                actorIncarnationId = "snapshot",
-                replicationLaneId = "AI_HISTORY",
-                sequence = 1L,
-                logicalClock = 1L,
-                causalContextJson = "{}",
-                dependencyDotsJson = "[]",
-                entityType = entity.entityType,
-                entitySyncId = entity.entitySyncId,
-                entityGeneration = entity.generation,
-                operationType = operationType,
-                payloadSchemaVersion = 1,
-                payloadJson = entity.fieldsJson,
-                schemaVersion = 1,
-                createdWallClock = now,
-                payloadHash = payloadHash,
-                signingDigest = payloadHash,
-                authorSignature = null,
-                buildStatus = SyncOperationBuildStatus.SIGNED.name,
-                createdAt = now,
-                updatedAt = now,
-            )
-        )
+        }
         return true
     }
 
@@ -471,8 +431,8 @@ class LlmSyncBusinessProjection @Inject constructor(
     override suspend fun materializePagedEntity(options: me.ash.reader.infrastructure.sync.core.SyncPagedProjectionEntity): Boolean {
         val entity = options.entity
         if (!owns(entity.entityType)) return false
-        validateSnapshotEntity(options.space, entity)
         val subject = LlmProjectionSubject.snapshot(options.space, entity)
+        if (deleted(subject, snapshot = true)) return true
         val payload = materializeSubjectPayload(subject, entity.fieldsJson)
         val receiptId = "snapshot-paged:" + SyncOperationCanonicalizer.sha256Hex(
             "${options.bundleId}\n${options.rootHash}\n${options.recordKey}")
@@ -510,127 +470,116 @@ class LlmSyncBusinessProjection @Inject constructor(
         }
     }
 
+    /** 安装预检与正式投影采用相同的本机代次约束。 */
     override suspend fun validateSnapshotEntity(
         syncSpaceId: String,
         entity: SyncGenesisProjectionEntity,
     ) {
         if (!owns(entity.entityType)) return
-        val existingMapping =
-            chatDatabase.syncIdentityMappingDao()
-                .findBySyncId(syncSpaceId, entity.entityType, entity.entitySyncId)
-        if (existingMapping != null && entity.generation < existingMapping.generation) {
+        val subject = LlmProjectionSubject.snapshot(syncSpaceId, entity)
+        validateSnapshotOwner(subject, ownerGeneration(subject))
+    }
+
+    /** 快照不能静默跳过本机独有的新代；必须在过滤旧删除前先向安装流程报告。 */
+    private fun validateSnapshotOwner(subject: LlmProjectionSubject, generation: Long?) {
+        if (generation != null && subject.entityGeneration < generation) {
             throw SyncLocalRecoverySnapshotRequiredException(
-                "LOCAL_RECOVERY_REQUIRED: Snapshot ${entity.entityType}/${entity.entitySyncId} generation " +
-                    "${entity.generation} is behind local generation ${existingMapping.generation}"
+                "LOCAL_RECOVERY_REQUIRED: Snapshot ${subject.entityType}/${subject.entitySyncId} generation " +
+                    "${subject.entityGeneration} is behind local generation $generation"
             )
         }
     }
 
+    /** 本机映射在业务删除后仍保留，快照校验与关系换代都依赖这份记录。 */
+    private suspend fun ownerGeneration(subject: LlmProjectionSubject): Long? =
+        chatDatabase.syncIdentityMappingDao().findBySyncId(
+            subject.syncSpaceId, subject.entityType, subject.entitySyncId,
+        )?.generation
+
+    /** 先核实本地新代确实包含在这份快照中，再登记旧代删除，不能伤及重建后的实体。 */
     override suspend fun materializeSnapshotTombstone(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
+        deletion: SyncProjectionDeletion,
         versionToken: String,
         deletedAt: Long,
     ): Boolean {
-        if (!owns(entityType)) return false
-        validateSnapshotTombstone(syncSpaceId, entityType, entitySyncId, generation)
-        val type =
-            SyncEntityType.fromWireName(entityType)
-                ?: throw SyncApplyDeferredException("Unsupported AI_HISTORY tombstone entity")
-        val subject = LlmProjectionSubject(syncSpaceId, entityType, entitySyncId, generation, SyncMutationType.GLOBAL_DELETE.name)
+        if (!owns(deletion.type)) return false
+        validateSnapshotTombstone(deletion)
+        val subject = LlmProjectionSubject(
+            syncSpaceId = deletion.space, entityType = deletion.type, entitySyncId = deletion.id,
+            entityGeneration = deletion.generation, operationType = SyncMutationType.GLOBAL_DELETE.name,
+        )
         pagedDeletion.delete(LlmPagedDeletion.Options(subject, versionToken, deletedAt))
         return true
     }
 
-    override suspend fun validateSnapshotTombstone(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
-    ) {
-        if (!owns(entityType)) return
-        val existingMapping =
-            chatDatabase.syncIdentityMappingDao()
-                .findBySyncId(syncSpaceId, entityType, entitySyncId)
-        if (existingMapping != null && generation < existingMapping.generation) {
+    /** 映射可能来自同一清单中先写入的新代，也可能是本地独有的数据；后者仍须先恢复。 */
+    override suspend fun validateSnapshotTombstone(deletion: SyncProjectionDeletion) {
+        if (!owns(deletion.type)) return
+        val existing = chatDatabase.syncIdentityMappingDao()
+            .findBySyncId(deletion.space, deletion.type, deletion.id) ?: return
+        if (!deletion.covers(existing.generation)) {
             throw SyncLocalRecoverySnapshotRequiredException(
-                "LOCAL_RECOVERY_REQUIRED: Snapshot tombstone $entityType/$entitySyncId generation " +
-                    "$generation is behind local generation ${existingMapping.generation}"
+                "LOCAL_RECOVERY_REQUIRED: Snapshot tombstone ${deletion.type}/${deletion.id} generation " +
+                    "${deletion.generation} is behind local generation ${existing.generation}"
             )
         }
     }
 
-    override suspend fun apply(operation: SyncOperationEntity) {
-        val type =
-            SyncEntityType.fromWireName(operation.entityType)
-                ?.takeIf { it in ownedTypes }
-                ?: throw SyncApplyDeferredException("Unsupported AI_HISTORY entity")
-        val tombstone =
-            readerDatabase.syncInboxDao()
-                .findTombstone(operation.syncSpaceId, operation.entityType, operation.entitySyncId)
-        if (
-            operation.operationType != SyncMutationType.GLOBAL_DELETE.name &&
-            tombstone != null &&
-            operation.entityGeneration <= tombstone.entityGeneration
-        ) {
-            return
-        }
+    /** 两种快照与增量都要先判断删除，再登记正文引用、义务和完成回执。 */
+    private suspend fun deleted(subject: LlmProjectionSubject, snapshot: Boolean = false): Boolean {
+        val relation = subject.operationType == SyncMutationType.RELATION_SET.name
+        val owner = if (snapshot || relation) ownerGeneration(subject) else null
+        if (snapshot) validateSnapshotOwner(subject, owner)
+        val tombstone = readerDatabase.syncInboxDao().findTombstone(
+            subject.syncSpaceId, subject.entityType, subject.entitySyncId,
+        )
+        if (tombstone != null && subject.entityGeneration <= tombstone.entityGeneration) return true
+        // 两种 Chat 删除均以已有映射为前提；新关系不必检索历史日记。
+        if (!relation || owner == null) return false
+        if (subject.entityGeneration < owner) return true
+        return deletedInChat(subject)
+    }
 
-        val isSnapshot = operation.operationId.startsWith("snapshot-")
+    /** 本机删除先查带实体索引的草稿；只有无法判定的历史关系才需要核对远端回执。 */
+    private suspend fun deletedInChat(subject: LlmProjectionSubject): Boolean {
+        val source = chatDatabase.syncIdentitySourceDao()
+        val local = source.lastLocalDeletion(
+            subject.syncSpaceId, subject.entityType, subject.entitySyncId,
+        )
+        if (local != null && subject.entityGeneration <= local) return true
+        val receipt = source.journalDeletions(
+            subject.syncSpaceId, subject.entityType, listOf(subject.entitySyncId),
+        ).singleOrNull() ?: return false
+        return subject.entityGeneration <= receipt.generation
+    }
+
+    /** 真实操作单独保存签名回执，不再通过 ID 前缀决定是否按快照处理。 */
+    override suspend fun apply(operation: SyncOperationEntity) {
+        if (!owns(operation.entityType)) throw SyncApplyDeferredException("Unsupported AI_HISTORY entity")
+        val subject = LlmProjectionSubject.operation(operation)
+        if (operation.operationType != SyncMutationType.GLOBAL_DELETE.name && deleted(subject)) return
         val journal = chatDatabase.syncApplyJournalDao()
-        val previous = if (isSnapshot) null else pagedOperationMerge.journal(operation.operationId)
-        val encoded = if (isSnapshot) null else SyncOperationWireCodec.encode(SyncOperationWireCodec.toWire(operation))
+        val previous = pagedOperationMerge.journal(operation.operationId)
+        val encoded = SyncOperationWireCodec.encode(SyncOperationWireCodec.toWire(operation))
         check(previous == null || previous.operationJson == encoded) { "DOT_COLLISION in Chat apply journal" }
         if (operation.operationType == SyncMutationType.GLOBAL_DELETE.name) {
-            // The Reader tombstone must be recreated even when Chat already committed before a crash.
+            // Chat 已提交后若 Reader 回滚，仍须重建墓碑及引用清理。
             pagedDeletion.operation(operation)
             return
         }
 
-        val winners = if (isSnapshot) emptyMap() else pagedOperationMerge.resolve(operation)
-        winners.forEach { (field, winner) ->
-            val dot = SyncVersionToken.parseOperationDot(winner.token)
-            readerDatabase.syncInboxDao().upsertFieldVersion(SyncFieldVersionEntity(
-                operation.syncSpaceId, operation.entityType, operation.entitySyncId, field,
-                operation.entityGeneration, winner.token,
-                dot?.let { SyncOperationCanonicalizer.operationId(operation.syncSpaceId, it.actorIncarnationId, it.replicationLaneId, it.sequence) },
-                winner.valueJson, System.currentTimeMillis(),
-                winner.causalContextJson, winner.logicalClock,
-            ))
-        }
-        val incomingPayload = json.parseToJsonElement(operation.payloadJson).jsonObject
-        val mergedPayload = if (isSnapshot) operation.payloadJson else if (operation.operationType == SyncMutationType.FIELD_SET.name) {
-            val field = incomingPayload.getValue("field").jsonPrimitive.content
-            JsonObject(incomingPayload + ("value" to json.parseToJsonElement(winners.getValue(field).valueJson))).toString()
-        } else JsonObject(winners.mapValues { json.parseToJsonElement(it.value.valueJson) }).toString()
-        if (previous?.materialized == true) {
-            // Chat and Reader live in separate Room databases. Chat may have committed this
-            // operation while the outer Reader apply transaction was lost to a process crash.
-            // Replaying the operation must therefore rebuild the Reader-owned Blob graph before
-            // treating the already-materialized Chat mutation as complete.
-            materializePayload(operation.copy(payloadJson = mergedPayload))
-            return
-        }
-        val payload = materializePayload(operation.copy(payloadJson = mergedPayload))
+        val merged = pagedOperationMerge.winningPayload(operation)
+        val payload = materializeSubjectPayload(subject, merged)
+        // 即使 Chat 已提交，Reader 也要恢复字段和正文图；不能再次覆盖后续本地编辑。
+        if (previous?.materialized == true) return
         withContext(prepareReaderReferences(operation.syncSpaceId, payload)) {
             chatDatabase.withTransaction {
-                when (type) {
-                    SyncEntityType.CONVERSATION -> applyConversation(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.CONVERSATION_ARTICLE -> applyConversationArticle(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.MESSAGE -> applyMessage(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.TOOL_CALL -> applyToolCall(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.CONTEXT_REF -> applyContextRef(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.EVIDENCE_BLOCK -> applyEvidenceBlock(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.CITATION_REF -> applyCitationRef(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.CITATION_ANNOTATION -> applyCitationAnnotation(LlmProjectionSubject.operation(operation), payload)
-                    SyncEntityType.CITATION_ANNOTATION_REF -> applyCitationAnnotationRef(LlmProjectionSubject.operation(operation), payload)
-                    else -> throw SyncApplyDeferredException("Unsupported AI_HISTORY entity")
-                }
-                if (!isSnapshot) journal.insert(LlmSyncApplyJournalEntity(operation.operationId, operation.syncSpaceId,
-                    operation.entityType, operation.entitySyncId, operation.entityGeneration, checkNotNull(encoded)))
-                else journal.resetMaterialization(operation.syncSpaceId, operation.entityType, operation.entitySyncId)
+                materializeSubject(subject, payload)
+                journal.insert(LlmSyncApplyJournalEntity(
+                    operationId = operation.operationId, syncSpaceId = operation.syncSpaceId,
+                    entityType = operation.entityType, entitySyncId = operation.entitySyncId,
+                    entityGeneration = operation.entityGeneration, operationJson = encoded,
+                ))
             }
         }
     }
@@ -825,6 +774,7 @@ class LlmSyncBusinessProjection @Inject constructor(
         }
     }
 
+    /** 引用依赖完整实体，允许正文按已登记的引用后到。 */
     private suspend fun applyCitationRef(
         operation: LlmProjectionSubject,
         payload: JsonObject,
@@ -832,38 +782,20 @@ class LlmSyncBusinessProjection @Inject constructor(
         requireMutation(operation, SyncMutationType.UPSERT)
         val mapping = ensureOwnerMapping(operation)
         val dao = chatDatabase.chatDao()
-        val targetKind = enumValue(payload.string("targetKind"), LlmCitationTargetKind.CONTEXT_REF)
-        val evidenceBlockId =
-            if (targetKind == LlmCitationTargetKind.EVIDENCE_BLOCK) {
-                requireLocalId(
-                    operation.syncSpaceId,
-                    SyncEntityType.EVIDENCE_BLOCK,
-                    payload.string("evidenceBlockSyncId"),
-                )
-            } else {
-                null
-            }
+        // 旧版本未声明引用种类时指向上下文；显式给出的未知种类不能改指其他目标。
+        val kind = payload.string("targetKind") ?: LlmCitationTargetKind.CONTEXT_REF.name
+        val targetKind = LlmCitationTargetKind.entries.firstOrNull { it.name == kind }
+            ?: throw SyncApplyDeferredException("Unsupported citation target: $kind")
+        val space = operation.syncSpaceId
+        val evidenceBlockId = if (targetKind == LlmCitationTargetKind.EVIDENCE_BLOCK) {
+            requireLocalId(space, SyncEntityType.EVIDENCE_BLOCK, payload.string("evidenceBlockSyncId"))
+        } else null
         val incoming =
             LlmCitationRefEntity(
                 id = mapping.localId,
-                conversationId =
-                    requireLocalId(
-                        operation.syncSpaceId,
-                        SyncEntityType.CONVERSATION,
-                        payload.string("conversationSyncId"),
-                    ),
-                assistantMessageId =
-                    requireLocalId(
-                        operation.syncSpaceId,
-                        SyncEntityType.MESSAGE,
-                        payload.string("assistantMessageSyncId"),
-                    ),
-                contextRefId =
-                    requireLocalId(
-                        operation.syncSpaceId,
-                        SyncEntityType.CONTEXT_REF,
-                        payload.string("contextRefSyncId"),
-                    ),
+                conversationId = requireLocalId(space, SyncEntityType.CONVERSATION, payload.string("conversationSyncId")),
+                assistantMessageId = requireLocalId(space, SyncEntityType.MESSAGE, payload.string("assistantMessageSyncId")),
+                contextRefId = requireLocalId(space, SyncEntityType.CONTEXT_REF, payload.string("contextRefSyncId")),
                 evidenceBlockId = evidenceBlockId,
                 targetKind = targetKind,
                 protocolId = payload.string("protocolId") ?: mapping.localId,
@@ -985,9 +917,6 @@ class LlmSyncBusinessProjection @Inject constructor(
         )
     }
 
-    private suspend fun materializePayload(operation: SyncOperationEntity): JsonObject =
-        materializeSubjectPayload(LlmProjectionSubject.operation(operation), operation.payloadJson)
-
     /** Blob 物化只需要真实 owner 身份，Snapshot 不补造任何操作因果信息。 */
     private suspend fun materializeSubjectPayload(operation: LlmProjectionSubject, payloadJson: String): JsonObject {
         val payload = json.parseToJsonElement(payloadJson).jsonObject.toMutableMap()
@@ -1064,14 +993,13 @@ class LlmSyncBusinessProjection @Inject constructor(
         ).also { dao.insert(it) }
     }
 
+    /** Chat 内部外键必须引用真实父行；跨库文章沿用 Reader 事务预先解析的映射。 */
     private suspend fun requireLocalId(
         syncSpaceId: String,
         entityType: SyncEntityType,
         syncId: String?,
     ): String {
-        if (syncId.isNullOrBlank()) {
-            throw SyncApplyDeferredException("Missing " + entityType.wireName + " Sync ID dependency")
-        }
+        if (entityType != SyncEntityType.ARTICLE) return chatRows.requireLocalId(syncSpaceId, entityType, syncId)
         return optionalLocalId(syncSpaceId, entityType, syncId)
                 ?: throw SyncApplyDeferredException(
                     "Missing " + entityType.wireName + " mapping " + syncId
@@ -1127,60 +1055,6 @@ class LlmSyncBusinessProjection @Inject constructor(
         } else {
             chatDatabase.syncIdentityMappingDao()
         }
-
-    private suspend fun resolvePayloadReferences(
-        syncSpaceId: String,
-        payloadJson: String,
-    ): String {
-        val root = json.parseToJsonElement(payloadJson)
-        return resolveElement(syncSpaceId, root, root = true).toString()
-    }
-
-    private suspend fun resolveElement(
-        syncSpaceId: String,
-        element: JsonElement,
-        root: Boolean = false,
-    ): JsonElement =
-        when (element) {
-            is JsonObject ->
-                JsonObject(
-                    buildMap {
-                        element.forEach { (key, value) ->
-                            if (root && key == "id") return@forEach
-                            val entityType = localReferenceType(key)
-                            if (entityType != null && value is JsonPrimitive && value.isString) {
-                                val mapping =
-                                    mappingDao(entityType)
-                                        .findByLocalId(syncSpaceId, entityType.wireName, value.content)
-                                checkNotNull(mapping) {
-                                    "Missing " + entityType.wireName + " Sync ID for local reference " + value.content
-                                }
-                                put(syncReferenceKey(key), JsonPrimitive(mapping.syncId))
-                            } else {
-                                put(key, resolveElement(syncSpaceId, value))
-                            }
-                        }
-                    }
-                )
-            is JsonArray -> JsonArray(element.map { resolveElement(syncSpaceId, it) })
-            else -> element
-        }
-
-    private fun localReferenceType(key: String): SyncEntityType? =
-        when (key) {
-            "conversationLocalId" -> SyncEntityType.CONVERSATION
-            "assistantMessageLocalId" -> SyncEntityType.MESSAGE
-            "contextRefLocalId" -> SyncEntityType.CONTEXT_REF
-            "evidenceBlockLocalId" -> SyncEntityType.EVIDENCE_BLOCK
-            "annotationLocalId" -> SyncEntityType.CITATION_ANNOTATION
-            "citationRefLocalId" -> SyncEntityType.CITATION_REF
-            "articleLocalId" -> SyncEntityType.ARTICLE
-            "toolCallLocalId" -> SyncEntityType.TOOL_CALL
-            else -> null
-        }
-
-    private fun syncReferenceKey(localKey: String): String =
-        localKey.removeSuffix("LocalId") + "SyncId"
 
     private suspend fun materializeLocator(
         syncSpaceId: String,

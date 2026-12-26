@@ -165,55 +165,34 @@ class LlmChatRepository @Inject constructor(
         conversationId: String,
         articles: List<LlmConversationArticleEntity>,
     ) {
-        val existing = dao.getConversationArticles(conversationId)
-        val incomingIds =
-            articles.mapTo(mutableSetOf()) {
-                SyncCanonicalIdentity.relationLocalId(
-                    SyncEntityType.CONVERSATION_ARTICLE,
-                    it.conversationId,
-                    it.articleId,
+        // 正文持久化不占用投影屏障。原集合必须在屏障内重新读取，不能沿用并发修改前的快照。
+        val incoming = articles.map { row ->
+            LlmSyncMutationDraft(
+                entityType = SyncEntityType.CONVERSATION_ARTICLE,
+                localId = articleRelation(row.conversationId, row.articleId),
+                mutationType = SyncMutationType.RELATION_SET,
+                payloadJson = row.toSyncPayloadJson(syncBlobStore),
+            )
+        }
+        val retained = incoming.mapTo(hashSetOf()) { it.localId }
+        syncMutations.captureCurrent(prepare = {
+            val old = chatDatabase.syncIdentitySourceDao().articleIds(conversationId)
+            val removed = old.mapNotNull { articleId ->
+                val localId = articleRelation(conversationId, articleId)
+                if (localId in retained) null else LlmSyncMutationDraft(
+                    entityType = SyncEntityType.CONVERSATION_ARTICLE, localId = localId,
+                    mutationType = SyncMutationType.GLOBAL_DELETE, payloadJson = syncDeletePayloadJson(localId),
                 )
             }
-        val drafts =
-            buildList {
-                existing.forEach { row ->
-                    val localId =
-                        SyncCanonicalIdentity.relationLocalId(
-                            SyncEntityType.CONVERSATION_ARTICLE,
-                            row.conversationId,
-                            row.articleId,
-                        )
-                    if (localId !in incomingIds) {
-                        add(
-                            LlmSyncMutationDraft(
-                                entityType = SyncEntityType.CONVERSATION_ARTICLE,
-                                localId = localId,
-                                mutationType = SyncMutationType.GLOBAL_DELETE,
-                                payloadJson = syncDeletePayloadJson(localId),
-                            )
-                        )
-                    }
-                }
-                articles.forEach { row ->
-                    add(
-                        LlmSyncMutationDraft(
-                            entityType = SyncEntityType.CONVERSATION_ARTICLE,
-                            localId =
-                                SyncCanonicalIdentity.relationLocalId(
-                                    SyncEntityType.CONVERSATION_ARTICLE,
-                                    row.conversationId,
-                                    row.articleId,
-                                ),
-                            mutationType = SyncMutationType.RELATION_SET,
-                            payloadJson = row.toSyncPayloadJson(syncBlobStore),
-                        )
-                    )
-                }
-            }
-        syncMutations.capture(drafts) {
+            removed + incoming
+        }) {
             dao.replaceConversationArticles(conversationId, articles)
         }
     }
+
+    /** 删除与重建复用同一关系主键。 */
+    private fun articleRelation(conversation: String, article: String) =
+        SyncCanonicalIdentity.relationLocalId(SyncEntityType.CONVERSATION_ARTICLE, conversation, article)
 
     /** 新建会话，并以首条用户文本生成本地标题。 */
     suspend fun createConversation(

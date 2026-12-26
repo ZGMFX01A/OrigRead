@@ -1,173 +1,43 @@
 package me.ash.reader.llm.chat.data
 
-import androidx.room.withTransaction
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import me.ash.reader.infrastructure.db.AndroidDatabase
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.ash.reader.infrastructure.sync.core.ReaderOperationBuilder
-import me.ash.reader.infrastructure.sync.core.SyncBlobAvailabilityState
-import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
-import me.ash.reader.infrastructure.sync.core.SyncBlobStateService
-import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
 import me.ash.reader.infrastructure.sync.core.SyncMutationType
-import me.ash.reader.infrastructure.sync.identity.SyncEntityType
+import me.ash.reader.infrastructure.sync.core.SyncOutboxEntity
 
-/** Bridges the independent Chat DB outbox into the Reader DB global operation log idempotently. */
+/** 直接调用时沿用原 Chat 批量，网络会话传入协商上限。 */
+private const val CHAT_BATCH = 100
+
+/** Chat 与 Reader 无法跨库原子提交。先提交全局日志和引用，再确认原始 Chat 草稿。 */
 @Singleton
 class LlmOperationBuilder @Inject constructor(
-    private val readerDatabase: AndroidDatabase,
-    private val chatDatabase: LlmChatDatabase,
-    private val readerOperationBuilder: ReaderOperationBuilder,
-    private val localBlobStore: SyncLocalBlobStore,
+    private val chat: LlmChatDatabase,
+    private val reader: ReaderOperationBuilder,
+    private val payloads: LlmOperationPayloads,
 ) {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val blobState = SyncBlobStateService(readerDatabase)
+    private val building = Mutex()
 
-    suspend fun buildPending(
-        syncSpaceId: String,
-        limit: Int = 100,
-        now: Long = System.currentTimeMillis(),
-    ): Int {
-        val pending = chatDatabase.syncOutboxDao().listPending(syncSpaceId, limit)
-        pending.forEach { outbox ->
-            val actor = checkNotNull(readerDatabase.syncRuntimeDao().findActor(outbox.actorIncarnationId)) {
-                "Missing actor ${outbox.actorIncarnationId} for Chat outbox ${outbox.outboxId}"
-            }
-            val resolvedPayload =
-                if (outbox.mutationType == SyncMutationType.GLOBAL_DELETE.name) {
-                    """{"deleted":true}"""
-                } else {
-                    resolvePayloadReferences(syncSpaceId, outbox.payloadJson)
-                }
-            val resolvedOutbox = outbox.copy(payloadJson = resolvedPayload)
-            val authHistory = readerDatabase.syncAuthLedgerDao().list(syncSpaceId).map {
-                me.ash.reader.infrastructure.sync.core.SyncAuthWireCodec.decode(it.authObjectJson)
-            }
-            val grant = me.ash.reader.infrastructure.sync.core.AndroidSyncAuthLedgerService
-                .computeActiveGrant(authHistory, actor.deviceId)
-            val operation = readerOperationBuilder.buildOperation(resolvedOutbox, actor.deviceId, now,
-                activeGrant = grant, strictAuth = readerOperationBuilder.strictAuth)
-            val blobRefs = SyncBlobPayloadCodec.references(operation.payloadJson)
-            blobRefs.forEach { ref ->
-                val bytes =
-                    checkNotNull(localBlobStore.readVerified(ref.manifest.hash)) {
-                        "Local Blob ${ref.manifest.hash} is missing for Chat outbox ${outbox.outboxId}"
-                    }
-                check(bytes.size.toLong() == ref.manifest.totalBytes) {
-                    "Local Blob ${ref.manifest.hash} size does not match manifest"
-                }
-            }
-
-            // Reader log and Chat outbox live in different SQLite files. The bridge is intentionally
-            // idempotent instead of pretending there is a cross-database ACID transaction.
-            readerDatabase.withTransaction {
-                if (outbox.mutationType == SyncMutationType.GLOBAL_DELETE.name) {
-                    blobState.removeOwnerReferences(
-                        syncSpaceId = syncSpaceId,
-                        lane = outbox.replicationLaneId,
-                        ownerEntityType = outbox.entityType,
-                        ownerEntitySyncId = outbox.entitySyncId,
-                        ownerEntityGeneration = outbox.entityGeneration,
-                    )
-                } else {
-                    blobRefs.forEach { ref ->
-                        blobState.registerManifest(
-                            manifest = ref.manifest,
-                            initialState = SyncBlobAvailabilityState.READY,
-                            now = now,
-                        )
-                        blobState.replaceOwnerReference(
-                            syncSpaceId = syncSpaceId,
-                            lane = outbox.replicationLaneId,
-                            ownerEntityType = outbox.entityType,
-                            ownerEntitySyncId = outbox.entitySyncId,
-                            ownerEntityGeneration = outbox.entityGeneration,
-                            referenceKind = ref.referenceKind,
-                            hash = ref.manifest.hash,
-                            now = now,
-                        )
-                        blobState.addReference(
-                            syncSpaceId = syncSpaceId,
-                            lane = outbox.replicationLaneId,
-                            ownerEntityType = "__operation__",
-                            ownerEntitySyncId = operation.operationId,
-                            ownerEntityGeneration = 0,
-                            referenceKind = "payload:${ref.referenceKind}",
-                            hash = ref.manifest.hash,
-                            now = now,
-                        )
-                    }
-                }
-                readerOperationBuilder.persistIdempotently(operation)
-            }
-            chatDatabase.withTransaction {
-                chatDatabase.syncOutboxDao().markBuilt(outbox.outboxId, now)
+    /** 并发端点共享一个 Chat 写者；进入锁后才读取本批，避免争抢同一条待建操作。 */
+    suspend fun buildPending(syncSpaceId: String, limit: Int = CHAT_BATCH, now: Long = System.currentTimeMillis()): Int = building.withLock {
+        val outbox = chat.syncOutboxDao()
+        val pending = outbox.listPending(syncSpaceId, limit)
+        for (draft in pending) {
+            reader.commitExternal(resolve(draft), now, payloads::verify)
+            check(outbox.markBuilt(draft.outboxId, now) == 1) {
+                "Chat outbox changed before confirmation: ${draft.outboxId}"
             }
         }
-        return pending.size
+        pending.size
     }
 
-    internal suspend fun resolvePayloadReferences(
-        syncSpaceId: String,
-        payloadJson: String,
-    ): String {
-        val root = json.parseToJsonElement(payloadJson)
-        return resolveElement(syncSpaceId, root, root = true).toString()
+    /** 删除只携带原协议规定的删除标志，其他载荷在进入 Reader 写事务之前解析跨库引用。 */
+    private suspend fun resolve(draft: SyncOutboxEntity): SyncOutboxEntity {
+        val payload = if (draft.mutationType == SyncMutationType.GLOBAL_DELETE.name) {
+            """{"deleted":true}"""
+        } else payloads.resolve(draft.syncSpaceId, draft.payloadJson)
+        return draft.copy(payloadJson = payload)
     }
-
-    private suspend fun resolveElement(
-        syncSpaceId: String,
-        element: JsonElement,
-        root: Boolean = false,
-    ): JsonElement =
-        when (element) {
-            is JsonObject ->
-                buildJsonObject {
-                    element.forEach { (key, value) ->
-                        if (root && key == "id") return@forEach
-                        val entityType = localReferenceType(key)
-                        if (entityType != null && value is JsonPrimitive && value.isString) {
-                            val mapping =
-                                if (entityType == SyncEntityType.ARTICLE) {
-                                    readerDatabase.syncIdentityMappingDao()
-                                        .findByLocalId(syncSpaceId, entityType.wireName, value.content)
-                                } else {
-                                    chatDatabase.syncIdentityMappingDao()
-                                        .findByLocalId(syncSpaceId, entityType.wireName, value.content)
-                                }
-                            checkNotNull(mapping) {
-                                "Missing ${entityType.wireName} Sync ID for local reference ${value.content}"
-                            }
-                            put(syncReferenceKey(key), mapping.syncId)
-                        } else {
-                            put(key, resolveElement(syncSpaceId, value))
-                        }
-                    }
-                }
-            is JsonArray -> JsonArray(element.map { resolveElement(syncSpaceId, it) })
-            else -> element
-        }
-
-    private fun localReferenceType(key: String): SyncEntityType? =
-        when (key) {
-            "conversationLocalId" -> SyncEntityType.CONVERSATION
-            "assistantMessageLocalId" -> SyncEntityType.MESSAGE
-            "contextRefLocalId" -> SyncEntityType.CONTEXT_REF
-            "evidenceBlockLocalId" -> SyncEntityType.EVIDENCE_BLOCK
-            "annotationLocalId" -> SyncEntityType.CITATION_ANNOTATION
-            "citationRefLocalId" -> SyncEntityType.CITATION_REF
-            "articleLocalId" -> SyncEntityType.ARTICLE
-            "toolCallLocalId" -> SyncEntityType.TOOL_CALL
-            else -> null
-        }
-
-    private fun syncReferenceKey(localKey: String): String =
-        localKey.removeSuffix("LocalId") + "SyncId"
 }

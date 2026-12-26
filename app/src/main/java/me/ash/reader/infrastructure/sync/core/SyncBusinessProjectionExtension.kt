@@ -106,12 +106,7 @@ interface SyncBusinessProjectionExtension {
         entity: SyncGenesisProjectionEntity,
     ) = Unit
 
-    suspend fun validateSnapshotTombstone(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
-    ) = Unit
+    suspend fun validateSnapshotTombstone(deletion: SyncProjectionDeletion) = Unit
 
     suspend fun materializeSnapshotEntity(
         syncSpaceId: String,
@@ -127,14 +122,19 @@ interface SyncBusinessProjectionExtension {
     /** 安装完成必须核对当前 bundle 的正文义务，调用方持有投影屏障且不占 Reader 事务。 */
     suspend fun requirePagedBodies(syncSpaceId: String, snapshotBundleId: String) = Unit
 
-    suspend fun materializeSnapshotTombstone(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
-        versionToken: String,
-        deletedAt: Long,
-    ): Boolean = false
+    suspend fun materializeSnapshotTombstone(deletion: SyncProjectionDeletion, versionToken: String, deletedAt: Long): Boolean = false
+}
+
+/** 删除见证与同一签名快照内的存活代次分开保留，不能用本机映射反推快照内容。 */
+data class SyncProjectionDeletion(
+    val space: String,
+    val type: String,
+    val id: String,
+    val generation: Long,
+    val liveGeneration: Long?,
+) {
+    /** 只有快照确实包含新代实体时，旧墓碑才不会被误判为需要回退本机新代。 */
+    fun covers(local: Long): Boolean = generation >= local || (liveGeneration != null && liveGeneration >= local)
 }
 
 data class SyncGenesisProjectionEntity(

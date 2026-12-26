@@ -537,6 +537,8 @@ class AndroidSnapshotInstallService @Inject constructor(
         // repositories are not part of the Room transaction, so a later rollback must never
         // expose a partially materialized Snapshot as ACTIVE.
         runInTransaction {
+            // 断点可能跨越撤销或策略变更，写入每个持久阶段前都要按原作者和原域复核。
+            SyncSnapshotInstallJournal.requireAdmission(bundle, presentLanes)
             database.syncGenesisDao().upsertBundle(bundle)
             for (lane in manifestLanes) {
                 database.syncGenesisDao().upsertShard(source.load(lane))
@@ -553,6 +555,7 @@ class AndroidSnapshotInstallService @Inject constructor(
             // 2. 在一个原子事务内完成 Room 状态解包与物化；外部 CONFIG 写失败时，
             // REBASE_PREPARE 仍保留在事务之外，下一次可安全重入。
             runInTransaction {
+                SyncSnapshotInstallJournal.requireAdmission(bundle, presentLanes)
                 database.syncGenesisDao().upsertBundle(bundle)
                 for (lane in manifestLanes) {
                     database.syncGenesisDao().upsertShard(source.load(lane))
@@ -1210,6 +1213,7 @@ class AndroidSnapshotInstallService @Inject constructor(
         // Space in STAGING until the SessionCoordinator has replayed the remote Tail and
         // activateAfterTail() can atomically publish ACTIVE.
         runInTransaction {
+            SyncSnapshotInstallJournal.requireAdmission(bundle, presentLanes)
             SyncSnapshotInstallJournal.record(database, bundle, presentLanes, now)
             database.syncRuntimeDao().upsertBinding(binding.copy(lifecycleState = SyncSpaceLifecycleState.STAGING.name, updatedAt = now))
         }
@@ -1441,7 +1445,9 @@ class AndroidSnapshotInstallService @Inject constructor(
         }
         if (SyncReplicationLane.AI_HISTORY.wireName in presentLanes) {
             val shard = source.load(SyncReplicationLane.AI_HISTORY.wireName)
-                genericEntities(shard.entityStateJson).forEach { entity ->
+                val entities = genericEntities(shard.entityStateJson)
+                val generations = projectionGenerations(entities)
+                entities.forEach { entity ->
                     val entityType =
                         entity.stringValue("entityType")
                             ?: throw SnapshotCorruptedError(
@@ -1486,17 +1492,23 @@ class AndroidSnapshotInstallService @Inject constructor(
                             ?: throw SyncRebaseUnsafeException(
                                 "REBASE_UNSAFE: no installed projection can materialize tombstone $entityType"
                             )
-                    projection.validateSnapshotTombstone(
-                        syncSpaceId = syncSpaceId,
-                        entityType = entityType,
-                        entitySyncId = entitySyncId,
-                        generation =
-                            row.longValue("generation")
-                                ?: generationFor(shard, entityType, entitySyncId).coerceAtLeast(1L),
-                    )
+                    projection.validateSnapshotTombstone(SyncProjectionDeletion(
+                        space = syncSpaceId, type = entityType, id = entitySyncId,
+                        generation = row.longValue("generation")
+                            ?: generationFor(shard, entityType, entitySyncId).coerceAtLeast(1L),
+                        liveGeneration = generations[entityType to entitySyncId],
+                    ))
                 }
         }
     }
+
+    /** 旧单包按实际 ENTITY 建一次代次索引，汇总中的墓碑代次不能充当存活实体。 */
+    private fun projectionGenerations(entities: List<JsonObject>): Map<Pair<String, String>, Long> =
+        entities.associate { entity ->
+            val type = entity.stringValue("entityType") ?: throw SnapshotCorruptedError("Missing Snapshot entityType")
+            val id = entity.stringValue("entitySyncId") ?: throw SnapshotCorruptedError("Missing Snapshot entitySyncId")
+            (type to id) to (entity.longValue("generation") ?: 0L)
+        }
 
     private suspend fun materializeProjectionTombstones(
         bundle: SyncSnapshotBundleEntity,
@@ -1506,6 +1518,7 @@ class AndroidSnapshotInstallService @Inject constructor(
     ) {
         if (SyncReplicationLane.AI_HISTORY.wireName !in presentLanes) return
         val shard = source.load(SyncReplicationLane.AI_HISTORY.wireName)
+        val generations = projectionGenerations(genericEntities(shard.entityStateJson))
                 for (row in snapshotDeletionRows(shard)) {
                     val entityType =
                         row.stringValue("entityType")
@@ -1528,10 +1541,10 @@ class AndroidSnapshotInstallService @Inject constructor(
                             )
                     val handled =
                         projection.materializeSnapshotTombstone(
-                            syncSpaceId = bundle.syncSpaceId,
-                            entityType = entityType,
-                            entitySyncId = entitySyncId,
-                            generation = generation,
+                            deletion = SyncProjectionDeletion(
+                                space = bundle.syncSpaceId, type = entityType, id = entitySyncId,
+                                generation = generation, liveGeneration = generations[entityType to entitySyncId],
+                            ),
                             versionToken = versionToken,
                             deletedAt = row.longValue("deletedAt") ?: now,
                         )
@@ -2144,6 +2157,7 @@ class AndroidSnapshotInstallService @Inject constructor(
             SyncSnapshotInstallJournal.scope(ready).rootHash == bundle.rootHash) {
             "SNAPSHOT_JOB_CONFLICT: staged Snapshot changed during tail replay"
         }
+        SyncSnapshotInstallJournal.requireAdmission(bundle, SyncSnapshotInstallJournal.scope(checkNotNull(ready)).installedLanes.toSet())
         val pending = if (pausedLanes.isEmpty()) database.syncInboxDao().listPending(binding.syncSpaceId, 1)
             else database.syncInboxDao().listPendingAllowed(binding.syncSpaceId, pausedLanes, 1)
         check(pending.isEmpty()) { "Snapshot Tail still has unapplied operations" }

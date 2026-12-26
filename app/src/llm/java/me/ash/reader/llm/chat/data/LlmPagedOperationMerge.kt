@@ -4,6 +4,7 @@ import javax.inject.Inject
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
@@ -16,7 +17,7 @@ internal class LlmPagedOperationMerge @Inject constructor(
     private val chat: LlmChatDatabase,
     private val rows: SyncSnapshotSqlRows,
 ) {
-    @Inject lateinit var builder: LlmOperationBuilder
+    @Inject lateinit var payloads: LlmOperationPayloads
     @Inject lateinit var resolver: SyncPagedFieldResolver
 
     /** journal 只返回当前操作，原始载荷分段读取；不依赖 CursorWindow 容纳整条消息。 */
@@ -31,8 +32,36 @@ internal class LlmPagedOperationMerge @Inject constructor(
             text(row, "operationJson"), row.getValue("materialized").jsonPrimitive.long != 0L, text(row, "readerBlobCleanupJson"))
     }
 
+    /** 在 Reader 事务内固化胜出字段，Chat 只接收获胜的载荷，不能直接应用失去竞争的原值。 */
+    suspend fun winningPayload(operation: SyncOperationEntity): String {
+        val winners = resolve(operation)
+        val now = System.currentTimeMillis()
+        for ((field, winner) in winners) {
+            val dot = SyncVersionToken.parseOperationDot(winner.token)
+            val source = dot?.let {
+                SyncOperationCanonicalizer.operationId(
+                    syncSpaceId = operation.syncSpaceId, actorIncarnationId = it.actorIncarnationId,
+                    replicationLaneId = it.replicationLaneId, sequence = it.sequence,
+                )
+            }
+            reader.syncInboxDao().upsertFieldVersion(SyncFieldVersionEntity(
+                syncSpaceId = operation.syncSpaceId, entityType = operation.entityType, entitySyncId = operation.entitySyncId,
+                fieldId = field, entityGeneration = operation.entityGeneration, versionToken = winner.token,
+                sourceOperationId = source, valueJson = winner.valueJson, updatedAt = now,
+                causalContextJson = winner.causalContextJson, logicalClock = winner.logicalClock,
+            ))
+        }
+        if (operation.operationType != SyncMutationType.FIELD_SET.name) {
+            return JsonObject(winners.mapValues { Json.parseToJsonElement(it.value.valueJson) }).toString()
+        }
+        val original = Json.parseToJsonElement(operation.payloadJson).jsonObject
+        val field = original.getValue("field").jsonPrimitive.content
+        val value = Json.parseToJsonElement(winners.getValue(field).valueJson)
+        return JsonObject(original + ("value" to value)).toString()
+    }
+
     /** 历史真实操作逐条进入候选索引，字段 winner 从完整因果极大集产生。 */
-    suspend fun resolve(operation: SyncOperationEntity): Map<String, SyncFieldCandidate> {
+    private suspend fun resolve(operation: SyncOperationEntity): Map<String, SyncFieldCandidate> {
         retainJournal(operation)
         retainOutbox(operation)
         retain(operation)
@@ -74,7 +103,7 @@ internal class LlmPagedOperationMerge @Inject constructor(
             retain(operation.copy(actorIncarnationId = text(row, "actorIncarnationId"), replicationLaneId = text(row, "replicationLaneId"),
                 sequence = row.getValue("sequence").jsonPrimitive.long, logicalClock = row.getValue("sequence").jsonPrimitive.long,
                 operationType = text(row, "mutationType"), causalContextJson = text(row, "causalContextJson"),
-                payloadJson = builder.resolvePayloadReferences(operation.syncSpaceId, text(row, "payloadJson"))))
+                payloadJson = payloads.resolve(operation.syncSpaceId, text(row, "payloadJson"))))
         }
     }
 

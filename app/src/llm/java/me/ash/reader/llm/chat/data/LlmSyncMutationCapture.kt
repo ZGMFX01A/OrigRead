@@ -1,21 +1,12 @@
 package me.ash.reader.llm.chat.data
 
-import androidx.room.withTransaction
 import javax.inject.Inject
 import javax.inject.Singleton
 import me.ash.reader.domain.service.AccountService
-import me.ash.reader.infrastructure.db.AndroidDatabase
-import me.ash.reader.infrastructure.sync.core.SyncAppliedFrontierEntity
 import me.ash.reader.infrastructure.sync.core.SyncActorRollbackDetectedException
 import me.ash.reader.infrastructure.sync.core.SyncMutationType
-import me.ash.reader.infrastructure.sync.core.SyncOutboxAllocator
-import me.ash.reader.infrastructure.sync.core.SyncOutboxDraft
-import me.ash.reader.infrastructure.sync.core.SyncReplicationLane
 import me.ash.reader.infrastructure.sync.core.SyncRuntimeCoordinator
-import me.ash.reader.infrastructure.sync.core.SyncWritableActorContext
-import me.ash.reader.infrastructure.sync.identity.SyncCanonicalIdentity
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
-import me.ash.reader.infrastructure.sync.identity.SyncIdentityMappingEntity
 
 data class LlmSyncMutationDraft(
     val entityType: SyncEntityType,
@@ -24,87 +15,34 @@ data class LlmSyncMutationDraft(
     val payloadJson: String,
 )
 
-/**
- * LLM Chat DB local-mutation boundary.
- *
- * The Chat database owns AI_HISTORY sequence allocation so Chat mutation + Outbox row are committed by the
- * same SQLite transaction. Remote ingestion must bypass this local repository/capture path to avoid echo.
- */
+/** 只在本地业务入口捕获变更，远端投影直接写 Chat，不能形成回声。 */
 @Singleton
 class LlmSyncMutationCapture @Inject constructor(
-    private val chatDatabase: LlmChatDatabase,
     private val accountService: AccountService,
     private val coordinator: SyncRuntimeCoordinator,
-    private val allocator: SyncOutboxAllocator,
-    private val readerDatabase: AndroidDatabase,
+    private val journal: LlmOutboxJournal,
 ) {
-    suspend fun <T> capture(
-        drafts: List<LlmSyncMutationDraft>,
+    /** 无同步草稿的业务沿用原始写入路径。 */
+    suspend fun <T> capture(drafts: List<LlmSyncMutationDraft>, mutate: suspend () -> T): T {
+        if (drafts.isEmpty()) return mutate()
+        return captureCurrent({ drafts }, mutate)
+    }
+
+    /** 在同一投影屏障内读取旧关系、确定删除集合并写入新集合，避免并发覆盖漏记删除。 */
+    internal suspend fun <T> captureCurrent(
+        prepare: suspend () -> List<LlmSyncMutationDraft>,
         mutate: suspend () -> T,
     ): T {
-        if (drafts.isEmpty()) return mutate()
         val accountId = accountService.getCurrentAccountId()
-        var context: SyncWritableActorContext? = null
-
-        suspend fun attempt(): T =
-            coordinator.withLocalMutation(accountId) { currentContext ->
-                context = currentContext
-                if (currentContext == null) return@withLocalMutation mutate()
-                chatDatabase.withTransaction {
-                    val mappingDao = chatDatabase.syncIdentityMappingDao()
-                    drafts.forEach { draft ->
-                        val mapping = ensureMapping(currentContext, mappingDao, draft.entityType, draft.localId)
-                        allocator.allocate(
-                            dao = chatDatabase.syncOutboxDao(),
-                            context = currentContext,
-                            lane = SyncReplicationLane.AI_HISTORY,
-                            additionalObservedFrontiers = readerDatabase.syncInboxDao()
-                                .listCoverage(currentContext.syncSpaceId).map {
-                                    SyncAppliedFrontierEntity(it.syncSpaceId, it.replicationLaneId,
-                                        it.actorIncarnationId, it.appliedPrefix, it.updatedAt)
-                                },
-                            draft =
-                                SyncOutboxDraft(
-                                    entityType = draft.entityType.wireName,
-                                    entitySyncId = mapping.syncId,
-                                    entityGeneration = mapping.generation,
-                                    mutationType = draft.mutationType,
-                                    payloadJson = draft.payloadJson,
-                                ),
-                        )
-                    }
-                    mutate()
-                }
-            }
-
+        suspend fun attempt(): T = coordinator.withLocalMutation(accountId) { context ->
+            if (context == null) mutate() else journal.commit(context, prepare(), mutate)
+        }
         return try {
             attempt()
         } catch (error: SyncActorRollbackDetectedException) {
-            context = coordinator.rotateActor(accountId, "ai-history-outbox-witness-mismatch")
+            // 见证领先时原 Dot 不能再分配；换用新 actor 后重新读取当前关系，其他失败原样传播。
+            coordinator.rotateActor(accountId, "ai-history-outbox-witness-mismatch")
             attempt()
         }
-    }
-
-    private suspend fun ensureMapping(
-        context: SyncWritableActorContext,
-        mappingDao: me.ash.reader.infrastructure.sync.identity.SyncIdentityMappingDao,
-        entityType: SyncEntityType,
-        localId: String,
-    ): SyncIdentityMappingEntity {
-        mappingDao.findByLocalId(context.syncSpaceId, entityType.wireName, localId)?.let { return it }
-        val now = System.currentTimeMillis()
-        val mapping =
-            SyncIdentityMappingEntity(
-                syncSpaceId = context.syncSpaceId,
-                entityType = entityType.wireName,
-                localId = localId,
-                syncId = SyncCanonicalIdentity.adoptUuidOrNull(localId) ?: SyncCanonicalIdentity.newSyncId(),
-                canonicalKey = null,
-                generation = 0,
-                createdAt = now,
-                updatedAt = now,
-            )
-        mappingDao.insert(mapping)
-        return mapping
     }
 }

@@ -1,5 +1,9 @@
 package me.ash.reader.infrastructure.sync.core
 
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
@@ -7,10 +11,58 @@ import kotlinx.serialization.json.Json
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
 @Serializable
-data class SyncSnapshotInstalledScope(val rootHash: String, val installedLanes: List<String>)
+data class SyncSnapshotInstalledScope(
+    val rootHash: String,
+    val installedLanes: List<String>,
+    val source: SyncInstallSource? = null,
+)
+
+/** 本地安装身份不进入协议。被动接收只绑定认证设备；主动连接还需匹配原端点。 */
+@Serializable
+data class SyncInstallSource(val account: Int, val peer: String, val endpoint: String?, val paged: Boolean, val inbound: Boolean) {
+    /** 不能用其他连接的 retained、策略或回执接管未完成安装。 */
+    internal fun requirePeer(session: SyncSessionPeer) {
+        check(account == session.account && peer == session.negotiation.remoteDeviceId && paged == session.paged &&
+            (inbound || endpoint == session.options.endpointId)) {
+            "SNAPSHOT_JOB_CONFLICT: unfinished installation belongs to another account, peer, endpoint or format"
+        }
+    }
+
+    companion object {
+        /** 出站连接将协商身份固定到本地安装回执，不记录密钥和地址。 */
+        internal fun outbound(peer: SyncSessionPeer) = SyncInstallSource(
+            account = peer.account, peer = peer.negotiation.remoteDeviceId, endpoint = peer.options.endpointId,
+            paged = peer.paged, inbound = false,
+        )
+    }
+}
 
 /** Local-only install completion marker, committed with the binding's STAGING transition. */
 object SyncSnapshotInstallJournal {
+    /** 单包安装和两种格式的最终激活都在事务内重读授权与本机策略，不等待网络。 */
+    internal fun interface Admission {
+        suspend fun requireAllowed(bundle: SyncSnapshotBundleEntity, lanes: Set<String>)
+    }
+
+    /** Room 切换事务线程时一起传播来源，避免给旧单包、流式和分页安装器增加彼此的网络依赖。 */
+    private class Source(val value: SyncInstallSource, val admission: Admission?) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<Source>
+    }
+
+    /** 仅本次安装的 STARTED 与 READY 继承同一传输来源。 */
+    internal suspend fun <T> withSource(source: SyncInstallSource, admission: Admission?, action: suspend () -> T): T =
+        withContext(Source(source, admission)) { action() }
+
+    /** 本地直接安装没有网络会话；凡是会话内的发布事务都必须持有准入检查。 */
+    internal suspend fun requireAdmission(bundle: SyncSnapshotBundleEntity, lanes: Set<String>) {
+        val source = currentCoroutineContext()[Source] ?: return
+        checkNotNull(source.admission).requireAllowed(bundle, lanes)
+    }
+
+    /** 旧安装记录没有 source 字段，继续按原格式读取。 */
+    private suspend fun encodeScope(bundle: SyncSnapshotBundleEntity, lanes: Set<String>): String =
+        Json.encodeToString(SyncSnapshotInstalledScope(bundle.rootHash, lanes.sorted(), currentCoroutineContext()[Source]?.value))
+
     suspend fun readStarted(database: AndroidDatabase, space: String): SyncRecoveryCapsuleEntity? =
         database.syncGenesisDao().findRecoveryCapsule(space, "snapshot-install:$space")
             ?.takeIf { it.reason in setOf("SNAPSHOT_INSTALL_STARTED", "SNAPSHOT_BASELINE_READY") }
@@ -35,7 +87,7 @@ object SyncSnapshotInstallJournal {
             capsuleId = "snapshot-install:${bundle.syncSpaceId}", syncSpaceId = bundle.syncSpaceId,
             targetSnapshotBundleId = bundle.snapshotBundleId, coverageJson = Json.encodeToString(coverage),
             operationIdsJson = "[]", pendingOutboxIdsJson = "[]",
-            recoveryStateJson = Json.encodeToString(SyncSnapshotInstalledScope(bundle.rootHash, lanes.sorted())),
+            recoveryStateJson = encodeScope(bundle, lanes),
             reason = "SNAPSHOT_INSTALL_STARTED", createdAt = now,
         ))
     }
@@ -44,7 +96,7 @@ object SyncSnapshotInstallJournal {
         database.syncGenesisDao().upsertRecoveryCapsule(SyncRecoveryCapsuleEntity(
             capsuleId = "snapshot-install:${bundle.syncSpaceId}", syncSpaceId = bundle.syncSpaceId,
             targetSnapshotBundleId = bundle.snapshotBundleId, coverageJson = "{}", operationIdsJson = "[]",
-            pendingOutboxIdsJson = "[]", recoveryStateJson = Json.encodeToString(SyncSnapshotInstalledScope(bundle.rootHash, lanes.sorted())),
+            pendingOutboxIdsJson = "[]", recoveryStateJson = encodeScope(bundle, lanes),
             reason = "SNAPSHOT_INSTALL_READY", createdAt = now,
         ))
     }

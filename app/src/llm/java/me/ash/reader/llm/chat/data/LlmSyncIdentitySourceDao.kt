@@ -23,9 +23,32 @@ data class LlmSyncAnnotationRefIdentityRow(
     val citationRefId: String,
 )
 
-/** 只为 Genesis identity scan 暴露最小投影，避免 Backfill 依赖完整 Chat domain object。 */
+data class LlmSyncDeletedRelation(val entitySyncId: String, val generation: Long)
+
+/** 同步身份扫描和关系变更只获取标识及代次，不加载消息或正文内容。 */
 @Dao
 interface LlmSyncIdentitySourceDao {
+    /** Outbox 可按实体索引点查；在写事务内也能观察到同一批次先前分配的删除。 */
+    @Query("""SELECT MAX(entityGeneration) FROM sync_outbox
+        WHERE syncSpaceId=:space AND entityType=:type AND entitySyncId=:id AND mutationType='GLOBAL_DELETE'""")
+    suspend fun lastLocalDeletion(space: String, type: String, id: String): Long?
+
+    /**
+     * Chat 删除回执可能领先 Reader。按空间、类型、身份批量查索引，仅返回删除代次。
+     * operationJson 是本机规范编码的信封，嵌套 JSON 在字符串内转义；只匹配顶层完整的操作类型。
+     * 快照删除没有伪造的信封，沿用独立的删除回执命名空间。
+     */
+    @Query("""SELECT entitySyncId, MAX(entityGeneration) AS generation FROM llm_sync_apply_journal
+        WHERE syncSpaceId=:space AND entityType=:type AND entitySyncId IN (:ids)
+          AND (operationId LIKE 'snapshot-delete:%' OR instr(operationJson, '"operationType":"GLOBAL_DELETE"')>0)
+        GROUP BY entitySyncId""")
+    suspend fun journalDeletions(space: String, type: String, ids: List<String>): List<LlmSyncDeletedRelation>
+
+    /** 按原附件顺序计算删除集，避免仅为比较 ID 解码原文。 */
+    @Query("""SELECT article_id FROM llm_conversation_articles WHERE conversation_id=:conversation
+        ORDER BY position, created_at, article_id""")
+    suspend fun articleIds(conversation: String): List<String>
+
     @Query("SELECT id, article_id AS articleId FROM llm_conversations ORDER BY id")
     suspend fun conversations(): List<LlmSyncConversationIdentityRow>
 
