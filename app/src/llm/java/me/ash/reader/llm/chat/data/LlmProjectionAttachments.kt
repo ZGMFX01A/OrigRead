@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import me.ash.reader.infrastructure.sync.core.SyncApplyDeferredException
 import me.ash.reader.infrastructure.sync.core.SyncBlobAvailabilityState
 import me.ash.reader.infrastructure.sync.core.SyncBlobManifestWire
+import me.ash.reader.infrastructure.sync.core.SyncBlobReferenceWire
 import me.ash.reader.infrastructure.sync.core.SyncBlobStateService
 import me.ash.reader.infrastructure.sync.core.SyncFetchedBlob
 import me.ash.reader.infrastructure.sync.core.SyncLocalBlobStore
@@ -66,11 +67,10 @@ internal class LlmProjectionAttachments @Inject constructor(
         }
         state.registerManifest(manifest, SyncBlobAvailabilityState.READY, capture.now)
         state.markReadyVerified(manifest.hash, manifest.totalBytes, capture.now)
-        state.replaceOwnerReference(
-            syncSpaceId = owner.syncSpaceId, lane = "AI_HISTORY", ownerEntityType = owner.entityType,
-            ownerEntitySyncId = owner.syncId, ownerEntityGeneration = owner.generation,
-            referenceKind = ref.referenceKind, hash = manifest.hash, now = capture.now,
-        )
+        state.replaceOwnerReference(owner.syncSpaceId, SyncBlobReferenceWire(
+            "AI_HISTORY", owner.entityType, owner.syncId, owner.generation,
+            ref.referenceKind, manifest.hash,
+        ), capture.now)
     }
 
     /** 单包读取和校验原始文件，缺少字节或长度不符均中止捕获。 */
@@ -107,11 +107,10 @@ internal class LlmProjectionAttachments @Inject constructor(
             manifest,
             if (bytes == null) SyncBlobAvailabilityState.BLOB_MISSING else SyncBlobAvailabilityState.READY,
         )
-        state.replaceOwnerReference(
-            syncSpaceId = subject.syncSpaceId, lane = "AI_HISTORY", ownerEntityType = subject.entityType,
-            ownerEntitySyncId = subject.entitySyncId, ownerEntityGeneration = subject.entityGeneration,
-            referenceKind = ref.referenceKind, hash = manifest.hash,
-        )
+        state.replaceOwnerReference(subject.syncSpaceId, SyncBlobReferenceWire(
+            "AI_HISTORY", subject.entityType, subject.entitySyncId, subject.entityGeneration,
+            ref.referenceKind, manifest.hash,
+        ))
         if (bytes == null || bytes.size.toLong() != manifest.totalBytes) {
             state.markMissing(manifest.hash)
             if (metadataFirst(subject.entityType, ref.referenceKind)) return null

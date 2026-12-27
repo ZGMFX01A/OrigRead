@@ -76,11 +76,7 @@ class SyncLegacyReader @Inject constructor(
             blobState.registerManifest(manifest, SyncBlobAvailabilityState.BLOB_MISSING, scope.now)
         }
         for (reference in references) {
-            blobState.addReference(
-                syncSpaceId = scope.space, lane = lane, ownerEntityType = reference.ownerEntityType,
-                ownerEntitySyncId = reference.ownerEntitySyncId, ownerEntityGeneration = reference.ownerEntityGeneration,
-                referenceKind = reference.referenceKind, hash = reference.hash, now = scope.now,
-            )
+            blobState.addReference(scope.space, reference, scope.now)
         }
         return LegacySnapshotLane(shard)
     }
@@ -137,8 +133,8 @@ class SyncLegacyReader @Inject constructor(
         when (row.entityType) {
             SyncEntityType.ARTICLE.wireName -> {
                 blobState.removeOwnerReferences(
-                    syncSpaceId = scope.space, lane = SyncReplicationLane.ARTICLE_STATE.wireName,
-                    ownerEntityType = row.entityType, ownerEntitySyncId = row.entitySyncId, ownerEntityGeneration = row.entityGeneration,
+                    ReaderEntityKey(scope.space, row.entityType, row.entitySyncId, row.entityGeneration),
+                    SyncReplicationLane.ARTICLE_STATE.wireName,
                 )
                 database.openHelper.writableDatabase.execSQL(
                     "DELETE FROM article WHERE id=? AND accountId=?", arrayOf(mapping.localId, scope.account),

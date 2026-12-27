@@ -65,10 +65,11 @@ class SyncArticleBodyProjectionTest {
             whenever(store.readVerified(manifest.hash)).thenReturn("新正文".toByteArray())
             for (id in listOf("first", "second")) {
                 val mapping = SyncIdentityMappingEntity("space", "article", id, id, generation = 1L, createdAt = 1L, updatedAt = 1L)
-                whenever(aliases.componentMembers("space", "article", id, 1L)).thenReturn(setOf(id))
+                val key = ReaderEntityKey("space", "article", id, 1L)
+                whenever(aliases.componentMembers(key)).thenReturn(setOf(id))
                 whenever(blobs.listReferencesForOwner("space", "ARTICLE_STATE", "article", id, 1L)).thenReturn(listOf(owner(id)))
-                whenever(aliases.resolveMapping("space", "article", id, 1L)).thenReturn(mapping)
-                whenever(eviction.isEvicted("space", "article", id, 1L, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND))
+                whenever(aliases.resolveMapping(key)).thenReturn(mapping)
+                whenever(eviction.isEvicted(key, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND))
                     .thenReturn(false)
             }
             view.refresh()
@@ -263,8 +264,8 @@ class SyncArticleBodyProjectionTest {
         val cache = mock<ReaderContentCache>()
         val f = Fixture(cache)
         f.prepare()
-        whenever(f.aliases.resolveMapping("space", "article", "first", 1L)).thenReturn(null)
-        whenever(f.eviction.isEvicted("space", "article", "second", 1L, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND))
+        whenever(f.aliases.resolveMapping(ReaderEntityKey("space", "article", "first", 1L))).thenReturn(null)
+        whenever(f.eviction.isEvicted(ReaderEntityKey("space", "article", "second", 1L), SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND))
             .thenReturn(true)
         val io = f.io(f.resources())
         io.fetchArticle(f.manifest, false)
@@ -328,7 +329,7 @@ class SyncArticleBodyProjectionTest {
         val second = SyncBlobRetryCandidate(f.manifest, listOf(f.second), lastAccessedAt = 2)
         whenever(f.blobs.listReferencesForBlob("space", stale.hash)).thenReturn(first.references)
         whenever(f.blobs.listReferencesForBlob("space", f.manifest.hash)).thenReturn(second.references)
-        whenever(f.eviction.isEvicted("space", "article", "first", 1L, f.first.referenceKind)).thenReturn(true)
+        whenever(f.eviction.isEvicted(ReaderEntityKey("space", "article", "first", 1L), f.first.referenceKind)).thenReturn(true)
         whenever(f.state.listRetryableReferencedBlobs("space", 1)).thenReturn(listOf(first))
         whenever(f.state.listRetryableReferencedBlobs("space", 1, first)).thenReturn(listOf(second))
         val transfer = mock<SyncBlobTransferCoordinator>()
@@ -377,7 +378,7 @@ class SyncArticleBodyProjectionTest {
         val error = runCatching { applier.materializeSnapshotArticleFullContent(input) }.exceptionOrNull()
         assertRecoveredFailure(failure, error)
         verify(f.blobs, times(3)).requireArticleProjection("space", hash)
-        verify(f.blobs, never()).updateAvailability(any(), any(), anyOrNull(), anyOrNull(), any())
+        verify(f.blobs, never()).updateAvailability(any())
         verifyNoInteractions(cache)
     }
 
@@ -402,7 +403,7 @@ class SyncArticleBodyProjectionTest {
         verify(f.blobs).requireArticleProjection("space", hash)
         applier.materializeSnapshotArticleFullContent(input.copy(entitySyncId = "second", localArticleId = "second"))
         verify(f.blobs, never()).completeArticleProjection(any(), any())
-        verify(f.blobs, never()).updateAvailability(any(), any(), anyOrNull(), anyOrNull(), any())
+        verify(f.blobs, never()).updateAvailability(any())
     }
 
     /** 状态表自身写失败时必须保留首个投影错误，次生异常随原错误返回。 */

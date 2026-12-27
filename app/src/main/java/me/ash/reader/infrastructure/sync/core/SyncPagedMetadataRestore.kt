@@ -40,9 +40,7 @@ class SyncPagedMetadataRestore @Inject constructor(
         }
         for (record in store.records(filter.copy(kind = "BLOB_REFERENCE"))) {
             val ref = json.decodeFromString<SyncBlobReferenceWire>(record.value.toString())
-            projectionWrite { blobs.addReference(syncSpaceId = space, lane = ref.replicationLaneId, ownerEntityType = ref.ownerEntityType,
-                ownerEntitySyncId = ref.ownerEntitySyncId, ownerEntityGeneration = ref.ownerEntityGeneration,
-                referenceKind = ref.referenceKind, hash = ref.hash, now = options.now) }
+            projectionWrite { blobs.addReference(space, ref, options.now) }
         }
     }
 
@@ -57,8 +55,8 @@ class SyncPagedMetadataRestore @Inject constructor(
         for (record in store.records(SyncPagedSnapshotStore.RecordFilter(options.manifest.snapshotBundleId, options.lane, "ALIAS_EDGE"))) {
             val edge = json.decodeFromString<SyncAliasEdgePayloadV1>(record.value.toString())
             database.syncProjectionMutex.withLock {
-                aliases.recordSnapshotEdge(AndroidSyncAliasResolver.SnapshotEdge(options.manifest.syncSpaceId,
-                    edge, null, options.now, deferProjection = true))
+                val input = AndroidSyncAliasResolver.Edge(options.manifest.syncSpaceId, edge, now = options.now)
+                aliases.recordSnapshotEdge(input, deferProjection = true)
             }
             types.add(record.value.getValue("targetEntityType").jsonPrimitive.content)
         }
@@ -127,7 +125,7 @@ class SyncPagedMetadataRestore @Inject constructor(
         if (extension == null) {
             database.withTransaction {
                 database.syncInboxDao().upsertTombstone(SyncTombstoneEntity(space, type, id, generation, token, null, deletedAt))
-                deleteReader(Delete(space, type, id, generation))
+                deleteReader(ReaderEntityKey(space, type, id, generation))
             }
             return
         }
@@ -136,10 +134,8 @@ class SyncPagedMetadataRestore @Inject constructor(
         }
     }
 
-    private data class Delete(val space: String, val type: String, val id: String, val generation: Long)
-
     /** 删除前验证子实体已经清理，不能依赖 FK cascade 隐式丢掉未声明的当前代次。 */
-    private suspend fun deleteReader(options: Delete) {
+    private suspend fun deleteReader(options: ReaderEntityKey) {
         if (options.type !in setOf("article", "feed", "group")) return
         val binding = checkNotNull(database.syncRuntimeDao().findBindingBySpace(options.space))
         val mapping = database.syncIdentityMappingDao().findBySyncId(options.space, options.type, options.id) ?: return
@@ -155,8 +151,7 @@ class SyncPagedMetadataRestore @Inject constructor(
         }
         sql.execSQL("DELETE FROM \"${options.type}\" WHERE id=? AND accountId=?", arrayOf(mapping.localId, binding.localAccountId))
         if (options.type == "feed") cleanupFeed(mapping.localId)
-        if (options.type == "article") blobs.removeOwnerReferences(syncSpaceId = options.space, lane = "ARTICLE_STATE",
-            ownerEntityType = options.type, ownerEntitySyncId = options.id, ownerEntityGeneration = options.generation)
+        if (options.type == "article") blobs.removeOwnerReferences(options, "ARTICLE_STATE")
         if (mapping.generation < options.generation) database.syncIdentityMappingDao().update(mapping.copy(generation = options.generation))
     }
 

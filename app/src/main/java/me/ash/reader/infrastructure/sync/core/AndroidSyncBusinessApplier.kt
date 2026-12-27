@@ -133,17 +133,15 @@ class AndroidSyncBusinessApplier @Inject constructor(
             localBlobStore.putVerified(manifest.hash, bytes)
             return
         }
-        val reference = SyncBlobReferenceWire(owner.replicationLaneId, owner.ownerEntityType, owner.ownerEntitySyncId,
-            owner.ownerEntityGeneration, owner.referenceKind, owner.hash)
-        persistFetchedBlob(SyncFetchedBlob(owner.syncSpaceId, reference, manifest), bytes)
+        persistFetchedBlob(SyncFetchedBlob(owner.syncSpaceId, owner.toWire(), manifest), bytes)
     }
 
     /** 主动驱逐只作用于该拥有者的正文，不影响其他引用的共享字节。 */
     internal suspend fun shouldFetchBlob(space: String, owner: SyncBlobReferenceWire): Boolean {
         if (owner.ownerEntityType != SyncEntityType.ARTICLE.wireName ||
             owner.referenceKind != SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND) return true
-        return !localEviction.isEvicted(space, owner.ownerEntityType, owner.ownerEntitySyncId,
-            owner.ownerEntityGeneration, owner.referenceKind)
+        val key = ReaderEntityKey(space, owner.ownerEntityType, owner.ownerEntitySyncId, owner.ownerEntityGeneration)
+        return !localEviction.isEvicted(key, owner.referenceKind)
     }
 
     /** 每个扩展只构建自己负责的待发操作。 */
@@ -177,8 +175,8 @@ class AndroidSyncBusinessApplier @Inject constructor(
         when (operation.entityType) {
             SyncEntityType.ALIAS_EDGE.wireName -> {
                 require(operation.operationType == SyncMutationType.UPSERT.name) { "alias_edge only supports UPSERT" }
-                aliasResolver.applyEdge(operation.syncSpaceId, json.decodeFromString<SyncAliasEdgePayloadV1>(operation.payloadJson),
-                    operation.operationId)
+                val payload = json.decodeFromString<SyncAliasEdgePayloadV1>(operation.payloadJson)
+                aliasResolver.applyEdge(AndroidSyncAliasResolver.Edge(operation.syncSpaceId, payload, operation.operationId))
             }
             "group", "feed", "article" -> library(operation)
             in CONFIG_TYPES -> config.apply(operation)
@@ -273,11 +271,7 @@ class AndroidSyncBusinessApplier @Inject constructor(
         val bytes = localBlobStore.readVerified(hash)
         blobState.registerManifest(reference.manifest,
             if (bytes == null) SyncBlobAvailabilityState.BLOB_MISSING else SyncBlobAvailabilityState.READY)
-        blobState.replaceOwnerReference(
-            syncSpaceId = operation.syncSpaceId, lane = operation.replicationLaneId,
-            ownerEntityType = operation.entityType, ownerEntitySyncId = operation.entitySyncId,
-            ownerEntityGeneration = operation.entityGeneration, referenceKind = reference.referenceKind, hash = hash,
-        )
+        blobState.replaceOwnerReference(operation.syncSpaceId, operation.blobReference(reference))
         // 身份自身的胜者仍可保留引用；只有组件胜者可以写入共享业务行。
         val target = articleBodies.currentArticle(mapping, operation.entitySyncId, hash) ?: return
         if (bytes == null || bytes.size.toLong() != reference.manifest.totalBytes) {
@@ -304,8 +298,8 @@ class AndroidSyncBusinessApplier @Inject constructor(
 
     /** 单包由外层事务保护，分页由外层投影屏障保护；单篇无权确认共享内容已经全部投影。 */
     internal suspend fun materializeSnapshotArticleFullContent(input: ArticleAttachment) {
-        if (localEviction.isEvicted(input.syncSpaceId, SyncEntityType.ARTICLE.wireName, input.entitySyncId,
-                input.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)) return
+        val owner = ReaderEntityKey(input.syncSpaceId, SyncEntityType.ARTICLE.wireName, input.entitySyncId, input.generation)
+        if (localEviction.isEvicted(owner, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)) return
         try {
             val manifest = database.syncBlobDao().findManifest(input.hash)
                 ?: throw SnapshotCorruptedError("Snapshot article has no Blob manifest: ${input.hash}")

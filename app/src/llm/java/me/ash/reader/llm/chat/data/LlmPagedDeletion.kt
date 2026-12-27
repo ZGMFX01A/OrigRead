@@ -3,6 +3,7 @@ package me.ash.reader.llm.chat.data
 import androidx.room.withTransaction
 import javax.inject.Inject
 import me.ash.reader.infrastructure.db.AndroidDatabase
+import me.ash.reader.infrastructure.sync.core.ReaderEntityKey
 import me.ash.reader.infrastructure.sync.core.SyncBlobStateService
 import me.ash.reader.infrastructure.sync.core.SyncOperationCanonicalizer
 import me.ash.reader.infrastructure.sync.core.SyncOperationEntity
@@ -35,8 +36,8 @@ internal class LlmPagedDeletion @Inject constructor(
                 sourceOperationId = options.operation?.operationId, updatedAt = options.deletedAt,
             ))
             blobs.removeOwnerReferences(
-                syncSpaceId = subject.syncSpaceId, lane = "AI_HISTORY", ownerEntityType = subject.entityType,
-                ownerEntitySyncId = subject.entitySyncId, ownerEntityGeneration = subject.entityGeneration,
+                ReaderEntityKey(subject.syncSpaceId, subject.entityType, subject.entitySyncId, subject.entityGeneration),
+                "AI_HISTORY",
             )
         }
         if (mapping != null && mapping.generation <= subject.entityGeneration) {
@@ -70,7 +71,10 @@ internal class LlmPagedDeletion @Inject constructor(
     private suspend fun clean(receipt: String, space: String) {
         store.database.rawQuery("SELECT entity_type,entity_sync_id,generation FROM sync_snapshot_cleanup_owner WHERE receipt_id=?",
             arrayOf(receipt)).use { cursor ->
-            while (cursor.moveToNext()) blobs.removeOwnerReferences(space, "AI_HISTORY", cursor.getString(0), cursor.getString(1), cursor.getLong(2))
+            while (cursor.moveToNext()) {
+                val owner = ReaderEntityKey(space, cursor.getString(0), cursor.getString(1), cursor.getLong(2))
+                blobs.removeOwnerReferences(owner, "AI_HISTORY")
+            }
         }
     }
 }

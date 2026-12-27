@@ -95,7 +95,7 @@ class LegacyAliasCapture @Inject constructor(
         for (edge in facts.aliases) {
             val key = ReaderEntityKey(source.fields.space, edge.targetEntityType, edge.leftSyncId, edge.leftGeneration)
             if (key in visited || ReaderFieldPayload.provisionalFields(key.type).isEmpty()) continue
-            val ids = resolver.componentMembers(key.space, key.type, key.id, key.generation)
+            val ids = resolver.componentMembers(key)
             val component = ids.sorted().map { key.copy(id = it) }
             visited.addAll(component)
             val live = component.filter(source::live)

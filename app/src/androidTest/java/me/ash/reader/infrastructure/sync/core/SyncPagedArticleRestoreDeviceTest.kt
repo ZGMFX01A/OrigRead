@@ -34,15 +34,15 @@ class SyncPagedArticleRestoreDeviceTest {
         try {
             val restore = prepare(db)
             val aliases = AndroidSyncAliasResolver(db)
-            aliases.applyEdge(space, SyncAliasEdgePayloadV1("article", "a", INITIAL, "b", INITIAL))
-            aliases.applyEdge(space, SyncAliasEdgePayloadV1("feed", "feed", INITIAL, "shared", INITIAL))
+            aliases.applyEdge(AndroidSyncAliasResolver.Edge(space, SyncAliasEdgePayloadV1("article", "a", INITIAL, "b", INITIAL)))
+            aliases.applyEdge(AndroidSyncAliasResolver.Edge(space, SyncAliasEdgePayloadV1("feed", "feed", INITIAL, "shared", INITIAL)))
             val rows = listOf(article("a"), article("b", fields = Fields(parent = "shared")), article("c"), article("c", NEXT))
             db.withTransaction { restore.restore(target, rows) }
             val dao = db.syncIdentityMappingDao()
             val known = dao.findByType(space, "article").associateBy { it.syncId }
             assertEquals(setOf("a", "c"), known.keys)
             assertEquals(NEXT, known.getValue("c").generation)
-            assertEquals(known.getValue("a"), aliases.resolveMapping(space, "article", "b", INITIAL))
+            assertEquals(known.getValue("a"), aliases.resolveMapping(ReaderEntityKey(space, "article", "b", INITIAL)))
             assertEquals(SyncCanonicalIdentity.articleCandidateKey("feed-key", "https://example.org/a"), known.getValue("a").canonicalKey)
             db.withTransaction { restore.restore(target, listOf(article("b", NEXT))) }
             assertEquals(setOf("a", "b", "c"), dao.findByType(space, "article").map { it.syncId }.toSet())
@@ -165,7 +165,7 @@ class SyncPagedArticleRestoreDeviceTest {
         val store = SyncPagedSnapshotStore(context)
         try {
             val aliases = AndroidSyncAliasResolver(db)
-            aliases.applyEdge(space, SyncAliasEdgePayloadV1("article", "a", INITIAL, "b", INITIAL))
+            aliases.applyEdge(AndroidSyncAliasResolver.Edge(space, SyncAliasEdgePayloadV1("article", "a", INITIAL, "b", INITIAL)))
             val projection = SyncPagedAliasProjection(store, aliases, SyncSnapshotFieldIndex(store, SyncPagedFieldResolver(store)))
             val manifest = manifest()
             val project = projection.articles(manifest, db)
@@ -258,7 +258,7 @@ class SyncPagedArticleRestoreDeviceTest {
             requireRejectedAttachment(identities, old, root)
             db.snapshotInstallProgressDao().save(progress)
             db.withTransaction { restore.restore(target, listOf(article("alias"))) }
-            identities.aliases.applyEdge(space, SyncAliasEdgePayloadV1("article", "c", INITIAL, "alias", INITIAL))
+            identities.aliases.applyEdge(AndroidSyncAliasResolver.Edge(space, SyncAliasEdgePayloadV1("article", "c", INITIAL, "alias", INITIAL)))
             assertEquals("alias", identities.attachment(old, root)?.syncId)
         } finally {
             db.close()

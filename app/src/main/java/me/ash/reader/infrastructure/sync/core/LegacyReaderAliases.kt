@@ -37,17 +37,15 @@ internal class LegacyReaderAliases private constructor(
             val (scope, raw) = input
             val edges = decode(raw)
             for (edge in edges) {
-                resolver.recordSnapshotEdge(AndroidSyncAliasResolver.SnapshotEdge(
-                    space = scope.space, payload = edge, sourceOperationId = null,
-                    now = scope.now, deferProjection = true,
-                ))
+                val input = AndroidSyncAliasResolver.Edge(scope.space, edge, now = scope.now)
+                resolver.recordSnapshotEdge(input, deferProjection = true)
             }
             edges.map { it.targetEntityType }.distinct().forEach { resolver.rebuild(scope.space, it, scope.now) }
             val members = mutableMapOf<ReaderEntityKey, List<String>>()
             for (edge in database.syncAliasDao().listEdges(scope.space)) {
                 val key = ReaderEntityKey(scope.space, edge.entityType, edge.leftSyncId, edge.leftGeneration)
                 if (key in members) continue
-                val ids = resolver.componentMembers(key.space, key.type, key.id, key.generation).sorted()
+                val ids = resolver.componentMembers(key).sorted()
                 ids.forEach { members[key.copy(id = it)] = ids }
             }
             return LegacyReaderAliases(members, edges)

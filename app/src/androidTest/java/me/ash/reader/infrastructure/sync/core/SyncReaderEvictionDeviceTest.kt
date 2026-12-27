@@ -25,8 +25,10 @@ class SyncReaderEvictionDeviceTest {
             state.registerManifest(first, SyncBlobAvailabilityState.BLOB_FAILED, 1L)
             state.registerManifest(second, SyncBlobAvailabilityState.BLOB_MISSING, 2L)
             for (manifest in listOf(first, second)) {
-                state.addReference("one", "ARTICLE_STATE", "article", manifest.hash, 1L,
-                    SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash)
+                state.addReference("one", SyncBlobReferenceWire(
+                    "ARTICLE_STATE", "article", manifest.hash, 1L,
+                    SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash,
+                ))
             }
             val dao = db.syncBlobDao()
             dao.requireArticleProjection("one", first.hash)
@@ -90,7 +92,9 @@ class SyncReaderEvictionDeviceTest {
             state.registerManifest(manifest, SyncBlobAvailabilityState.BLOB_FAILED)
             for ((account, space) in listOf(1 to "one", 2 to "two")) {
                 db.syncRuntimeDao().upsertBinding(SyncLocalSpaceBindingEntity(account, space, "ACTIVE", createdAt = 1, updatedAt = 1))
-                state.addReference(space, "ARTICLE_STATE", "article", "id", 1L, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash)
+                state.addReference(space, SyncBlobReferenceWire(
+                    "ARTICLE_STATE", "article", "id", 1L, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash,
+                ))
             }
             state.markArticlesProjected("one", manifest, 2L)
             assertTrue(dao.listRetryableReferencedManifests("one", 1).isEmpty())

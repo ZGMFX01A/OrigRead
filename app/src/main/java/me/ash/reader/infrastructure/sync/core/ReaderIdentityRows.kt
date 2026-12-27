@@ -22,7 +22,7 @@ internal class ReaderIdentityRows(
             return null
         }
         if (deleted(entity)) return null
-        val mapping = aliases.resolveMapping(entity.space, entity.type, entity.id, entity.generation)
+        val mapping = aliases.resolveMapping(entity)
         if (mapping != null) return Target(account, mapping)
         val existing = direct(entity)
         if (existing != null && existing.generation > entity.generation) return null
@@ -36,7 +36,7 @@ internal class ReaderIdentityRows(
 
     /** 撤销只更新仍属于同一代次的业务行，过期字段不影响已复活实体。 */
     suspend fun restore(entity: ReaderEntityKey): Target? {
-        val mapping = aliases.resolveMapping(entity.space, entity.type, entity.id, entity.generation)
+        val mapping = aliases.resolveMapping(entity)
         if (mapping == null && direct(entity)?.let { it.generation > entity.generation } == true) return null
         if (deleted(entity)) return null
         if (mapping == null) throw SyncRebaseUnsafeException("REBASE_UNSAFE: missing ${entity.type} identity")
@@ -94,7 +94,7 @@ internal class ReaderIdentityRows(
     /** 旧协议只认零代直接映射；显式代次可由同代别名满足。 */
     private suspend fun parent(entity: ReaderEntityKey, ref: ReaderParent): SyncIdentityMappingEntity? {
         val mapping = if (ref.generation == null) direct(entity) else {
-            aliases.resolveMapping(entity.space, entity.type, entity.id, entity.generation) ?: direct(entity)
+            aliases.resolveMapping(entity) ?: direct(entity)
         }
         if (mapping == null || mapping.generation < entity.generation) return missing(entity)
         return mapping.takeIf { it.generation == entity.generation }

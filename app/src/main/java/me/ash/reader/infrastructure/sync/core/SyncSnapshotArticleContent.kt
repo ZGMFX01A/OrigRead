@@ -65,9 +65,10 @@ class SyncSnapshotArticleContent @Inject constructor(
                 val mapping = sourceDatabase.syncIdentityMappingDao().findByLocalId(options.space, "article", options.entity.localId)
                 if (mapping?.syncId != options.entity.value.entitySyncId || mapping.generation != options.entity.value.generation) return@withTransaction
                 state.registerManifest(reference.manifest, SyncBlobAvailabilityState.READY, options.now)
-                state.replaceOwnerReference(syncSpaceId = options.space, lane = "ARTICLE_STATE", ownerEntityType = "article",
-                    ownerEntitySyncId = mapping.syncId, ownerEntityGeneration = mapping.generation,
-                    referenceKind = reference.referenceKind, hash = reference.manifest.hash, now = options.now)
+                state.replaceOwnerReference(options.space, SyncBlobReferenceWire(
+                    "ARTICLE_STATE", "article", mapping.syncId, mapping.generation,
+                    reference.referenceKind, reference.manifest.hash,
+                ), options.now)
             }
         }
     }
@@ -98,9 +99,10 @@ class SyncSnapshotArticleContent @Inject constructor(
         val reference = SyncBlobPayloadCodec.articleFullContentReference(content)
         blobs.putUtf8Text(reference, content)
         state.registerManifest(reference.manifest, SyncBlobAvailabilityState.READY, options.now)
-        state.replaceOwnerReference(syncSpaceId = options.space, lane = "ARTICLE_STATE", ownerEntityType = "article",
-            ownerEntitySyncId = options.entity.value.entitySyncId, ownerEntityGeneration = options.entity.value.generation,
-            referenceKind = reference.referenceKind, hash = reference.manifest.hash, now = options.now)
+        state.replaceOwnerReference(options.space, SyncBlobReferenceWire(
+            "ARTICLE_STATE", "article", options.entity.value.entitySyncId, options.entity.value.generation,
+            reference.referenceKind, reference.manifest.hash,
+        ), options.now)
         return reference.manifest.hash
     }
 }

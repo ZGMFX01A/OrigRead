@@ -69,10 +69,10 @@ class SyncAliasProtocolTest {
 
             assertEquals(
                 "local-a",
-                resolver.resolveMapping("space", SyncEntityType.GROUP.wireName, "b", 0)?.localId,
+                resolver.resolveMapping(ReaderEntityKey("space", SyncEntityType.GROUP.wireName, "b", 0))?.localId,
             )
             assertNull(
-                resolver.resolveMapping("space", SyncEntityType.GROUP.wireName, "b", 1),
+                resolver.resolveMapping(ReaderEntityKey("space", SyncEntityType.GROUP.wireName, "b", 1)),
             )
         }
 }

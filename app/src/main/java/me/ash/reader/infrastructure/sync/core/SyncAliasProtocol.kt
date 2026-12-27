@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import androidx.room.Dao
+import androidx.room.Delete
 import androidx.room.Entity
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -73,6 +74,15 @@ data class SyncLocalEvictionEntity(
     val evictedAt: Long,
 )
 
+/** 驱逐记录按资源及同代实体清除，不要求调用者重读旧的驱逐时间。 */
+data class SyncLocalEvictionKey(
+    val syncSpaceId: String,
+    val entityType: String,
+    val entitySyncId: String,
+    val entityGeneration: Long,
+    val resourceKind: String,
+)
+
 @Dao
 interface SyncAliasDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -96,38 +106,11 @@ interface SyncAliasDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProjection(values: List<SyncEntityAliasEntity>)
 
-    @Query(
-        """
-        SELECT * FROM sync_entity_alias
-        WHERE syncSpaceId = :syncSpaceId AND entityType = :entityType
-          AND aliasSyncId = :syncId AND generation = :generation
-        LIMIT 1
-        """,
-    )
-    suspend fun findProjection(
-        syncSpaceId: String,
-        entityType: String,
-        syncId: String,
-        generation: Long,
-    ): SyncEntityAliasEntity?
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLocalEviction(value: SyncLocalEvictionEntity)
 
-    @Query(
-        """
-        DELETE FROM sync_local_eviction
-        WHERE syncSpaceId=:syncSpaceId AND entityType=:entityType AND entitySyncId=:entitySyncId
-          AND entityGeneration=:generation AND resourceKind=:resourceKind
-        """,
-    )
-    suspend fun clearLocalEviction(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
-        resourceKind: String,
-    ): Int
+    @Delete(entity = SyncLocalEvictionEntity::class)
+    suspend fun clearLocalEviction(key: SyncLocalEvictionKey): Int
 
     @Query(
         """
@@ -162,21 +145,24 @@ class AndroidSyncAliasResolver @Inject constructor(
     fun withFeedDeleteCleanup(cleanup: suspend (String) -> Unit): AndroidSyncAliasResolver =
         apply { onFeedDeleted = cleanup }
 
-    suspend fun applyEdge(
-        syncSpaceId: String,
-        payload: SyncAliasEdgePayloadV1,
-        sourceOperationId: String? = null,
-        now: Long = System.currentTimeMillis(),
-    ) {
-        recordSnapshotEdge(SnapshotEdge(syncSpaceId, payload, sourceOperationId, now))
-        reconcileDeleteWins(ReaderEntityKey(syncSpaceId, payload.targetEntityType, payload.leftSyncId, payload.leftGeneration), now)
+    /** 增量和快照共享同一条边的来源与时间，是否延迟建图由安装流程决定。 */
+    data class Edge(
+        val space: String,
+        val payload: SyncAliasEdgePayloadV1,
+        val sourceOperationId: String? = null,
+        val now: Long = System.currentTimeMillis(),
+    )
+
+    /** 增量必须先重建投影，再将既有墓碑传播到新连通的同代成员。 */
+    suspend fun applyEdge(edge: Edge) {
+        recordSnapshotEdge(edge)
+        val payload = edge.payload
+        reconcileDeleteWins(ReaderEntityKey(edge.space, payload.targetEntityType, payload.leftSyncId, payload.leftGeneration), edge.now)
     }
 
-    data class SnapshotEdge(val space: String, val payload: SyncAliasEdgePayloadV1, val sourceOperationId: String?, val now: Long, val deferProjection: Boolean = false)
-
     /** 快照先恢复身份图，再逆序删除业务行；建图阶段不能提前触发父实体删除。 */
-    suspend fun recordSnapshotEdge(options: SnapshotEdge) {
-        val (syncSpaceId, payload, sourceOperationId, now) = options
+    suspend fun recordSnapshotEdge(edge: Edge, deferProjection: Boolean = false) {
+        val (syncSpaceId, payload, sourceOperationId, now) = edge
         validate(payload)
         val (left, right) = normalizedEndpoints(payload)
         database.syncAliasDao().insertEdgeIgnore(
@@ -191,7 +177,7 @@ class AndroidSyncAliasResolver @Inject constructor(
                 createdAt = now,
             )
         )
-        if (!options.deferProjection) rebuild(syncSpaceId, payload.targetEntityType, now)
+        if (!deferProjection) rebuild(syncSpaceId, payload.targetEntityType, now)
     }
 
     suspend fun rebuild(syncSpaceId: String, entityType: String, now: Long = System.currentTimeMillis()) {
@@ -234,12 +220,9 @@ class AndroidSyncAliasResolver @Inject constructor(
         if (projection.isNotEmpty()) database.syncAliasDao().upsertProjection(projection)
     }
 
-    suspend fun componentMembers(
-        syncSpaceId: String,
-        entityType: String,
-        syncId: String,
-        generation: Long,
-    ): Set<String> {
+    /** 仅在同空间、同类型和同代次内展开；没有别名时返回自身。 */
+    internal suspend fun componentMembers(key: ReaderEntityKey): Set<String> {
+        val (syncSpaceId, entityType, syncId, generation) = key
         val sql = database.openHelper.writableDatabase
         return sql.query("""SELECT aliasSyncId FROM sync_entity_alias
             WHERE syncSpaceId=? AND entityType=? AND generation=? AND canonicalSyncId=(
@@ -249,16 +232,13 @@ class AndroidSyncAliasResolver @Inject constructor(
         }
     }
 
-    suspend fun resolveMapping(
-        syncSpaceId: String,
-        entityType: String,
-        syncId: String,
-        generation: Long,
-    ): SyncIdentityMappingEntity? {
+    /** 先取直接同代映射，缺失时按同步 ID 的稳定顺序选取同代别名。 */
+    internal suspend fun resolveMapping(key: ReaderEntityKey): SyncIdentityMappingEntity? {
+        val (syncSpaceId, entityType, syncId, generation) = key
         database.syncIdentityMappingDao().findBySyncId(syncSpaceId, entityType, syncId)
             ?.takeIf { it.generation == generation }
             ?.let { return it }
-        for (member in componentMembers(syncSpaceId, entityType, syncId, generation).sorted()) {
+        for (member in componentMembers(key).sorted()) {
             val mapping = database.syncIdentityMappingDao().findBySyncId(syncSpaceId, entityType, member)
             if (mapping?.generation == generation) return mapping
         }
@@ -267,10 +247,11 @@ class AndroidSyncAliasResolver @Inject constructor(
 
     /** 增量删除保留签名 Dot，物化与补到的别名边共用同一条组件删除路径。 */
     suspend fun applyGlobalDelete(operation: SyncOperationEntity, now: Long = System.currentTimeMillis()) {
-        val (space, type, id, generation) = ReaderEntityKey(operation)
+        val key = ReaderEntityKey(operation)
+        val (space, type, id, generation) = key
         val token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
         val deletion = SyncTombstoneEntity(space, type, id, generation, token, operation.operationId, now)
-        projectDelete(deletion, componentMembers(space, type, id, generation))
+        projectDelete(deletion, componentMembers(key))
     }
 
     fun payloadJson(payload: SyncAliasEdgePayloadV1): String =
@@ -291,8 +272,8 @@ class AndroidSyncAliasResolver @Inject constructor(
 
     /** 墓碑和别名边可以任意顺序到达，组件按与活库相同的同代证据优先级收敛。 */
     internal suspend fun reconcileDeleteWins(key: ReaderEntityKey, now: Long) {
-        val (space, type, id, generation) = key
-        val members = componentMembers(space, type, id, generation)
+        val (space, type, _, generation) = key
+        val members = componentMembers(key)
         val witness = members.mapNotNull { member ->
             database.syncInboxDao().findTombstone(space, type, member)?.takeIf { it.entityGeneration == generation }
         }.maxWithOrNull(tombstonePriority) ?: return
@@ -306,8 +287,8 @@ class AndroidSyncAliasResolver @Inject constructor(
         for (member in members) {
             database.syncInboxDao().upsertTombstone(witness.copy(entitySyncId = member))
             if (type == SyncEntityType.ARTICLE.wireName) {
-                blobState.removeOwnerReferences(syncSpaceId = space, lane = SyncReplicationLane.ARTICLE_STATE.wireName,
-                    ownerEntityType = type, ownerEntitySyncId = member, ownerEntityGeneration = generation)
+                val owner = ReaderEntityKey(space, type, member, generation)
+                blobState.removeOwnerReferences(owner, SyncReplicationLane.ARTICLE_STATE.wireName)
             }
             if (account == null) continue
             val mapping = database.syncIdentityMappingDao().findBySyncId(space, type, member) ?: continue
@@ -380,25 +361,23 @@ class AndroidSyncAliasResolver @Inject constructor(
 class SyncLocalEvictionService @Inject constructor(
     private val database: AndroidDatabase,
 ) {
-    suspend fun markEvicted(
-        syncSpaceId: String,
-        entityType: String,
-        entitySyncId: String,
-        generation: Long,
-        resourceKind: String,
-        now: Long = System.currentTimeMillis(),
-    ) {
+    /** 只登记本机主动清理的资源；不能把同一哈希的其他拥有者一并驱逐。 */
+    internal suspend fun markEvicted(owner: ReaderEntityKey, resourceKind: String, now: Long = System.currentTimeMillis()) {
         require(resourceKind.isNotBlank())
         database.syncAliasDao().upsertLocalEviction(
-            SyncLocalEvictionEntity(syncSpaceId, entityType, entitySyncId, generation, resourceKind, now)
+            SyncLocalEvictionEntity(owner.space, owner.type, owner.id, owner.generation, resourceKind, now)
         )
     }
 
-    suspend fun clearEvicted(syncSpaceId: String, entityType: String, entitySyncId: String, generation: Long, resourceKind: String) =
-        database.syncAliasDao().clearLocalEviction(syncSpaceId, entityType, entitySyncId, generation, resourceKind)
+    /** 正文重新发布后只清除当前代次的标记。 */
+    internal suspend fun clearEvicted(owner: ReaderEntityKey, resourceKind: String) =
+        database.syncAliasDao().clearLocalEviction(
+            SyncLocalEvictionKey(owner.space, owner.type, owner.id, owner.generation, resourceKind)
+        )
 
-    suspend fun isEvicted(syncSpaceId: String, entityType: String, entitySyncId: String, generation: Long, resourceKind: String): Boolean =
-        database.syncAliasDao().isLocallyEvicted(syncSpaceId, entityType, entitySyncId, generation, resourceKind)
+    /** 本地驱逐与同步删除相互独立，按拥有者及资源用途读取。 */
+    internal suspend fun isEvicted(owner: ReaderEntityKey, resourceKind: String): Boolean =
+        database.syncAliasDao().isLocallyEvicted(owner.space, owner.type, owner.id, owner.generation, resourceKind)
 }
 
 @Singleton
@@ -433,7 +412,7 @@ class SyncAliasMutationCapture @Inject constructor(
         return coordinator.withLocalMutation(accountId) { context ->
             if (context == null) return@withLocalMutation null
             database.withTransaction {
-                resolver.applyEdge(context.syncSpaceId, payload, sourceOperationId = null, now = now)
+                resolver.applyEdge(AndroidSyncAliasResolver.Edge(context.syncSpaceId, payload, now = now))
                 val entry = SyncOutboxAllocator.Entry(SyncReplicationLane.CORE_META, draft)
                 allocator.allocate(database.syncOutboxDao(), context, SyncOutboxAllocator.Batch(listOf(entry), now = now)).single()
             }

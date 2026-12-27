@@ -142,7 +142,7 @@ class LegacyAliasCaptureDeviceTest {
         db.syncProjectionMutex.withLock {
             db.withTransaction {
                 dao.update(mapping)
-                AndroidSyncAliasResolver(db).applyEdge(space, edge)
+                AndroidSyncAliasResolver(db).applyEdge(AndroidSyncAliasResolver.Edge(space, edge))
             }
         }
         assertEquals(null, dao.findBySyncId(space, "article", alias))

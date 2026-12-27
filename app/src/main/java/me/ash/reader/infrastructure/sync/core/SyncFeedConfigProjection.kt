@@ -25,7 +25,8 @@ class SyncFeedConfigProjection @Inject constructor(
         if (FEED_FIELDS[type] != input.field.field.fieldId) return null
         val parent = Json.parseToJsonElement(input.candidate.valueJson).jsonObject
         val generation = parent["feedGeneration"]?.takeUnless { it == kotlinx.serialization.json.JsonNull }?.jsonPrimitive?.long ?: return null
-        val ids = aliases.componentMembers(input.field.field.syncSpaceId, "feed", parent.getValue("feedSyncId").jsonPrimitive.content, generation)
+        val feedId = parent.getValue("feedSyncId").jsonPrimitive.content
+        val ids = aliases.componentMembers(ReaderEntityKey(input.field.field.syncSpaceId, "feed", feedId, generation))
         val enumType = SyncEntityType.entries.first { it.wireName == type }
         val result = mutableListOf(input.field)
         for (id in ids) {

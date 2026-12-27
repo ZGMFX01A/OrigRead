@@ -103,8 +103,7 @@ class LlmOutboxCommitDeviceTest {
         val hash = SyncBlobPayloadCodec.references(operation.payloadJson).single().manifest.hash
         assertEquals(2L, reader.syncBlobDao().countReferences(hash))
         SyncBlobStateService(reader).removeOwnerReferences(
-            syncSpaceId = SPACE, lane = row.replicationLaneId, ownerEntityType = row.entityType,
-            ownerEntitySyncId = row.entitySyncId, ownerEntityGeneration = row.entityGeneration,
+            ReaderEntityKey(SPACE, row.entityType, row.entitySyncId, row.entityGeneration), row.replicationLaneId,
         )
         assertEquals(1, builder.buildPending(SPACE))
         val retained = reader.syncBlobDao().listReferencesForBlob(SPACE, hash).single()

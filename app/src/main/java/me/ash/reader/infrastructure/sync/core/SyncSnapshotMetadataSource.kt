@@ -76,7 +76,7 @@ class SyncSnapshotMetadataSource @Inject constructor(
             val type = row.getValue("ownerEntityType").jsonPrimitive.content
             val id = row.getValue("ownerEntitySyncId").jsonPrimitive.content
             val generation = row.getValue("ownerEntityGeneration").jsonPrimitive.long
-            val members = aliases.componentMembers(options.context.cut.syncSpaceId, type, id, generation)
+            val members = aliases.componentMembers(ReaderEntityKey(options.context.cut.syncSpaceId, type, id, generation))
             // 单一身份的旧库可同时持有多份真实引用，最终胜者由 FIELD_VERSION 决定，不能只看 ENTITY 的首个 hash。
             if (members.size > 1 && type == "article" &&
                 row.getValue("referenceKind").jsonPrimitive.content == SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND) {

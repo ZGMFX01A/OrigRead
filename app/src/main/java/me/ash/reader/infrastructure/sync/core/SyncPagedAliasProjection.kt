@@ -39,7 +39,7 @@ class SyncPagedAliasProjection @Inject constructor(
         val type = value.getValue("entityType").jsonPrimitive.content
         val id = value.getValue("entitySyncId").jsonPrimitive.content
         val generation = value.getValue("generation").jsonPrimitive.long
-        val members = aliases.componentMembers(options.space, type, id, generation)
+        val members = aliases.componentMembers(ReaderEntityKey(options.space, type, id, generation))
         val filter = SyncPagedSnapshotStore.RecordFilter(options.bundle,
             SyncSnapshotRecordLane.entityLane(type), entityType = type, generation = generation)
         if (members.size == 1 && id in members) {
@@ -62,7 +62,7 @@ class SyncPagedAliasProjection @Inject constructor(
         val value = options.record.value
         val id = value.getValue("entitySyncId").jsonPrimitive.content
         val generation = value.getValue("generation").jsonPrimitive.long
-        val members = aliases.componentMembers(options.space, "article", id, generation)
+        val members = aliases.componentMembers(ReaderEntityKey(options.space, "article", id, generation))
         if (members.size != 1 || id !in members) return project(options)
         val filter = SyncPagedSnapshotStore.RecordFilter(options.bundle, SyncReplicationLane.ARTICLE_STATE.wireName,
             entityType = "article", generation = generation)

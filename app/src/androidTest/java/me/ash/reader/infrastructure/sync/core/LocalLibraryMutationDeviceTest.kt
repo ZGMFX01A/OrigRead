@@ -265,8 +265,9 @@ class LocalLibraryMutationDeviceTest {
         val manifest = SyncBlobPayloadCodec.articleFullContentReference("正文").manifest
         blobs.registerManifest(manifest)
         for (generation in listOf(0L, 1L)) {
-            blobs.addReference("space", "ARTICLE_STATE", "article", "B", generation,
-                SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash)
+            blobs.addReference("space", SyncBlobReferenceWire(
+                "ARTICLE_STATE", "article", "B", generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash,
+            ))
         }
     }
 
@@ -311,7 +312,7 @@ class LocalLibraryMutationDeviceTest {
 
     /** 使用实际别名组件构建逻辑投影。 */
     private suspend fun aliases(db: AndroidDatabase, type: String, left: String) {
-        AndroidSyncAliasResolver(db).recordSnapshotEdge(AndroidSyncAliasResolver.SnapshotEdge(
+        AndroidSyncAliasResolver(db).recordSnapshotEdge(AndroidSyncAliasResolver.Edge(
             space = "space", payload = SyncAliasEdgePayloadV1(type, left, 0L, "B", 0L), sourceOperationId = null, now = 1L,
         ))
     }

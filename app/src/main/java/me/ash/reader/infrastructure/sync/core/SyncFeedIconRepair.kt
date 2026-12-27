@@ -38,14 +38,9 @@ class SyncFeedIconRepair @Inject constructor(
     /** 字符串 "null" 是合法用户值；只有原签名明确承诺 JSON null 时才进行修复。 */
     private suspend fun repairCandidate(space: String, identity: Identity): Boolean {
         val operation = database.syncOperationDao().findById(identity.operationId) ?: return false
-        val payload = Json.parseToJsonElement(operation.payloadJson).jsonObject
-        val value = if (operation.operationType == "FIELD_SET") {
-            if (payload["field"]?.jsonPrimitive?.content != "icon") return false
-            payload["value"]
-        } else ((payload["fields"] as? JsonObject) ?: payload)["icon"]
-        if (value != JsonNull) return false
-        check(operation.syncSpaceId == space && operation.entityType == "feed" &&
-            operation.entitySyncId == identity.id && operation.entityGeneration == identity.generation &&
+        if (!clearsIcon(operation)) return false
+        val key = ReaderEntityKey(space, "feed", identity.id, identity.generation)
+        check(ReaderEntityKey(operation) == key &&
             SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence) == identity.token) {
             "SNAPSHOT_CORRUPTED: icon repair source identity mismatch"
         }
@@ -54,16 +49,25 @@ class SyncFeedIconRepair @Inject constructor(
         sql.execSQL("""UPDATE sync_field_candidate SET valueJson=? WHERE syncSpaceId=? AND entityType='feed'
             AND entitySyncId=? AND entityGeneration=? AND fieldId='icon' AND versionToken=?""",
             arrayOf(JsonNull.toString(), space, identity.id, identity.generation, identity.token))
-        val field = SyncFieldStateRows.Field(space, "feed", identity.id, "icon")
-        val current = fields.find(field) ?: return false
+        val current = fields.find(key.key("icon")) ?: return false
         if (current.versionToken != identity.token || current.entityGeneration != identity.generation || current.valueJson != MISENCODED_NULL) return false
         database.syncInboxDao().upsertFieldVersion(current.copy(valueJson = JsonNull.toString()))
         return true
     }
 
+    /** 旧日志既有单字段写入也有整条投影；缺少 icon 和显式清空的含义不同。 */
+    private fun clearsIcon(operation: SyncOperationEntity): Boolean {
+        val payload = Json.parseToJsonElement(operation.payloadJson).jsonObject
+        if (operation.operationType == "FIELD_SET") {
+            return payload["field"]?.jsonPrimitive?.content == "icon" && payload["value"] == JsonNull
+        }
+        return ((payload["fields"] as? JsonObject) ?: payload)["icon"] == JsonNull
+    }
+
     /** 同代次别名可能共用物理 Feed；只修复本空间当前账户中仍存活的真实拥有者。 */
     private suspend fun repairProjection(space: String, identity: Identity) {
-        val mapping = aliases.resolveMapping(space, "feed", identity.id, identity.generation) ?: return
+        val key = ReaderEntityKey(space, "feed", identity.id, identity.generation)
+        val mapping = aliases.resolveMapping(key) ?: return
         val tombstone = database.syncInboxDao().findTombstone(space, "feed", mapping.syncId)
         if (tombstone != null && tombstone.entityGeneration >= identity.generation) return
         val binding = checkNotNull(database.syncRuntimeDao().findBindingBySpace(space)) { "Missing icon repair Space binding" }
@@ -71,7 +75,7 @@ class SyncFeedIconRepair @Inject constructor(
         check(mapping.generation == identity.generation && feed.accountId == binding.localAccountId) {
             "SNAPSHOT_CORRUPTED: icon repair projection belongs to another generation or account"
         }
-        val members = aliases.componentMembers(space, "feed", identity.id, identity.generation).filter { id ->
+        val members = aliases.componentMembers(key).filter { id ->
             val deleted = database.syncInboxDao().findTombstone(space, "feed", id)
             deleted == null || deleted.entityGeneration < identity.generation
         }

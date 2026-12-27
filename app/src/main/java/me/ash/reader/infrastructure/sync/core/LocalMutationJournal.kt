@@ -126,8 +126,7 @@ class LocalMutationJournal @Inject constructor(
         for (member in members) {
             database.syncInboxDao().upsertTombstone(witness.copy(entitySyncId = member))
             if (row.entityType == "article") blobs.removeOwnerReferences(
-                syncSpaceId = row.syncSpaceId, lane = row.replicationLaneId, ownerEntityType = row.entityType,
-                ownerEntitySyncId = member, ownerEntityGeneration = row.entityGeneration,
+                ReaderEntityKey(row.syncSpaceId, row.entityType, member, row.entityGeneration), row.replicationLaneId,
             )
         }
     }

@@ -103,7 +103,7 @@ class LlmProjectionRecoveryDeviceTest {
         db.feedDao().insert(Feed(id = "feed", name = "来源", url = "https://example.org", groupId = "group", accountId = ACCOUNT))
         db.syncIdentityMappingDao().insert(mapping("feed", "feed", "feed"))
         val resolver = AndroidSyncAliasResolver(db)
-        resolver.applyEdge(SPACE, SyncAliasEdgePayloadV1("article", "a", FIRST, "b", FIRST))
+        resolver.applyEdge(AndroidSyncAliasResolver.Edge(SPACE, SyncAliasEdgePayloadV1("article", "a", FIRST, "b", FIRST)))
         val identities = SyncPagedEntityIdentity(db).apply { aliases = resolver }
         val restore = SyncPagedArticleRestore(db, identities)
         db.withTransaction { restore.restore(SyncPagedArticleRestore.Target(ACCOUNT, SPACE, NOW), articles) }

@@ -56,6 +56,7 @@ class ReaderCacheLifecycleTest {
             options = SyncSessionOptions(), localPolicy = emptyMap(),
         )
         val manifest = SyncBlobPayloadCodec.articleFullContentReference("正文").manifest
+        val key = ReaderEntityKey("space", "article", "sync", 1L)
         val owner = SyncBlobReferenceEntity("space", "ARTICLE_STATE", "article", "sync", 1L,
             SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, manifest.hash, 1L)
         val mutex = Mutex()
@@ -70,7 +71,7 @@ class ReaderCacheLifecycleTest {
                 val write = call.getArgument<suspend (SyncWritableActorContext?) -> Any?>(1)
                 mutex.withLock { write(null) }
             }
-            whenever(eviction.clearEvicted("space", "article", "sync", 1L, owner.referenceKind)).thenAnswer {
+            whenever(eviction.clearEvicted(key, owner.referenceKind)).thenAnswer {
                 check(mutex.isLocked)
                 evicted = false
                 1
@@ -89,8 +90,8 @@ class ReaderCacheLifecycleTest {
             val mapping = SyncIdentityMappingEntity("space", "article", "local", "sync", generation = 1L, createdAt = 1L, updatedAt = 1L)
             whenever(mappings.findByLocalId("space", "article", "local")).thenReturn(mapping)
             whenever(mappings.findBySyncId("space", "article", "sync")).thenReturn(mapping)
-            whenever(aliases.componentMembers("space", "article", "sync", 1L)).thenReturn(setOf("sync"))
-            whenever(aliases.resolveMapping("space", "article", "sync", 1L)).thenReturn(mapping)
+            whenever(aliases.componentMembers(key)).thenReturn(setOf("sync"))
+            whenever(aliases.resolveMapping(key)).thenReturn(mapping)
             whenever(projection.policies.read("space")).thenReturn(emptyMap())
             whenever(blobs.listReferencesForBlob("space", manifest.hash)).thenReturn(listOf(owner))
             whenever(blobs.listReferencesForOwner("space", "ARTICLE_STATE", "article", "sync", 1L)).thenReturn(listOf(owner))
@@ -105,7 +106,7 @@ class ReaderCacheLifecycleTest {
                 evicted = true
                 afterMark()
             }
-            whenever(eviction.isEvicted("space", "article", "sync", 1L, owner.referenceKind)).doSuspendableAnswer {
+            whenever(eviction.isEvicted(key, owner.referenceKind)).doSuspendableAnswer {
                 val observed = evicted
                 afterCheck()
                 observed
@@ -186,7 +187,7 @@ class ReaderCacheLifecycleTest {
         )
         assertEquals("正文", f.helper.readFullContent(f.article).getOrThrow())
         assertEquals("正文", f.cache.read("local", 1))
-        verify(f.blobs, never()).updateAvailability(any(), any(), anyOrNull(), anyOrNull(), any())
+        verify(f.blobs, never()).updateAvailability(any())
     }
 
     /** 未绑定账户无需身份、授权或 Outbox；重复删除仍返回文件系统的实际结果。 */
@@ -349,8 +350,8 @@ class ReaderCacheLifecycleTest {
     /** 同一代的别名可持有正文引用；切换账户不能越过原空间绑定。 */
     @Test fun aliasReferenceIsScopedToTheRequestAccount(): Unit = runBlocking {
         val f = fixture()
-        whenever(f.aliases.componentMembers("space", "article", "sync", 1L)).thenReturn(setOf("sync", "alias"))
-        whenever(f.eviction.isEvicted("space", "article", "alias", 1L, f.owner.referenceKind)).thenReturn(false)
+        whenever(f.aliases.componentMembers(f.key)).thenReturn(setOf("sync", "alias"))
+        whenever(f.eviction.isEvicted(f.key.copy(id = "alias"), f.owner.referenceKind)).thenReturn(false)
         whenever(f.blobs.listReferencesForOwner("space", "ARTICLE_STATE", "article", "sync", 1L)).thenReturn(emptyList())
         whenever(f.blobs.listReferencesForOwner("space", "ARTICLE_STATE", "article", "alias", 1L))
             .thenReturn(listOf(f.owner.copy(ownerEntitySyncId = "alias")))

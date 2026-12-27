@@ -30,8 +30,8 @@ class SyncArticleBodySelection @Inject constructor(
 
     /** 投影输入可能是过期的快照引用；仅返回仍由当前胜者拥有的本地主键。 */
     internal suspend fun currentArticle(owner: SyncBlobReferenceEntity): String? {
-        val mapping = aliases.resolveMapping(owner.syncSpaceId, owner.ownerEntityType, owner.ownerEntitySyncId,
-            owner.ownerEntityGeneration) ?: return null
+        val key = ReaderEntityKey(owner.syncSpaceId, owner.ownerEntityType, owner.ownerEntitySyncId, owner.ownerEntityGeneration)
+        val mapping = aliases.resolveMapping(key) ?: return null
         return currentArticle(mapping, owner.ownerEntitySyncId, owner.hash)
     }
 
@@ -44,7 +44,7 @@ class SyncArticleBodySelection @Inject constructor(
     /** 有寄存器时必须按真实胜者选中引用；旧版仅记录引用时只允许唯一内容。 */
     private suspend fun selected(mapping: SyncIdentityMappingEntity, referenced: String? = null): String? {
         if (!allowed(mapping, mapping.syncId)) return null
-        val members = aliases.componentMembers(mapping.syncSpaceId, mapping.entityType, mapping.syncId, mapping.generation)
+        val members = aliases.componentMembers(mapping.localKey())
         val value = winner(mapping, members)?.let { if (it.entityGeneration == mapping.generation) it.valueJson else JsonNull.toString() }
         // 逐哈希投影已从真实引用表读取本条记录，独立身份有胜者时不再重复查询拥有者列表。
         if (referenced != null && members.size == 1 && value != null) {
@@ -77,12 +77,13 @@ class SyncArticleBodySelection @Inject constructor(
             return !database.syncAliasDao().isLocallyEvicted(mapping.syncSpaceId, mapping.entityType, id,
                 mapping.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
         }
-        return !eviction.isEvicted(mapping.syncSpaceId, mapping.entityType, id, mapping.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
+        val key = ReaderEntityKey(mapping.syncSpaceId, mapping.entityType, id, mapping.generation)
+        return !eviction.isEvicted(key, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
     }
 
     /** 同哈希重新抓取只补齐真实胜者的引用；不得把 B 的正文挪到物理行 A 并覆盖 A 的旧引用。 */
     internal suspend fun publishedOwner(mapping: SyncIdentityMappingEntity, hash: String): ReaderEntityKey? {
-        val members = aliases.componentMembers(mapping.syncSpaceId, mapping.entityType, mapping.syncId, mapping.generation)
+        val members = aliases.componentMembers(mapping.localKey())
         val selected = winner(mapping, members) ?: return null
         if (selected.entityGeneration != mapping.generation) return null
         if (Json.parseToJsonElement(selected.valueJson) != kotlinx.serialization.json.JsonPrimitive(hash)) return null

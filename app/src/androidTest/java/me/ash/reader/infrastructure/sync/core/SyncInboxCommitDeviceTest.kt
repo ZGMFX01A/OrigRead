@@ -48,7 +48,7 @@ class SyncInboxCommitDeviceTest {
         for (order in listOf("old-first", "real-first")) {
             val a = "$order-a"
             val b = "$order-b"
-            aliases.applyEdge(space, SyncAliasEdgePayloadV1("group", a, 0L, b, 0L))
+            aliases.applyEdge(AndroidSyncAliasResolver.Edge(space, SyncAliasEdgePayloadV1("group", a, 0L, b, 0L)))
             val members = if (order == "old-first") listOf(a, b) else listOf(b, a)
             for (id in members) {
                 val version = if (id == a) "TOMBSTONE|old" else token

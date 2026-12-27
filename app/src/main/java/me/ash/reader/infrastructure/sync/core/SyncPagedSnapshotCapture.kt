@@ -36,7 +36,8 @@ class SyncPagedSnapshotCapture @Inject constructor(
             for (config in configs) appendSingle(input.copy(entity = config))
             return
         }
-        val members = aliases.componentMembers(input.context.cut.syncSpaceId, entity.entityType, entity.entitySyncId, entity.generation)
+        val key = ReaderEntityKey(input.context.cut.syncSpaceId, entity.entityType, entity.entitySyncId, entity.generation)
+        val members = aliases.componentMembers(key)
         val states = ReaderFieldPayload.provisionalFields(entity.entityType)
         if (members.size > 1 && states.isNotEmpty()) {
             appendAliases(input, members)

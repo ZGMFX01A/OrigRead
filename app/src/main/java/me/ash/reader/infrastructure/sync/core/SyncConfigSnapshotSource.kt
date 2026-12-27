@@ -128,8 +128,8 @@ class SyncConfigSnapshotSource @Inject constructor(
     /** 只有当前账户的存活父组件且物理配置缺席，才输出归一的缺席业务值。 */
     private suspend fun appendAbsence(input: Absence) {
         val (options, row, parent, activeIds, feedIds) = input
-        val feed = aliases.resolveMapping(options.space, "feed", parent.getValue("feedSyncId").jsonPrimitive.content,
-            parent.getValue("feedGeneration").jsonPrimitive.long) ?: return
+        val feed = aliases.resolveMapping(ReaderEntityKey(options.space, "feed", parent.getValue("feedSyncId").jsonPrimitive.content,
+            parent.getValue("feedGeneration").jsonPrimitive.long)) ?: return
         if (feed.localId !in feedIds || feed.localId in activeIds) return
         val fields = buildJsonObject {
             put(row.getValue("fieldId").jsonPrimitive.content, buildJsonObject {

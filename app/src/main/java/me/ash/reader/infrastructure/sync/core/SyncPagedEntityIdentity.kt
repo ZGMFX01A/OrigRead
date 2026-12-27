@@ -38,7 +38,7 @@ class SyncPagedEntityIdentity @Inject constructor(private val database: AndroidD
         val id = options.value.getValue("entitySyncId").jsonPrimitive.content
         val generation = options.value.getValue("generation").jsonPrimitive.long
         val existing = database.syncIdentityMappingDao().findBySyncId(options.space, type, id)
-            ?: aliases.resolveMapping(options.space, type, id, generation)
+            ?: aliases.resolveMapping(ReaderEntityKey(options.space, type, id, generation))
         if (existing != null && existing.syncId != id) return existing
         val mapping = direct(options, existing)
         if (existing == null) database.syncIdentityMappingDao().insert(mapping) else database.syncIdentityMappingDao().update(mapping)
@@ -66,7 +66,7 @@ class SyncPagedEntityIdentity @Inject constructor(private val database: AndroidD
 
     /** 优先保留同代别名的投影。没有同代映射时，只有本次实际提交的更高代可使旧附件失效。 */
     internal suspend fun attachment(key: ReaderEntityKey, root: ArticleRoot?): SyncIdentityMappingEntity? {
-        aliases.resolveMapping(key.space, key.type, key.id, key.generation)?.let { return it }
+        aliases.resolveMapping(key)?.let { return it }
         val latest = database.syncIdentityMappingDao().findBySyncId(key.space, key.type, key.id)
         check(root != null && latest != null && latest.generation > key.generation && committed(root, key, latest)) {
             "REBASE_UNSAFE: article attachment identity or generation changed"
@@ -98,7 +98,7 @@ class SyncPagedEntityIdentity @Inject constructor(private val database: AndroidD
     suspend fun parent(options: Parent): SyncIdentityMappingEntity {
         val id = options.fields.getValue("${options.type}SyncId").jsonPrimitive.content
         val generation = options.fields.getValue("${options.type}Generation").jsonPrimitive.long
-        val mapping = aliases.resolveMapping(options.space, options.type, id, generation)
+        val mapping = aliases.resolveMapping(ReaderEntityKey(options.space, options.type, id, generation))
             ?: throw SnapshotDependencyMissingError("Snapshot parent is missing: ${options.type}/$id")
         check(mapping.generation == generation) { "SNAPSHOT_CORRUPTED: Snapshot parent generation mismatch" }
         return mapping

@@ -46,12 +46,15 @@ class SyncBlobTransferCoordinatorTest {
                 Unit
             }.whenever(dao).upsertManifest(any())
             doAnswer { call ->
+                val change = call.getArgument<SyncBlobAvailabilityUpdate>(0)
                 stored = checkNotNull(stored).copy(
-                    availabilityState = call.getArgument(1),
-                    persistedAt = call.getArgument(3),
+                    availabilityState = change.availabilityState,
+                    failureReason = change.failureReason,
+                    persistedAt = change.persistedAt,
+                    lastAccessedAt = change.lastAccessedAt,
                 )
                 1
-            }.whenever(dao).updateAvailability(any(), any(), anyOrNull(), anyOrNull(), any())
+            }.whenever(dao).updateAvailability(any())
             whenever(dao.listReferencesForBlob("space", hash)).thenAnswer { references.toList() }
             whenever(dao.countReferences(hash)).thenAnswer { references.size.toLong() }
             whenever(session.pushBlob(any())).thenAnswer { call ->

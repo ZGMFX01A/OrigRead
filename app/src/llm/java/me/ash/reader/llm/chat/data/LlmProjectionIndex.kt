@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.core.AndroidSyncAliasResolver
+import me.ash.reader.infrastructure.sync.core.ReaderEntityKey
 import me.ash.reader.infrastructure.sync.core.SyncApplyDeferredException
 import me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext
 import me.ash.reader.infrastructure.sync.core.SyncGenesisProjectionEntity
@@ -240,7 +241,7 @@ internal class LlmProjectionArticles @Inject constructor(
     suspend fun localId(space: String, id: String, page: SyncPagedProjectionEntity?): String? {
         val generation = page?.let { articleGeneration(it.bundleId, id) }
         val mapping = if (generation == null) historical(space, id)
-            else aliases.resolveMapping(space, SyncEntityType.ARTICLE.wireName, id, generation)
+            else aliases.resolveMapping(ReaderEntityKey(space, SyncEntityType.ARTICLE.wireName, id, generation))
         if (mapping == null) return null
         return mapping.localId.takeIf { belongsToSpace(mapping, id) }
     }
@@ -260,7 +261,7 @@ internal class LlmProjectionArticles @Inject constructor(
         database.syncIdentityMappingDao().findBySyncId(space, type, id)?.let { return it }
         val generation = database.syncInboxDao().aliasMembers(space, type, listOf(id))
             .map { it.generation }.distinct().singleOrNull() ?: return null
-        return aliases.resolveMapping(space, type, id, generation)
+        return aliases.resolveMapping(ReaderEntityKey(space, type, id, generation))
     }
 
     /** 已清理原文的历史附件允许保留直接身份；借用别名行时必须验证真实文章所属账户。 */

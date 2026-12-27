@@ -137,10 +137,7 @@ class ReaderOperationBuilder @Inject constructor(
             entityGeneration = op.entityGeneration, sourceOperationId = op.operationId, updatedAt = op.createdWallClock,
             versionToken = SyncVersionToken.operation(op.actorIncarnationId, op.replicationLaneId, op.sequence),
         ))
-        blobs.removeOwnerReferences(
-            syncSpaceId = op.syncSpaceId, lane = op.replicationLaneId, ownerEntityType = op.entityType,
-            ownerEntitySyncId = op.entitySyncId, ownerEntityGeneration = op.entityGeneration,
-        )
+        blobs.removeOwnerReferences(ReaderEntityKey(op), op.replicationLaneId)
     }
 
     /** Chat 草稿可能早于远端删除、日志却晚于删除。写事务内按代次判定业务归属，历史字节仍由操作保留。 */
@@ -149,11 +146,7 @@ class ReaderOperationBuilder @Inject constructor(
         val live = deletion == null || op.entityGeneration > deletion.entityGeneration
         for (ref in references) {
             blobs.registerManifest(ref.manifest, SyncBlobAvailabilityState.READY, op.createdAt)
-            if (live) blobs.replaceOwnerReference(
-                syncSpaceId = op.syncSpaceId, lane = op.replicationLaneId, ownerEntityType = op.entityType,
-                ownerEntitySyncId = op.entitySyncId, ownerEntityGeneration = op.entityGeneration,
-                referenceKind = ref.referenceKind, hash = ref.manifest.hash, now = op.createdAt,
-            )
+            if (live) blobs.replaceOwnerReference(op.syncSpaceId, op.blobReference(ref), op.createdAt)
             retain(op, ref)
         }
     }
@@ -169,11 +162,10 @@ class ReaderOperationBuilder @Inject constructor(
 
     /** 旧正文必须保留到原始日志越过稳定回收前缀。 */
     private suspend fun retain(op: SyncOperationEntity, ref: SyncPayloadBlobRefWire) {
-        blobs.addReference(
-            syncSpaceId = op.syncSpaceId, lane = op.replicationLaneId, ownerEntityType = "__operation__",
-            ownerEntitySyncId = op.operationId, ownerEntityGeneration = 0,
-            referenceKind = "payload:${ref.referenceKind}", hash = ref.manifest.hash, now = op.createdAt,
-        )
+        blobs.addReference(op.syncSpaceId, SyncBlobReferenceWire(
+            op.replicationLaneId, "__operation__", op.operationId, 0,
+            "payload:${ref.referenceKind}", ref.manifest.hash,
+        ), op.createdAt)
     }
 
     /** 由已冻结草稿构造协议 v1 签名材料；本地构建时间不影响重放时的签名摘要。 */

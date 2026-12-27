@@ -55,14 +55,14 @@ class LocalArticleBodyMutations @Inject constructor(
         val hash = reference.manifest.hash
         blobState.registerManifest(reference.manifest, SyncBlobAvailabilityState.READY)
         blobState.markReadyVerified(hash, reference.manifest.totalBytes)
-        blobState.replaceOwnerReference(syncSpaceId = owner.space, lane = SyncReplicationLane.ARTICLE_STATE.wireName,
-            ownerEntityType = owner.type, ownerEntitySyncId = owner.id, ownerEntityGeneration = owner.generation,
-            referenceKind = reference.referenceKind, hash = hash)
+        blobState.replaceOwnerReference(owner.space, SyncBlobReferenceWire(
+            SyncReplicationLane.ARTICLE_STATE.wireName, owner.type, owner.id, owner.generation,
+            reference.referenceKind, hash,
+        ))
     }
 
     /** 仅已发布正文对应的代次可解除本机驱逐。 */
     private suspend fun clear(owner: SyncIdentityMappingEntity) {
-        eviction.clearEvicted(owner.syncSpaceId, owner.entityType, owner.syncId,
-            owner.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
+        eviction.clearEvicted(owner.localKey(), SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
     }
 }

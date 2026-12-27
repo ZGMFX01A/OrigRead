@@ -60,7 +60,8 @@ class SyncPagedFeedConfig @Inject constructor(
         val fields = value.getValue("fields").jsonObject
         val parent = fields.getValue(field).jsonObject
         val generation = parent.getValue("feedGeneration").jsonPrimitive.long
-        val members = aliases.componentMembers(input.space, "feed", parent.getValue("feedSyncId").jsonPrimitive.content, generation)
+        val feedId = parent.getValue("feedSyncId").jsonPrimitive.content
+        val members = aliases.componentMembers(ReaderEntityKey(input.space, "feed", feedId, generation))
         val enumType = SyncEntityType.entries.first { it.wireName == type }
         val filters = mutableListOf<SyncPagedSnapshotStore.RecordFilter>()
         for (member in members) {

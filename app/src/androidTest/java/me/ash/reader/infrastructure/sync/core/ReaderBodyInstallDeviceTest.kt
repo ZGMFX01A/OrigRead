@@ -281,7 +281,7 @@ class ReaderBodyInstallDeviceTest {
             db.withTransaction {
                 val sql = db.openHelper.writableDatabase
                 sql.execSQL("SAVEPOINT alias_replay")
-                AndroidSyncAliasResolver(db).applyEdge(space, edge)
+                AndroidSyncAliasResolver(db).applyEdge(AndroidSyncAliasResolver.Edge(space, edge))
                 graph.applier().apply(earlier.copy(entitySyncId = alias))
                 for ((id, expected) in listOf(mapping.syncId to current, alias to original)) {
                     val refs = db.syncBlobDao().listReferencesForOwner(space, "ARTICLE_STATE", "article", id, mapping.generation)
@@ -302,9 +302,10 @@ class ReaderBodyInstallDeviceTest {
 
     /** 历史库可能同时保有两个引用；按原查询顺序使 ENTITY 指向 A，完整候选仍由操作 B 获胜。 */
     private suspend fun historicalSnapshot(mapping: SyncIdentityMappingEntity): SyncPagedSnapshotManifest {
-        graph.blobs().addReference(syncSpaceId = mapping.syncSpaceId, lane = "ARTICLE_STATE", ownerEntityType = "article",
-            ownerEntitySyncId = mapping.syncId, ownerEntityGeneration = mapping.generation,
-            referenceKind = SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, hash = hash(original))
+        graph.blobs().addReference(mapping.syncSpaceId, SyncBlobReferenceWire(
+            "ARTICLE_STATE", "article", mapping.syncId, mapping.generation,
+            SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, hash(original),
+        ))
         val cut = app.syncManager.activateGenesis()
         val manifest = graph.export().manifest(SyncPagedSnapshotExport.Scope(cut.snapshotBundleId))
         val source = graph.pages().records(SyncPagedSnapshotStore.RecordFilter(cut.snapshotBundleId, "ARTICLE_STATE",

@@ -59,7 +59,7 @@ class SyncRetainedFieldMerge @Inject constructor(
     /** 旧值捕获与最终投影必须基于同一组存活身份，只查一次别名图。 */
     internal suspend fun component(entity: ReaderEntityKey, changed: Set<String>): List<ReaderEntityKey> {
         if (entity.type !in LIBRARY_TYPES || SYNC_ARTICLE_FULL_CONTENT_FIELD in changed) return listOf(entity)
-        val members = aliases.componentMembers(entity.space, entity.type, entity.id, entity.generation)
+        val members = aliases.componentMembers(entity)
         return members.map { entity.copy(id = it) }.filter { it == entity || live(it) }
     }
 
