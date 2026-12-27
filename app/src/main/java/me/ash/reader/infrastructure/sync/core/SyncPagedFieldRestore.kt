@@ -25,24 +25,20 @@ class SyncPagedFieldRestore @Inject constructor(
         batches.applyFields(phase, index.entries(filter)) { entries -> restoreBatch(options, entries) }
     }
 
-    /** 两张表分别复用 Room 插入语句；任一写入失败都与本批游标一起回滚。 */
-    private suspend fun restoreBatch(options: Options, entries: List<SyncSnapshotFieldIndex.Entry>) {
+    /** 在当前 Reader 事务内解析原操作；跨批的胜者不能换成本批最后一条候选。 */
+    private fun restoreBatch(options: Options, entries: List<SyncSnapshotFieldIndex.Entry>) {
         val sources = operationSources(options.space, entries)
-        val candidates = ArrayList<SyncFieldCandidateEntity>(entries.size)
+        val candidates = ArrayList<SyncFieldVersionEntity>(entries.size)
         val winners = ArrayList<SyncFieldVersionEntity>(entries.size)
         for (entry in entries) {
             SyncSnapshotCancellation.checkpoint()
             val candidate = version(options, entry.record, sources)
-            candidates.add(SyncFieldCandidateEntity(candidate))
+            candidates.add(candidate)
             entry.winner?.let { winner ->
                 winners.add(if (winner === entry.record) candidate else version(options, winner, sources))
             }
         }
-        val inbox = database.syncInboxDao()
-        inbox.upsertFieldCandidates(candidates)
-        SyncSnapshotCancellation.checkpoint()
-        if (winners.isNotEmpty()) inbox.upsertFieldVersionRows(winners)
-        SyncSnapshotCancellation.checkpoint()
+        batches.saveRegisters(candidates, winners)
     }
 
     /** 胜者可能来自上一批，按其自身 token 在本批事务中重新定位来源；Genesis 不查日志。 */

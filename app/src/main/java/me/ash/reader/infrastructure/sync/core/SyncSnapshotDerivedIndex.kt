@@ -2,12 +2,13 @@ package me.ash.reader.infrastructure.sync.core
 
 import android.database.sqlite.SQLiteDatabase
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 /** P3 字段/关系轻索引与原记录一起提交，读取器不再解析完整 record_json。 */
 internal class SyncSnapshotDerivedIndex(private val database: SQLiteDatabase) {
     private val fieldReader = SyncSnapshotDerivedFieldReader(database)
-    data class Copy(val source: String, val target: String, val lane: String, val key: String)
+    data class Copy(val source: String, val target: String, val lane: String)
 
     /** 当前事务同时持有原记录、来源链接、派生事实及批次断点。 */
     fun write(prepared: SyncSnapshotDerivedFacts.Prepared) {
@@ -17,10 +18,14 @@ internal class SyncSnapshotDerivedIndex(private val database: SQLiteDatabase) {
     }
 
     /** SQL 复制已验证承诺和关系，不按候选反复解码字段值。 */
-    fun copy(input: Copy) {
-        for (table in SNAPSHOT_DERIVED_TABLES) database.execSQL("INSERT OR REPLACE INTO $table SELECT ?,${copyColumns(table)} " +
-            "FROM $table WHERE snapshot_bundle_id=? AND replication_lane_id=? AND record_key=?",
-            arrayOf(input.target, input.source, input.lane, input.key))
+    fun copy(input: Copy, keys: List<String>) {
+        val slots = keys.joinToString(",") { "?" }
+        val args = arrayOf(input.target, input.source, input.lane, *keys.toTypedArray())
+        for (table in SNAPSHOT_DERIVED_TABLES) {
+            SyncSnapshotCancellation.checkpoint()
+            database.execSQL("INSERT OR REPLACE INTO $table SELECT ?,${copyColumns(table)} " +
+                "FROM $table WHERE snapshot_bundle_id=? AND replication_lane_id=? AND record_key IN ($slots)", args)
+        }
     }
 
     /** 第一遍仅输入因果 metadata、值摘要和布尔偏好，胜者由原业务键精确定位。 */
@@ -29,25 +34,39 @@ internal class SyncSnapshotDerivedIndex(private val database: SQLiteDatabase) {
     /** 全图校验只读身份、代次、共享上下文与父引用，正文不进入此路径。 */
     fun entities(filter: SyncPagedSnapshotStore.RecordFilter): Sequence<SyncSnapshotEntityMetadata> = sequence {
         val keys = SyncPagedSnapshotRecordKeys.read(SyncPagedSnapshotRecordKeys.Read(database, filter.copy(kind = "ENTITY")))
-        for (key in keys) {
-            val args = arrayOf(filter.bundleId, key.lane, key.key)
-            val context = database.rawQuery("SELECT context_json FROM sync_snapshot_entity_index " +
-                "WHERE snapshot_bundle_id=? AND replication_lane_id=? AND record_key=?", args).use {
-                check(it.moveToFirst()) { "SNAPSHOT_CORRUPTED: entity relationship index is missing" }
-                Json.parseToJsonElement(it.getString(0)).jsonObject
-            }
-            val parents = readParents(args)
-            yield(SyncSnapshotEntityMetadata(filter.bundleId, key.lane, key.key, key.type, key.id, key.generation, context, parents))
-        }
+        for (batch in keys.chunked(SyncPagedSnapshotRecordKeys.INDEX_ROWS)) yieldAll(readEntities(filter.bundleId, batch))
     }
 
-    /** 父关系只有协议要求的身份和代次，读取完成后才交给全图验证。 */
-    private fun readParents(args: Array<String>): List<SyncPagedEntityDependencies.Parent> =
-        database.rawQuery("SELECT parent_type,parent_id,parent_generation FROM sync_snapshot_entity_edge " +
-            "WHERE snapshot_bundle_id=? AND replication_lane_id=? AND record_key=? ORDER BY ordinal", args).use {
-            buildList { while (it.moveToNext()) add(SyncPagedEntityDependencies.Parent(it.getString(0), it.getString(1),
-                if (it.isNull(2)) null else it.getLong(2))) }
+    /** 按原顺序一次取回轻量上下文与父边。左连接保留无父项的实体，并显式识别缺失的派生行。 */
+    private fun readEntities(bundle: String, keys: List<SyncPagedSnapshotRecordKeys.Key>): List<SyncSnapshotEntityMetadata> {
+        val values = keys.indices.joinToString(",") { "($it,?,?)" }
+        val args = buildList {
+            for (key in keys) { add(key.lane); add(key.key) }
+            add(bundle)
         }
+        val sql = """WITH requested(pos,lane,k) AS (VALUES $values)
+            SELECT r.pos,i.context_json,e.parent_type,e.parent_id,e.parent_generation
+            FROM requested r LEFT JOIN sync_snapshot_entity_index i
+              ON i.snapshot_bundle_id=? AND i.replication_lane_id=r.lane AND i.record_key=r.k
+            LEFT JOIN sync_snapshot_entity_edge e ON e.snapshot_bundle_id=i.snapshot_bundle_id
+              AND e.replication_lane_id=i.replication_lane_id AND e.record_key=i.record_key
+            ORDER BY r.pos,e.ordinal"""
+        val contexts = arrayOfNulls<JsonObject>(keys.size)
+        val parents = Array(keys.size) { mutableListOf<SyncPagedEntityDependencies.Parent>() }
+        database.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                SyncSnapshotCancellation.checkpoint()
+                val pos = cursor.getInt(0)
+                check(!cursor.isNull(1)) { "SNAPSHOT_CORRUPTED: entity relationship index is missing" }
+                if (contexts[pos] == null) contexts[pos] = Json.parseToJsonElement(cursor.getString(1)).jsonObject
+                if (cursor.isNull(2)) continue
+                parents[pos].add(SyncPagedEntityDependencies.Parent(cursor.getString(2), cursor.getString(3),
+                    if (cursor.isNull(4)) null else cursor.getLong(4)))
+            }
+        }
+        return keys.mapIndexed { pos, key -> SyncSnapshotEntityMetadata(bundle, key.lane, key.key,
+            key.type, key.id, key.generation, checkNotNull(contexts[pos]), parents[pos]) }
+    }
 
     /** 索引版本升级必须完整重新派生，缺少事实不能退化为空候选或无父关系。 */
     fun requireComplete(bundle: String) {

@@ -92,13 +92,16 @@ internal class SyncSnapshotScopeCopy(private val store: SyncPagedSnapshotStore) 
         while (true) {
             val keys = recordKeys(scope, after)
             if (keys.isEmpty()) return
-            var pending = emptyList<RecordKey>()
+            val pending = ArrayList<RecordKey>(keys.size)
             var bytes = 0L
             for (key in keys) {
                 if (pending.isNotEmpty() && bytes + key.bytes > BATCH_BYTES) {
-                    commitRecords(scope, phase, pending); pending = emptyList(); bytes = 0L
+                    commitRecords(scope, phase, pending)
+                    pending.clear()
+                    bytes = 0L
                 }
-                pending = pending + key; bytes += key.bytes
+                pending.add(key)
+                bytes += key.bytes
             }
             if (pending.isNotEmpty()) commitRecords(scope, phase, pending)
             after = listOf(keys.last().kind, keys.last().key)
@@ -114,22 +117,32 @@ internal class SyncSnapshotScopeCopy(private val store: SyncPagedSnapshotStore) 
 
     /** 断点与原记录、来源链接、轻字段和关系表共同提交。 */
     private fun commitRecords(scope: Scope, phase: String, keys: List<RecordKey>) {
-        store.lifecycle.budget.requireRemaining(scope.target, keys.sumOf { it.bytes })
+        val bytes = keys.sumOf { it.bytes }
+        store.lifecycle.budget.requireRemaining(scope.target, bytes)
         val cursor = json.encodeToString(listOf(keys.last().kind, keys.last().key))
-        progress.commit(SyncSnapshotBatchProgress.Batch(scope.target, phase, cursor, keys.size.toLong(), keys.sumOf { it.bytes })) { keys.forEach { writeRecord(scope, it) } }
+        progress.commit(SyncSnapshotBatchProgress.Batch(scope.target, phase, cursor, keys.size.toLong(), bytes)) {
+            // 原记录主键含 kind；分组后仍只复制本批点名的键，不跨越未提交的游标。
+            for ((kind, rows) in keys.groupBy { it.kind }) copyRows(scope, kind, rows.map { it.key })
+        }
     }
 
-    /** 复制引用不会更改完整来源池对象或历史签名。 */
-    private fun writeRecord(scope: Scope, key: RecordKey) {
+    /** 在同一写事务内批量复制原列和来源引用，保留逐行修订触发器及冲突语义。 */
+    private fun copyRows(scope: Scope, kind: String, keys: List<String>) {
         SyncSnapshotCancellation.checkpoint()
+        val slots = keys.joinToString(",") { "?" }
+        val ids = keys.toTypedArray()
         store.database.execSQL("""INSERT OR IGNORE INTO sync_paged_snapshot_record SELECT ?,replication_lane_id,kind,record_key,content_hash,
             entity_type,entity_sync_id,generation,field_id,blob_hash,record_json FROM sync_paged_snapshot_record
-            WHERE snapshot_bundle_id=? AND replication_lane_id=? AND kind=? AND record_key=?""",
-            arrayOf(scope.target, scope.source, scope.lane, key.kind, key.key))
-        store.database.execSQL("""INSERT OR IGNORE INTO sync_snapshot_source_link SELECT ?,replication_lane_id,record_key,source_key
-            FROM sync_snapshot_source_link WHERE snapshot_bundle_id=? AND replication_lane_id=? AND record_key=?""",
-            arrayOf(scope.target, scope.source, scope.lane, key.key))
-        store.derived.copy(SyncSnapshotDerivedIndex.Copy(source = scope.source, target = scope.target, lane = scope.lane, key = key.key))
+            WHERE snapshot_bundle_id=? AND replication_lane_id=? AND kind=? AND record_key IN ($slots)""",
+            arrayOf(scope.target, scope.source, scope.lane, kind, *ids))
+        // 用本批键驱动主键查找；直接 IN 时来源排序索引可能退为每批扫描整个 lane。
+        val requested = keys.joinToString(",") { "(?)" }
+        store.database.execSQL("""WITH requested(k) AS (VALUES $requested)
+            INSERT OR IGNORE INTO sync_snapshot_source_link
+            SELECT ?,s.replication_lane_id,s.record_key,s.source_key FROM requested r CROSS JOIN sync_snapshot_source_link s
+            WHERE s.snapshot_bundle_id=? AND s.replication_lane_id=? AND s.record_key=r.k""",
+            arrayOf(*ids, scope.target, scope.source, scope.lane))
+        store.derived.copy(SyncSnapshotDerivedIndex.Copy(scope.source, scope.target, scope.lane), keys)
     }
 
     companion object {

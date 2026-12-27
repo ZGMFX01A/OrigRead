@@ -9,7 +9,7 @@ internal object SyncPagedSnapshotRecordKeys {
     /** 业务主键保持旧 Android 记录输出顺序，独立于可空的实体派生列。 */
     private val ORDER_COLUMNS = listOf("replication_lane_id", "kind", "record_key")
     /** 只预取 256 个轻量身份，大因果上下文及正文逐条读取。 */
-    private const val INDEX_ROWS = 256
+    internal const val INDEX_ROWS = 256
 
     /** 等值列退出 seek 比较；跨 lane 查询先定位 lane，避免主键中间出现空洞。 */
     fun read(input: Read): Sequence<Key> = sequence {

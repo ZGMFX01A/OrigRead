@@ -42,6 +42,32 @@ class SyncSnapshotReaderBatches @Inject constructor(private val database: Androi
         }, write)
     }
 
+    /** 寄存器与游标仍在 applyFields 的同一 Room 事务内；候选不可按胜者主键折叠。 */
+    internal fun saveRegisters(candidates: List<SyncFieldVersionEntity>, winners: List<SyncFieldVersionEntity>) {
+        insertRegisters("sync_field_candidate", candidates)
+        insertRegisters("sync_field_version", winners)
+        SyncSnapshotCancellation.checkpoint()
+    }
+
+    /** 两张表使用相同列、不同主键；按原顺序批量 REPLACE，保留跨代胜者覆盖和 NULL 语义。 */
+    private fun insertRegisters(table: String, rows: List<SyncFieldVersionEntity>) {
+        val sql = database.openHelper.writableDatabase
+        for (part in rows.chunked(SQLITE_BIND_LIMIT / REGISTER_COLUMNS)) {
+            SyncSnapshotCancellation.checkpoint()
+            val values = part.joinToString(",") { "(?,?,?,?,?,?,?,?,?,?,?)" }
+            val args = buildList<Any?>(part.size * REGISTER_COLUMNS) {
+                for (row in part) {
+                    add(row.syncSpaceId); add(row.entityType); add(row.entitySyncId); add(row.fieldId)
+                    add(row.entityGeneration); add(row.versionToken); add(row.sourceOperationId); add(row.valueJson)
+                    add(row.updatedAt); add(row.causalContextJson); add(row.logicalClock)
+                }
+            }
+            sql.execSQL("""INSERT OR REPLACE INTO $table
+                (syncSpaceId,entityType,entitySyncId,fieldId,entityGeneration,versionToken,sourceOperationId,
+                 valueJson,updatedAt,causalContextJson,logicalClock) VALUES $values""", args.toTypedArray())
+        }
+    }
+
     private data class Pending<T>(val key: String, val bytes: Long, val value: T)
 
     /** 只接受同一输出根的断点，跨批次仍遵循数据库 BINARY 顺序。 */
@@ -108,6 +134,10 @@ class SyncSnapshotReaderBatches @Inject constructor(private val database: Androi
     }
 
     companion object {
+        /** 最低支持版本 SQLite 的单语句绑定上限；不改变原有事务和字节边界。 */
+        private const val SQLITE_BIND_LIMIT = 999
+        /** 候选与胜者共用全部十一列，包含来源、因果上下文和逻辑时钟。 */
+        private const val REGISTER_COLUMNS = 11
         /** 每次写连接占用的最大记录数，单条超大正文独占一个批次。 */
         internal const val BATCH_ROWS = 256
         /** 按原始 UTF-8 载荷控制准备批次内存。 */

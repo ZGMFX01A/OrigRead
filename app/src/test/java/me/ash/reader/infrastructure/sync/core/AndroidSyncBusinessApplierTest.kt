@@ -898,9 +898,12 @@ class AndroidSyncBusinessApplierTest {
         val restore = SyncPagedFieldRestore(database, index)
         restore.batches = batches
         restore.restore(SyncPagedFieldRestore.Options(manifest, "ARTICLE_STATE", 3L))
+        // 模拟批写事务的持久结果，撤销必须从实际保留的候选里重新选举，不能只提供胜者。
+        val restored = argumentCaptor<List<SyncFieldVersionEntity>>()
         val winners = argumentCaptor<List<SyncFieldVersionEntity>>()
         val inbox = database.syncInboxDao()
-        verify(inbox).upsertFieldVersionRows(winners.capture())
+        verify(batches).saveRegisters(restored.capture(), winners.capture())
+        candidates.addAll(restored.firstValue)
         val current = winners.firstValue.single { it.entitySyncId == "remote-art-1" }
         assertEquals("bad-op-1", current.sourceOperationId)
         whenever(inbox.findFieldVersion("space", "article", current.entitySyncId, current.fieldId)).thenReturn(current)
