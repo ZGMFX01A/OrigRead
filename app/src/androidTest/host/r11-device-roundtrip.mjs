@@ -156,6 +156,52 @@ async function verify(channel, { call, feedId, evidence }, reconnect) {
   channel.send('PUSH')
   assert.deepEqual(await channel.read('DONE'), evidence)
   console.log('首次安装及重复同步的正文长度、摘要一致，UTF-8 字节：', evidence[1])
+  return { endpoint: endpoints[0].endpointId, article: item.id }
+}
+
+/** 手动调用从 IPC 发起，直到端点不再要求续跑；只记实际收发数据。 */
+async function runIncrement(call, endpoint, label) {
+  const started = performance.now()
+  const totals = { pushes: 0, pulls: 0, applied: 0, bytes: 0 }
+  let report
+  do {
+    report = await call('syncNow', endpoint)
+    assert.deepEqual(report.rejectedOperationIds, [])
+    totals.pushes += report.pushedOperationIds.length
+    totals.pulls += report.pulledOperationIds.length
+    totals.applied += report.appliedOperationIds.length
+    totals.bytes += report.blobBytesSent + report.blobBytesReceived
+  } while (report.status === 'MORE_WORK')
+  assert.equal(report.status, 'COMPLETE')
+  assert.deepEqual(report.deferredOperationIds, [])
+  console.log('INCREMENT', JSON.stringify({ label, ms: Math.round(performance.now() - started), ...totals }))
+  return totals
+}
+
+/** 原始往返之后，再测连续空轮、单项已读、反向两项修改和手机两个并发手动请求。 */
+async function verifyDaily(channel, { call, evidence }, { endpoint, article }) {
+  for (const step of ['idle-1', 'idle-2']) {
+    const totals = await runIncrement(call, endpoint, step)
+    assert.deepEqual(totals, { pushes: 0, pulls: 0, applied: 0, bytes: 0 })
+  }
+  const single = performance.now()
+  await call('setArticleUnread', article, true)
+  await runIncrement(call, endpoint, 'single')
+  channel.send('SINGLE')
+  await channel.read('SINGLE_OK')
+  console.log('桌面改为未读至手机确认（ms）', Math.round(performance.now() - single))
+  const small = performance.now()
+  channel.send('SMALL')
+  await channel.read('SMALL_OK')
+  await runIncrement(call, endpoint, 'small')
+  const row = await call('getArticleById', article)
+  assert.equal(row.isStarred, false)
+  assert.equal(row.isUnread, false)
+  console.log('手机改两字段并发同步至桌面确认（ms）', Math.round(performance.now() - small))
+  await call('setArticleStarred', article, true)
+  await runIncrement(call, endpoint, 'restore')
+  channel.send('RESTORE')
+  assert.deepEqual(await channel.read('RESTORED'), evidence)
 }
 
 /** 由预加载 API 调用主进程，保留真实 IPC、迁移、签名与 Worker 路径。 */
@@ -267,8 +313,9 @@ async function run() {
     for (const port of [session.lanPort, session.lanPort + 1, control.address().port]) ports.add('reverse', port)
     await withInstrumentation(control, async channel => {
       const reconnect = await pair(channel, ports, session)
-      await verify(channel, session, reconnect)
+      const daily = await verify(channel, session, reconnect)
       if (endpoint) await verifyCloud(channel, session, endpoint)
+      else await verifyDaily(channel, session, daily)
     })
     console.log('双向状态与重复同步通过，文章数：', count)
   } finally {

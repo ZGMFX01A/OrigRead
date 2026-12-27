@@ -3,10 +3,13 @@ package me.ash.reader.infrastructure.sync
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
+import java.io.BufferedReader
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import android.util.Base64
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -33,37 +36,68 @@ class DeviceRoundTripTest {
             Socket("127.0.0.1", requireNotNull(controlPort).toInt()).use { socket ->
                 val input = socket.getInputStream().bufferedReader()
                 val output = socket.getOutputStream().bufferedWriter()
-                runBlocking {
-                    try {
-                        app.accountService.currentAccountFlow.first { it != null }
-                        manager.activateGenesis()
-                        manager.setLanSyncEnabled(true).join()
-                        val port = withTimeout(listenerTimeoutMs) { manager.syncState.first { it.isLanEnabled }.lanPort }
-                        fun send(text: String) { output.write(text + "\n"); output.flush() }
-                        send("READY $port")
-                        val session = requireNotNull(manager.initiatePairing("127.0.0.1", input.readLine().toInt()))
-                        send("PAIR ${session.sessionId} ${session.sasCode}")
-                        check(input.readLine() == "MATCH")
-                        manager.confirmPairing(session.sessionId)
-                        send("CONFIRM")
-                        check(input.readLine() == "TRUST")
-                        synchronize()
-                        send("INSTALLED ${verifyArticlesAndStar()}")
-                        check(input.readLine() == "PULL")
-                        synchronize()
-                        send("CHECK")
-                        check(input.readLine() == "PUSH")
-                        synchronize()
-                        synchronize()
-                        send("DONE ${verifyReturn()}")
-                        val cloud = InstrumentationRegistry.getArguments().getString("cloud")
-                        if (cloud == "true") cloudRoundTrip(input, ::send)
-                    } finally {
-                        manager.setLanSyncEnabled(false).join()
-                    }
-                }
+                runBlocking { runConversation(input) { output.write(it + "\n"); output.flush() } }
             }
         }
+    }
+
+    /** DONE 是固定的原始往返边界；日常增量和 Cloud 在其后独立计时。 */
+    private suspend fun runConversation(input: BufferedReader, send: (String) -> Unit) {
+        try {
+            app.accountService.currentAccountFlow.first { it != null }
+            manager.activateGenesis()
+            manager.setLanSyncEnabled(true).join()
+            val port = withTimeout(listenerTimeoutMs) { manager.syncState.first { it.isLanEnabled }.lanPort }
+            send("READY $port")
+            val session = requireNotNull(manager.initiatePairing("127.0.0.1", input.readLine().toInt()))
+            send("PAIR ${session.sessionId} ${session.sasCode}")
+            check(input.readLine() == "MATCH")
+            manager.confirmPairing(session.sessionId)
+            send("CONFIRM")
+            check(input.readLine() == "TRUST")
+            synchronize()
+            send("INSTALLED ${verifyArticlesAndStar()}")
+            check(input.readLine() == "PULL")
+            synchronize()
+            send("CHECK")
+            check(input.readLine() == "PUSH")
+            synchronize()
+            synchronize()
+            send("DONE ${verifyReturn()}")
+            val cloud = InstrumentationRegistry.getArguments().getString("cloud")
+            if (cloud == "true") cloudRoundTrip(input, send) else dailyChanges(input, send)
+        } finally {
+            manager.setLanSyncEnabled(false).join()
+        }
+    }
+
+    /** 只点查改动行；两个手动同步都须完成，不能把排队或后台尚在执行当作成功。 */
+    private suspend fun dailyChanges(input: BufferedReader, send: (String) -> Unit) {
+        check(input.readLine() == "SINGLE")
+        synchronize()
+        val db = AndroidDatabase.getInstance(app)
+        val account = app.accountService.getCurrentAccount()
+        val id = requireNotNull(account.id)
+        val feed = db.feedDao().queryAll(id).single { it.name == "OrigRead LAN fixture" }
+        val link = "https://example.org/roundtrip/0"
+        val row = db.articleDao().queryArticlesByLinks(listOf(link), feed.id, id).single()
+        check(row.isUnread && row.isStarred)
+        send("SINGLE_OK")
+        check(input.readLine() == "SMALL")
+        app.localRssService.markAsStarred(account, row.id, false)
+        app.localRssService.batchMarkAsRead(setOf(row.id), false, id)
+        coroutineScope {
+            val first = async { synchronize() }
+            val second = async { synchronize() }
+            first.await()
+            second.await()
+        }
+        val after = requireNotNull(db.articleDao().queryById(row.id)).article
+        check(!after.isStarred && !after.isUnread)
+        send("SMALL_OK")
+        check(input.readLine() == "RESTORE")
+        synchronize()
+        send("RESTORED ${verifyReturn()}")
     }
 
     /** 完整消费尾日志，端点没有尝试或存在失败都不算通过。 */
@@ -120,7 +154,7 @@ class DeviceRoundTripTest {
     }
 
     /** 保留配对端点、关闭 LAN 后，收藏和已读只能经过独立服务器。 */
-    private suspend fun cloudRoundTrip(input: java.io.BufferedReader, send: (String) -> Unit) {
+    private suspend fun cloudRoundTrip(input: BufferedReader, send: (String) -> Unit) {
         val lan = manager.listEndpoints().single { it.transport == "LAN" }
         manager.setLanSyncEnabled(false).join()
         send("OFFLINE")
