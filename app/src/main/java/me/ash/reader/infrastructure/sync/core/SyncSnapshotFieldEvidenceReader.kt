@@ -11,7 +11,7 @@ internal class SyncSnapshotFieldEvidenceReader(private val database: SQLiteDatab
     /** 仅批读来源/记录键，正文单条读取，读取后立即关闭游标。 */
     private val batchRows = FIELD_BATCH_ROWS
 
-    /** 无来源字段照常进入独立稳定性检查，不能被 inner join 丢弃。 */
+    /** 无来源的日志候选仍须检查稳定性。仅无来源的 Genesis 字段没有操作证据，留给正式安装与因果裁决。 */
     fun read(filter: SyncPagedSnapshotStore.RecordFilter, sourceAfter: String? = null): Sequence<Field> = sequence {
         var sourceKey: String? = null
         var envelope: SyncOperationEnvelope? = null
@@ -49,12 +49,14 @@ internal class SyncSnapshotFieldEvidenceReader(private val database: SQLiteDatab
             after?.let { if (pooled) listOf(it.source, it.prepared.field.key) else listOf(it.prepared.field.key) }.orEmpty()
         val join = """LEFT JOIN sync_snapshot_field_index f ON f.snapshot_bundle_id=r.snapshot_bundle_id
             AND f.replication_lane_id=r.replication_lane_id AND f.record_key=r.record_key"""
+        // GLOB 与版本解析均区分大小写；缺少轻索引时仍须返回原记录，让读取器明确拒绝。
         val sql = if (pooled) """SELECT l.source_key,${SyncSnapshotFieldProjection.columns} FROM sync_snapshot_source_link l
             JOIN sync_paged_snapshot_record r ON r.snapshot_bundle_id=l.snapshot_bundle_id
             AND r.replication_lane_id=l.replication_lane_id AND r.kind='FIELD_VERSION' AND r.record_key=l.record_key
             $join WHERE l.snapshot_bundle_id=? AND l.replication_lane_id=?$completed$seek ORDER BY l.source_key,l.record_key LIMIT $batchRows"""
         else """SELECT '' AS source_key,${SyncSnapshotFieldProjection.columns} FROM sync_paged_snapshot_record r $join
             WHERE r.snapshot_bundle_id=? AND r.replication_lane_id=? AND r.kind='FIELD_VERSION'$seek
+            AND (f.rowid IS NULL OR f.version_token NOT GLOB '${SyncVersionToken.GENESIS_PREFIX}|*')
             AND NOT EXISTS(SELECT 1 FROM sync_snapshot_source_link l WHERE l.snapshot_bundle_id=r.snapshot_bundle_id
               AND l.replication_lane_id=r.replication_lane_id AND l.record_key=r.record_key)
             ORDER BY r.record_key LIMIT $batchRows"""

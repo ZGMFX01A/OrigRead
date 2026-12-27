@@ -42,7 +42,8 @@ object SyncVersionToken {
     private const val GENESIS_TOKEN_PARTS = 6
     private const val ORIGIN_PARTS = 4
     /** 快照和真实日志使用不同来源类型。 */
-    private const val GENESIS_PREFIX = "GENESIS_V1"
+    internal const val GENESIS_PREFIX = "GENESIS_V1"
+    /** 只有日志候选携带作者链上的 Dot。 */
     private const val OPERATION_PREFIX = "OPERATION_V1"
 
     /** 同一关系的父 ID 和代次必须来自同一个 Dot，或同一基线的同一实体。 */

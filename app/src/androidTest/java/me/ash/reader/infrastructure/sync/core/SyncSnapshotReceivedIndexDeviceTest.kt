@@ -59,6 +59,29 @@ class SyncSnapshotReceivedIndexDeviceTest {
         assertEquals(fields.map { it.key }.toSet(), store.derived.fields(filter).map { it.key }.toSet())
     }
 
+    /** 无来源的日志 Dot 仍须核对稳定前缀；缺索引不能误当成 Genesis，真实候选也必须全部保留。 */
+    @Test fun sourceEvidenceExcludesOnlyUnlinkedGenesis() {
+        val genesis = field(0)
+        val draft = field(1)
+        val value = buildJsonObject {
+            draft.value.forEach { (name, item) -> put(name, item) }
+            put("versionToken", SyncVersionToken.operation("peer", lane, 1L))
+            put("logicalClock", 1L)
+            put("causalContextJson", """{"schemaVersion":1,"lanes":[]}""")
+        }
+        val dot = SyncSnapshotRecord("FIELD_VERSION", SyncSnapshotRecordCodec.key("FIELD_VERSION", value), value)
+        val manifest = receive(listOf(entity(0), entity(1), genesis, dot))
+        store.verifyAndPublish(manifest, System.currentTimeMillis())
+        val fields = filter.copy(kind = "FIELD_VERSION")
+        assertEquals(setOf(genesis.key, dot.key), store.derived.fields(fields).map { it.key }.toSet())
+        val row = store.evidenceFields(fields).single()
+        assertEquals(dot.key, row.metadata.key)
+        assertNull(row.source)
+        store.database.delete("sync_snapshot_field_index", "snapshot_bundle_id=? AND record_key=?", arrayOf(bundle, genesis.key))
+        val error = assertThrows(IllegalStateException::class.java) { store.evidenceFields(fields).toList() }
+        assertEquals("SNAPSHOT_CORRUPTED: field causal index is missing", error.message)
+    }
+
     /** 核心范围或另一个作者的清单不能替代本次完整范围；只认真实新增页，不认重复请求。 */
     @Test fun promotedViewSharesOnlyVerifiedBytes() {
         val now = System.currentTimeMillis()
