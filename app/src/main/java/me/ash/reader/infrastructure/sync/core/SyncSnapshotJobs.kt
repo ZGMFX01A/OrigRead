@@ -24,7 +24,8 @@ import kotlinx.coroutines.withContext
 class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context) {
     private val database = SyncSnapshotJobsDatabase(context).writableDatabase
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val owners = mutableMapOf<String, Job>()
+    private data class Owner(val job: Job, val submissionId: String?)
+    private val owners = mutableMapOf<String, Owner>()
     private val admission = ReentrantLock()
     @Inject lateinit var spaceOwners: SyncSnapshotSpaceOwner
     private data class Transition(val space: String, val generation: Long, val state: String,
@@ -42,23 +43,25 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
         val owner = owners[input.space]
         if (owner != null) {
             check(current != null && current.state in ACTIVE_STATES) { "SNAPSHOT_JOB_BUSY: Space has another executor" }
-            return@withLock current
+            return@withLock current.copy(submissionId = owner.submissionId)
         }
         if (current?.state == "COMPLETED") return@withLock current
         val generation = (current?.generation ?: latestGeneration(input.space)) + 1L
         saveRunning(input, generation)
         // 首次调度前被取消也必须进入 runClaimed 的 finally；终态持同一准入锁提交。
         val executor = scope.launch(start = CoroutineStart.ATOMIC) { execute(input, generation, action) }
-        owners[input.space] = executor
-        checkNotNull(matching(input))
+        owners[input.space] = Owner(executor, input.submissionId)
+        checkNotNull(matching(input)).copy(submissionId = input.submissionId)
     }
 
     /** 来源约束来自已经认证的 transport peer，不访问 Reader/Chat 或重型页库。 */
-    internal fun status(space: String, peer: String, bundle: String): SyncSnapshotJobStatus =
+    internal fun status(space: String, peer: String, bundle: String): SyncSnapshotJobStatus = admission.withLock {
         database.rawQuery("SELECT peer,bundle,root,generation,state,phase,error FROM snapshot_job WHERE space=?", arrayOf(space)).use {
             check(it.moveToFirst() && it.getString(0) == peer && it.getString(1) == bundle) { "SNAPSHOT_CONFLICT: job has another transport source" }
-            SyncSnapshotJobStatus(it.getString(1), it.getString(2), it.getLong(3), it.getString(4), it.getString(5), it.getString(6))
+            SyncSnapshotJobStatus(it.getString(1), it.getString(2), it.getLong(3), it.getString(4), it.getString(5),
+                it.getString(6), owners[space]?.submissionId)
         }
+    }
 
     /** 同端点主动观察时，等待已经受理的同根提交。不能在持有空间锁时等待安装执行器。 */
     internal suspend fun awaitCommit(input: SyncSnapshotJobInput) {
@@ -69,28 +72,37 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
                 """SELECT 1 FROM snapshot_job WHERE space=? AND peer=? AND bundle=? AND root=?""",
                 arrayOf(input.space, input.peer, target.snapshotBundleId, target.rootHash),
             ).use { it.moveToFirst() }
-            if (ownsTarget) owner else null
+            if (ownsTarget) owner.job else null
         }
         // join 只同步执行器退出，不把它当作成功回执；调用者仍必须重读正式绑定与每个域的观察。
         active?.join()
     }
 
-    /** 持久化取消请求后通知真实执行器，状态仍为 CANCELLING 直到事务及 finally 已退出。 */
-    internal fun cancel(space: String, peer: String, bundle: String): SyncSnapshotJobStatus = admission.withLock {
-        val current = status(space, peer, bundle)
-        if (current.state == "RUNNING") {
-            update(Transition(space, current.generation, "CANCELLING", "CANCEL_REQUESTED"))
-            checkNotNull(owners[space]) { "SNAPSHOT_JOB_OWNER_MISSING: running job has no executor" }.cancel()
+    /** 核对与发出取消共用受理锁；旧空请求只有在此空间从未换代时才无歧义。 */
+    internal fun cancel(source: SyncPagedSnapshotJournal.Source, expected: SyncSnapshotJobIdentity?): SyncSnapshotJobStatus =
+        admission.withLock {
+            val current = status(source.space, source.peer, source.bundleId)
+            val matches = if (expected == null) current.generation == FIRST_GENERATION && current.submissionId == null
+                else current.rootHash == expected.rootHash && current.generation == expected.generation
+            check(matches) { "SNAPSHOT_JOB_CONFLICT: cancellation does not identify this executor" }
+            if (current.state != "RUNNING") return@withLock current
+            cancelRunning(source.space, current.generation)
+            status(source.space, source.peer, source.bundleId)
         }
-        status(space, peer, bundle)
+
+    /** 持锁写入请求后才通知执行器，直到其 finally 退出才允许重领。 */
+    private fun cancelRunning(space: String, generation: Long) {
+        val owner = checkNotNull(owners[space]) { "SNAPSHOT_JOB_OWNER_MISSING: running job has no executor" }
+        update(Transition(space, generation, "CANCELLING", "CANCEL_REQUESTED"))
+        owner.job.cancel()
     }
 
-    /** 记录当前阶段；取消请求不会被阶段更新重新改回 RUNNING。 */
+    /** 本机显式停止针对当前执行器，不从远程请求推断身份。 */
     fun cancelForSpace(space: String) = admission.withLock {
-        val current = database.rawQuery("SELECT peer,bundle FROM snapshot_job WHERE space=? AND state='RUNNING'", arrayOf(space)).use {
-            if (it.moveToFirst()) it.getString(0) to it.getString(1) else null
+        val generation = database.rawQuery("SELECT generation FROM snapshot_job WHERE space=? AND state='RUNNING'", arrayOf(space)).use {
+            if (it.moveToFirst()) it.getLong(0) else null
         }
-        if (current != null) cancel(space, current.first, current.second)
+        if (generation != null) cancelRunning(space, generation)
     }
 
     /** 记录当前阶段；取消请求不会被阶段更新重新改回 RUNNING。 */
@@ -119,7 +131,7 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
             }
             val next = previous.generation + 1L
             saveRunning(input, next)
-            owners[input.space] = executor
+            owners[input.space] = Owner(executor, null)
             next
         }
         val owner = SyncSnapshotSpaceOwner.Input(space = input.space, identity = expected.identity,
@@ -199,6 +211,8 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
     private fun lanes(input: SyncSnapshotJobInput): String = input.manifest.lanes.map { it.replicationLaneId }.sorted().joinToString(",")
 
     companion object {
+        /** 空间代次持久单调递增，只有首代不可能收到更早的空取消请求。 */
+        private const val FIRST_GENERATION = 1L
         /** 原始输入、派生来源池和恢复状态的处理版本。 */
         internal const val PIPELINE_VERSION = 2
         /** 活动状态只在真正执行器退出后解除。 */

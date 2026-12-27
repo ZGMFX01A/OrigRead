@@ -302,7 +302,8 @@ class SyncSnapshotSpaceOwnerTest {
         SyncSnapshotJobsDatabase(context).use { control ->
             try {
                 val first = jobs.submit(input) { kotlinx.coroutines.awaitCancellation() }
-                jobs.cancel(space, space, id)
+                jobs.cancel(SyncPagedSnapshotJournal.Source(space, id, space),
+                    SyncSnapshotJobIdentity(first.rootHash, first.generation))
                 jobs.awaitCommit(input)
                 assertEquals("PAUSED", jobs.status(space, space, id).state)
                 val resumed = jobs.submit(input) { }
@@ -312,6 +313,53 @@ class SyncSnapshotSpaceOwnerTest {
             } finally {
                 control.writableDatabase.delete("snapshot_job", "space=?", arrayOf(space))
                 control.writableDatabase.delete("snapshot_space_owner", "space=?", arrayOf(space))
+            }
+        }
+    }
+
+    /** 首次受理仍支持旧端暂停；同一根重新受理后，旧代、错根及无代次请求均不能通知新执行器。 */
+    @Test fun lateCancellationCannotStopReclaimedJob() = withPageStore { store, space ->
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val jobs = SyncSnapshotJobs(context).also { it.spaceOwners = SyncSnapshotSpaceOwner(context) }
+        val input = SyncSnapshotJobInput(space, space, manifest(space))
+        val bundle = input.manifest.snapshotBundleId
+        val reader = Room.inMemoryDatabaseBuilder(context, AndroidDatabase::class.java).build()
+        val routes = SyncPagedSnapshotRoutes(reader, store, SyncPagedSnapshotExport(reader, store, SyncDeviceSigningKeyStore()))
+            .also { it.jobs = jobs }
+        val release = CompletableDeferred<Unit>()
+        val segments = listOf("v1", "spaces", space, "snapshots", bundle, "pages", "job-cancel")
+        val cancel = SyncPagedSnapshotRoutes.Request(space, space, "POST", segments, null, "{}")
+        runBlocking {
+            try {
+                val first = jobs.submit(input) { release.await() }
+                routes.handle(cancel)
+                jobs.awaitCommit(input)
+                assertEquals("PAUSED", jobs.status(space, space, bundle).state)
+                val submitted = input.copy(submissionId = UUID.randomUUID().toString())
+                val next = jobs.submit(submitted) { release.await() }
+                val repeated = jobs.submit(input) { error("duplicate executor") }
+                assertEquals(submitted.submissionId, repeated.submissionId)
+                assertEquals(next.generation, repeated.generation)
+                val stale = """{"generation":${first.generation},"rootHash":"${first.rootHash}"}"""
+                val wrongRoot = """{"generation":${next.generation},"rootHash":"other"}"""
+                for (body in listOf(stale, wrongRoot, "{}")) {
+                    val error = runCatching { routes.handle(cancel.copy(body = body)) }.exceptionOrNull()
+                    assertTrue("未拒绝过期取消：$body", error?.message?.startsWith("SNAPSHOT_JOB_CONFLICT") == true)
+                    assertEquals(next, jobs.status(space, space, bundle))
+                }
+                val current = cancel.copy(body = """{"generation":${next.generation},"rootHash":"${next.rootHash}"}""")
+                routes.handle(current)
+                jobs.awaitCommit(input)
+                routes.handle(current)
+                assertEquals("PAUSED", jobs.status(space, space, bundle).state)
+            } finally {
+                release.complete(Unit)
+                jobs.awaitCommit(input)
+                reader.close()
+                SyncSnapshotJobsDatabase(context).use { control ->
+                    control.writableDatabase.delete("snapshot_job", "space=?", arrayOf(space))
+                    control.writableDatabase.delete("snapshot_space_owner", "space=?", arrayOf(space))
+                }
             }
         }
     }

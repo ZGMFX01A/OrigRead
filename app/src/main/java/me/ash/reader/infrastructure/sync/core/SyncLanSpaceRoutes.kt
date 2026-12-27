@@ -59,7 +59,8 @@ class SyncLanSpaceRoutes @Inject constructor(
         val device = checkNotNull(database.syncRuntimeDao().findDeviceIdentity()) { "Sync Device Identity is not initialized" }
         val caps = SyncPeerCapabilities(
             syncCompatibilityVersion = SYNC_COMPATIBILITY_VERSION, streamingSnapshots = true, pagedSnapshots = true,
-            snapshotCommitJobsV1 = true, blobRangeRequests = true, authStabilityCheckpoints = true, blobUploadReservations = true,
+            snapshotCommitJobsV1 = true, snapshotJobCancelV1 = true, blobRangeRequests = true,
+            authStabilityCheckpoints = true, blobUploadReservations = true,
         )
         return lanJson(200, SyncSessionNegotiation(
             syncSpaceId = call.space, localDeviceId = call.peer, remoteDeviceId = device.deviceId, capabilities = caps,

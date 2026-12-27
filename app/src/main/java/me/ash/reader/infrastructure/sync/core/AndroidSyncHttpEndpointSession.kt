@@ -34,8 +34,14 @@ class AndroidSyncHttpEndpointSession(
 ) : SyncEndpointSession {
     private val baseUrl = baseUrl.trimEnd('/')
     private var snapshotCommitJobsV1 = false
+    private var snapshotJobCancelV1 = false
     @Volatile private var snapshotPauseRequested = false
-    private val snapshotSubmissions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<SyncSnapshotJobStatus>>()
+    // 暂停封闭本会话的提交入口，所有调用方共享一次真实远程回执或同一失败。
+    private val snapshotPauseResult = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private class Submission(val root: String, val id: String?) {
+        val receipt = kotlinx.coroutines.CompletableDeferred<SyncSnapshotJobStatus>()
+    }
+    private val snapshotSubmissions = java.util.concurrent.ConcurrentHashMap<String, Submission>()
     private val snapshotSubmissionAdmission = Any()
     private val json =
         Json {
@@ -55,6 +61,7 @@ class AndroidSyncHttpEndpointSession(
             ),
         )
         snapshotCommitJobsV1 = negotiation.capabilities.snapshotCommitJobsV1
+        snapshotJobCancelV1 = negotiation.capabilities.snapshotJobCancelV1
         return negotiation
     }
 
@@ -198,54 +205,92 @@ class AndroidSyncHttpEndpointSession(
     }
 
     /** 完整摘要和跨页关联通过之后提交安装，失败保留页面用于续传。 */
-    override suspend fun commitPagedSnapshot(snapshotBundleId: String) {
+    override suspend fun commitPagedSnapshot(snapshotBundleId: String, rootHash: String) {
         check(!snapshotPauseRequested) { "SNAPSHOT_JOB_PAUSED: user stopped Sync before submission" }
         val base = "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshotBundleId)}/pages"
         if (!snapshotCommitJobsV1) {
             requestText("POST", "$base/commit", "{}")
             return
         }
-        val receipt = kotlinx.coroutines.CompletableDeferred<SyncSnapshotJobStatus>()
+        val id = if (snapshotJobCancelV1) UUID.randomUUID().toString() else null
+        val body = if (id == null) "{}" else json.encodeToString(
+            SyncSnapshotSubmission.serializer(), SyncSnapshotSubmission(rootHash, id))
+        val submission = Submission(rootHash, id)
         synchronized(snapshotSubmissionAdmission) {
             check(!snapshotPauseRequested) { "SNAPSHOT_JOB_PAUSED: user stopped Sync before submission" }
-            snapshotSubmissions[snapshotBundleId] = receipt
+            snapshotSubmissions[snapshotBundleId] = submission
         }
-        var status = try {
-            requestJson("POST", "$base/commit?jobs=v1", SyncSnapshotJobStatus.serializer(), "{}").also { receipt.complete(it) }
+        val initial = try {
+            requestJson("POST", "$base/commit?jobs=v1", SyncSnapshotJobStatus.serializer(), body).also {
+                submission.receipt.complete(it)
+            }
         } catch (error: Throwable) {
-            // 在途提交失败不等于远端未受理，保留固定 bundle 供显式取消查询。
-            receipt.completeExceptionally(error)
+            // 提交可能已受理，暂停方须用原请求标识查证，调用方仍收到原始失败。
+            submission.receipt.completeExceptionally(error)
             throw error
         }
+        val identity = initial.identity(snapshotBundleId, rootHash)
         if (snapshotPauseRequested) requestSnapshotPause()
-        val identity = status.copy(state = "", phase = "", error = null)
+        var status = initial
         while (status.state != "COMPLETED") {
             check(status.state in setOf("RUNNING", "CANCELLING")) { "SNAPSHOT_JOB_${status.state}: ${status.error ?: status.phase}" }
             delay(SNAPSHOT_JOB_POLL_MS)
             status = requestJson("GET", "$base/job-status", SyncSnapshotJobStatus.serializer())
-            check(status.copy(state = "", phase = "", error = null) == identity) { "SNAPSHOT_JOB_CONFLICT: polled generation changed" }
+            check(status.identity(snapshotBundleId, rootHash) == identity) { "SNAPSHOT_JOB_CONFLICT: polled generation changed" }
         }
-        snapshotSubmissions.remove(snapshotBundleId)
+        snapshotSubmissions.remove(snapshotBundleId, submission)
+    }
+
+    /** 受理、轮询、暂停都必须属于最初已验签的清单，不能从返回的包名选择另一作业。 */
+    private fun SyncSnapshotJobStatus.identity(bundle: String, root: String): SyncSnapshotJobIdentity {
+        check(snapshotBundleId == bundle && rootHash == root && generation > 0) {
+            "SNAPSHOT_JOB_CONFLICT: invalid Snapshot receipt"
+        }
+        return SyncSnapshotJobIdentity(rootHash, generation)
     }
 
     /** 显式用户暂停使用当前认证身份取消远端作业，网络断开不会隐式调用此入口。 */
     suspend fun requestSnapshotPause() {
         val submissions = synchronized(snapshotSubmissionAdmission) {
+            if (snapshotPauseRequested) return@synchronized null
             snapshotPauseRequested = true
             snapshotSubmissions.entries.map { it.key to it.value }
+        } ?: return snapshotPauseResult.await()
+        try {
+            for ((bundle, submission) in submissions) pauseSubmission(bundle, submission)
+            snapshotPauseResult.complete(Unit)
+        } catch (failure: Throwable) {
+            // 让并发等待者也得到原取消、传输或归属错误，不再查询可能已换代的作业。
+            snapshotPauseResult.completeExceptionally(failure)
+            throw failure
         }
-        for ((bundle, receipt) in submissions) {
-            val base = "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(bundle)}/pages"
-            val identity = try { receipt.await() }
-            catch (error: Exception) {
-                // 只处理已结束的 POST 失败；当前暂停协程自身取消继续传播。
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                requestJson("GET", "$base/job-status", SyncSnapshotJobStatus.serializer())
-            }
-            val status = requestJson("POST", "$base/job-cancel", SyncSnapshotJobStatus.serializer(), "{}")
-            check(status.generation == identity.generation && status.rootHash == identity.rootHash) {
-                "SNAPSHOT_JOB_CONFLICT: cancelled executor identity changed"
-            }
+    }
+
+    /** 以原始包路径和回执身份请求暂停，已完成的提交不再通知执行器。 */
+    private suspend fun pauseSubmission(bundle: String, submission: Submission) {
+        val base = "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(bundle)}/pages"
+        val initial = pauseReceipt(base, submission)
+        val identity = initial.identity(bundle, submission.root)
+        if (initial.state == "COMPLETED") return
+        val body = json.encodeToString(SyncSnapshotJobIdentity.serializer(), identity)
+        val status = requestJson("POST", "$base/job-cancel", SyncSnapshotJobStatus.serializer(), body)
+        check(status.identity(bundle, submission.root) == identity && status.state != "RUNNING") {
+            "SNAPSHOT_JOB_CONFLICT: cancelled executor identity changed"
+        }
+    }
+
+    /** 旧接收端会忽略代次字段，不能向它发送可能误停后来者的请求。 */
+    private suspend fun pauseReceipt(base: String, submission: Submission): SyncSnapshotJobStatus {
+        val id = checkNotNull(submission.id) { "SNAPSHOT_JOB_UNSUPPORTED: peer cannot safely pause a Snapshot job" }
+        return try {
+            submission.receipt.await()
+        } catch (failure: Exception) {
+            // 只认原 POST 登记的执行器；查询到同根的后继代次不能证明原任务已暂停。
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val status = requestJson("GET", "$base/job-status", SyncSnapshotJobStatus.serializer())
+            if (status.submissionId != id) throw IllegalStateException(
+                "SNAPSHOT_JOB_CONFLICT: missing receipt for the original submission", failure)
+            status
         }
     }
 

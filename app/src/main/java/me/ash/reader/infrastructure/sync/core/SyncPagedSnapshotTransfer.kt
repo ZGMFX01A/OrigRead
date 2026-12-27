@@ -74,7 +74,7 @@ class SyncPagedSnapshotTransfer @Inject constructor(private val store: SyncPaged
             }
         }
         options.authorize()
-        options.session.commitPagedSnapshot(manifest.snapshotBundleId)
+        options.session.commitPagedSnapshot(manifest.snapshotBundleId, manifest.rootHash)
     }
 
     /** 续传游标必须完整对应本次签名 root，未知 lane、重复页和越界值显式拒绝。 */

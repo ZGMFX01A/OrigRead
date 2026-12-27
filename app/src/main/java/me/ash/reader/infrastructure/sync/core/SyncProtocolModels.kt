@@ -80,6 +80,8 @@ data class SyncPeerCapabilities(
     val pagedSnapshots: Boolean = false,
     /** 支持短请求受理、持久化状态和真实执行器取消回执。 */
     val snapshotCommitJobsV1: Boolean = false,
+    /** 只有明确声明此能力的对端才会在暂停前核对作业代次。 */
+    val snapshotJobCancelV1: Boolean = false,
     val blobRangeRequests: Boolean = false,
     val authStabilityCheckpoints: Boolean = false,
     val blobUploadReservations: Boolean = false,
@@ -353,7 +355,7 @@ interface SyncEndpointSession {
         throw UnsupportedOperationException("Paged Snapshot is not supported by this endpoint")
     }
     /** 全部页面验证成功后才允许安装。 */
-    suspend fun commitPagedSnapshot(snapshotBundleId: String) {
+    suspend fun commitPagedSnapshot(snapshotBundleId: String, rootHash: String) {
         throw UnsupportedOperationException("Paged Snapshot is not supported by this endpoint")
     }
     /** 断线后询问持久化页号；清单 root 必须和本次发送的固定视图一致。 */

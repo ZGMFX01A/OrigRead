@@ -3,10 +3,12 @@ package me.ash.reader.infrastructure.sync.core
 import java.net.URLDecoder
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
 /** 仅在 listener 已完成 TLS、请求签名、兼容号及 transport peer 认证后处理分页路由。 */
@@ -39,10 +41,31 @@ class SyncPagedSnapshotRoutes @Inject constructor(
         val bundle = request.segments[BUNDLE_SEGMENT]
         val status = when {
             request.method == "GET" && action == "job-status" -> jobs.status(request.space, request.peer, bundle)
-            request.method == "POST" && action == "job-cancel" -> jobs.cancel(request.space, request.peer, bundle)
+            request.method == "POST" && action == "job-cancel" -> jobs.cancel(
+                SyncPagedSnapshotJournal.Source(request.space, bundle, request.peer), cancellation(request.body))
             else -> return null
         }
         return Response(200, json.encodeToString(status))
+    }
+
+    /** 只将原协议的空对象识别为旧取消，字段残缺或类型不符不能放宽成旧请求。 */
+    private fun cancellation(body: String): SyncSnapshotJobIdentity? {
+        val value = SyncStrictJson.parse(body).jsonObject
+        if (value.isEmpty()) return null
+        require(value["generation"]?.jsonPrimitive?.isString == false) { "REQUEST_ERROR: invalid job generation" }
+        return json.decodeFromJsonElement(SyncSnapshotJobIdentity.serializer(), value).also {
+            require(it.generation > 0 && it.rootHash.isNotBlank()) { "REQUEST_ERROR: invalid job identity" }
+        }
+    }
+
+    /** 旧端仍传 {}；新请求的根必须与已验签的接收清单一致，重复受理不改原执行器标识。 */
+    private fun submission(body: String, root: String): String? {
+        val value = SyncStrictJson.parse(body).jsonObject
+        if (value.isEmpty()) return null
+        val input = json.decodeFromJsonElement(SyncSnapshotSubmission.serializer(), value)
+        require(UUID.fromString(input.submissionId).toString() == input.submissionId) { "REQUEST_ERROR: invalid submission ID" }
+        check(input.rootHash == root) { "SNAPSHOT_JOB_CONFLICT: submitted root changed" }
+        return input.submissionId
     }
 
     /** 接收小型状态转换仍串行，重型提交移交请求生命周期以外的执行器。 */
@@ -71,7 +94,9 @@ class SyncPagedSnapshotRoutes @Inject constructor(
             request.method == "PUT" && request.segments.size == PAGE_SEGMENTS -> receivePage(request, manifest)
             request.method == "POST" && action == "commit" -> {
                 if (query(request.query)["jobs"] == "v1") {
-                    val status = jobs.submit(SyncSnapshotJobInput(request.space, request.peer, manifest)) { commit(stage, manifest) }
+                    val id = submission(request.body, manifest.rootHash)
+                    val input = SyncSnapshotJobInput(request.space, request.peer, manifest, id)
+                    val status = jobs.submit(input) { commit(stage, manifest) }
                     Response(if (status.state == "COMPLETED") 200 else 202, json.encodeToString(status))
                 } else commit(stage, manifest)
             }
