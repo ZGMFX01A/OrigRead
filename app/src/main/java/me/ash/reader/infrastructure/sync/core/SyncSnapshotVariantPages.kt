@@ -1,19 +1,34 @@
 package me.ash.reader.infrastructure.sync.core
 
+import java.util.Base64
+
 /** 晋升只更换清单签名，不改原始页面。只复用当前空间中相同来源、域、页号和签名摘要的字节。 */
 internal class SyncSnapshotVariantPages(private val store: SyncPagedSnapshotStore) {
     /** 真实接收预约已提交后才补页；不复制来源的授权、派生索引、完成状态或安装回执。 */
     fun populate(target: SyncPagedSnapshotManifest) {
         if (target.sourceSnapshotBundleId == target.snapshotBundleId) return
         val source = source(target) ?: return
-        for (lane in target.lanes) {
-            for (index in lane.pageHashes.indices) {
-                val bytes = read(source, lane, index) ?: continue
-                val page = SyncSnapshotPageWrite(
-                    snapshotBundleId = target.snapshotBundleId, lane = lane.replicationLaneId, index = index, bytes = bytes,
-                )
-                store.persistPage(page, lane.pageHashes[index])
-            }
+        for (lane in target.lanes) copyPages(source, lane)
+    }
+
+    /** 主动拉取每次只借一页，不在这里写入。调用方仍逐页核权、验摘要，并按目标状态重新预约。 */
+    fun readArticle(target: SyncPagedSnapshotManifest, lane: SyncSnapshotLanePages, index: Int): SyncSnapshotBytePage? {
+        var page: ByteArray? = null
+        SyncReceivedArticleIndex(store).withMatchingSource(target, lane) { source ->
+            page = read(Transfer(source, target), lane, index)
+        }
+        return page?.let { SyncSnapshotBytePage(lane.replicationLaneId, index, Base64.getEncoder().encodeToString(it)) }
+    }
+
+    /** 目标已有页不替换；只写入与目标签名摘要一致的实际字节。 */
+    private fun copyPages(source: Transfer, lane: SyncSnapshotLanePages) {
+        for (index in lane.pageHashes.indices) {
+            SyncSnapshotCancellation.checkpoint()
+            val bytes = read(source, lane, index) ?: continue
+            val page = SyncSnapshotPageWrite(
+                snapshotBundleId = source.target.snapshotBundleId, lane = lane.replicationLaneId, index = index, bytes = bytes,
+            )
+            store.persistPage(page, lane.pageHashes[index])
         }
     }
 

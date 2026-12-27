@@ -145,6 +145,63 @@ class SyncSnapshotReceivedIndexDeviceTest {
         assertEquals(emptyList<Int>(), store.pageStatus(target).receivedPages.getValue(lane))
     }
 
+    /** WORKING 先请求时兄弟包还在接收，只有后续缺页检查才能看见先完成的晋升包。 */
+    @Test fun workingCanResumeFromAnEarlierVerifiedPromotion() = runBlocking {
+        val (working, variant) = articleViews()
+        val pages = SyncSnapshotVariantPages(store)
+        val lane = working.lanes.single()
+        assertEquals(1, store.database.delete("sync_paged_snapshot_page", "snapshot_bundle_id=?", arrayOf(bundle)))
+        assertNull(pages.readArticle(working, lane, 0))
+        store.publishReceived(variant, variant.capturedAt)
+        assertNull(pages.readArticle(working.copy(crossDbCutId = "different"), lane, 0))
+        assertNull(pages.readArticle(working.copy(authorDeviceId = "other"), lane, 0))
+        assertEquals(false, store.hasVerifiedPage(working, ARTICLES, 0))
+        val page = checkNotNull(pages.readArticle(working, lane, 0))
+        assertEquals(false, store.hasVerifiedPage(working, ARTICLES, 0))
+        store.receivePage(working, page)
+        assertEquals(true, store.hasVerifiedPage(working, ARTICLES, 0))
+        assertEquals("RECEIVING", store.find(bundle)?.state)
+        store.publishReceived(working, working.capturedAt)
+        assertEquals("VERIFIED", store.find(bundle)?.state)
+    }
+
+    /** 目标页损坏不能用同源包掩盖；持久化冲突应继续走原有的显式错误。 */
+    @Test fun siblingNeverRepairsAnAlreadyAcknowledgedDamagedPage() = runBlocking {
+        val (working, variant) = articleViews()
+        store.publishReceived(variant, variant.capturedAt)
+        store.database.execSQL("UPDATE sync_paged_snapshot_page SET bytes=? WHERE snapshot_bundle_id=?",
+            arrayOf(byteArrayOf(0), bundle))
+        assertNull(SyncSnapshotVariantPages(store).readArticle(working, working.lanes.single(), 0))
+        val failure = assertThrows(IllegalArgumentException::class.java) { store.hasVerifiedPage(working, ARTICLES, 0) }
+        assertEquals("SNAPSHOT_CORRUPTED: persisted Snapshot page differs from signed index", failure.message)
+    }
+
+    /** 验证后已结清预约的缺页仍走正式收页入口，授权在读取后撤回时不能写入或发布。 */
+    @Test fun missingDeliveredPageRechecksPermissionAndReservesSpace() = runBlocking {
+        val (working, variant) = articleViews()
+        store.publishReceived(working, working.capturedAt)
+        store.publishReceived(variant, variant.capturedAt)
+        store.lifecycle.completed(bundle)
+        assertEquals(1, store.database.delete("sync_paged_snapshot_page", "snapshot_bundle_id=?", arrayOf(bundle)))
+        val offline = okhttp3.OkHttpClient.Builder().addInterceptor { error("不应发出网络请求") }.build()
+        val session = AndroidSyncHttpEndpointSession(client = offline, baseUrl = "http://127.0.0.1",
+            syncSpaceId = bundle, deviceId = bundle)
+        var checks = 0
+        val options = SyncPagedSnapshotTransfer.Options(working, session, {
+            checks++
+            // 会话开始和请求前两次允许，取回页面之后已暂停。
+            if (checks > PRE_READ_CHECKS) error("LANE_POLICY_BLOCKED")
+        }, working.capturedAt)
+        val transfer = SyncPagedSnapshotTransfer(store)
+        val failure = runCatching { transfer.receive(options) }.exceptionOrNull()
+        assertEquals("LANE_POLICY_BLOCKED", failure?.message)
+        assertEquals(false, store.hasVerifiedPage(working, ARTICLES, 0))
+        transfer.receive(options.copy(authorize = { checks++ }))
+        assertEquals(true, store.hasVerifiedPage(working, ARTICLES, 0))
+        assertEquals(true, store.reusable(working))
+        session.close()
+    }
+
     /** 同源晋升可复用已验证的文章域，但目标的回执和页摘要必须独立成立。 */
     @Test fun matchesEveryArticlePageBeforePublishingCopiedRows() = runBlocking {
         val (source, target) = articleViews()
@@ -326,6 +383,8 @@ class SyncSnapshotReceivedIndexDeviceTest {
     }
 
     private companion object {
+        /** 主动接收在开始及每页读取前各检查一次授权。 */
+        const val PRE_READ_CHECKS = 2
         /** CORE 与 FULL 共享的文章域，两个视图各自保有一套原始页和索引。 */
         const val ARTICLES = "ARTICLE_STATE"
         /** 对齐接收端的记录提交边界，单个批次跨越多条 SQLite 语句。 */

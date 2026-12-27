@@ -2,6 +2,8 @@ package me.ash.reader.infrastructure.sync.core
 
 import java.util.Base64
 import javax.inject.Inject
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** 单个会话只持有当前字节页，断线进度由快照专用数据库保留。 */
 class SyncPagedSnapshotTransfer @Inject constructor(private val store: SyncPagedSnapshotStore) {
@@ -25,21 +27,29 @@ class SyncPagedSnapshotTransfer @Inject constructor(private val store: SyncPaged
         store.beginReceive(manifest, options.now)
         if (store.reusable(manifest)) return
         if (store.find(manifest.snapshotBundleId)?.state != "VERIFIED") store.lifecycle.reserve(manifest, manifest.authorDeviceId, options.now)
-        for (lane in manifest.lanes) {
-            for (index in lane.pageHashes.indices) {
-                options.authorize()
-                if (store.hasVerifiedPage(manifest, lane.replicationLaneId, index)) continue
-                // 收窄策略后的 bundle ID 才代表本次签名视图，不能用原始 source ID 代替。
-                val page = options.session.fetchSnapshotPage(manifest.snapshotBundleId, lane.replicationLaneId, index)
-                options.authorize()
-                require(page.replicationLaneId == lane.replicationLaneId && page.pageIndex == index) {
-                    "SNAPSHOT_CORRUPTED: fetched page identity differs from requested page"
-                }
-                store.receivePage(manifest, page)
-            }
-        }
+        for (lane in manifest.lanes) receiveLane(options, lane)
         options.authorize()
         store.publishReceived(manifest, options.now)
+    }
+
+    /** 双端主动同步可与对端推送并行。每次遇到缺页重新查看同源进度，不等待另一个任务。 */
+    private suspend fun receiveLane(options: Options, lane: SyncSnapshotLanePages) {
+        val manifest = options.manifest
+        val siblings = SyncSnapshotVariantPages(store)
+        val id = lane.replicationLaneId
+        for (index in lane.pageHashes.indices) {
+            options.authorize()
+            if (store.hasVerifiedPage(manifest, id, index)) continue
+            // 收窄策略后的 bundle ID 才代表本次签名视图，不能用原始 source ID 代替。
+            val page = siblings.readArticle(manifest, lane, index)
+                ?: options.session.fetchSnapshotPage(manifest.snapshotBundleId, id, index)
+            options.authorize()
+            currentCoroutineContext().ensureActive()
+            require(page.replicationLaneId == id && page.pageIndex == index) {
+                "SNAPSHOT_CORRUPTED: fetched page identity differs from requested page"
+            }
+            store.receivePage(manifest, page)
+        }
     }
 
     /** 清单绑定后查询已接收的页号，补齐缺页才提交安装，不依赖内存发送计数。 */
