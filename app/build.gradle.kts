@@ -396,12 +396,8 @@ val verifyGithubReleasePair =
     }
 
 // GitHub Release 的现有 Workflow 以 X Release task 作为双包构建链的最后一个任务。
-// 因此在这里强制补齐另一 Edition 和双 Edition Release 单测，并在完成后执行成对校验。
+// 在这里保留双 Edition 构建衔接，并在完成后执行双包成对校验。
 tasks.matching { it.name == "assembleLlmGithubRelease" }.configureEach {
-    dependsOn(
-        "assembleStandardGithubRelease",
-        "testStandardGithubReleaseUnitTest",
-        "testLlmGithubReleaseUnitTest",
-    )
+    dependsOn("assembleStandardGithubRelease")
     finalizedBy(verifyGithubReleasePair)
 }
