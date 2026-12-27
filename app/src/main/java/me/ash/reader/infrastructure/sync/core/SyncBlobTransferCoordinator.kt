@@ -34,6 +34,8 @@ class SyncBlobTransferCoordinator @Inject constructor(
     /** 日志在本机校验后查询断点；快照复用探测持久副本时取得的状态，包括确认为空的断点。 */
     internal class Upload(
         val request: Request,
+        /** 补查按副本标记完成，不能用其他身份的回执完成本轮补查。 */
+        val expectedReplica: String? = null,
         val status: suspend () -> SyncBlobStatusWire? = {
             request.authorize()
             request.session.getBlobStatus(request.manifest.hash)
@@ -61,6 +63,9 @@ class SyncBlobTransferCoordinator @Inject constructor(
             }
         } else {
             require(ack.syncSpaceId == request.syncSpaceId && ack.hash == manifest.hash)
+            check(input.expectedReplica == null || input.expectedReplica == ack.replicaId) {
+                "Blob replica differs from negotiated endpoint"
+            }
             // 存储层统一检查协议版本、持久身份、清单长度并保留保管代次。
             blobState.recordPersistedAck(ack)
         }

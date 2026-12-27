@@ -10,7 +10,11 @@ import dagger.multibindings.IntoSet
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.toList
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import me.ash.reader.infrastructure.sync.core.SyncApplyDeferredException
 import me.ash.reader.infrastructure.sync.core.SyncBusinessProjectionExtension
@@ -20,6 +24,7 @@ import me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext
 import me.ash.reader.infrastructure.sync.core.SyncGenesisCut
 import me.ash.reader.infrastructure.sync.core.SyncGenesisProjectionEntity
 import me.ash.reader.infrastructure.sync.core.SyncJoinBaselineInput
+import me.ash.reader.infrastructure.sync.core.SyncLegacyChatReceiver
 import me.ash.reader.infrastructure.sync.core.SyncMutationType
 import me.ash.reader.infrastructure.sync.core.SyncOperationEntity
 import me.ash.reader.infrastructure.sync.core.SyncOperationWireCodec
@@ -40,7 +45,7 @@ class LlmSyncBusinessProjection @Inject internal constructor(
     private val liveChatDatabase: LlmChatDatabase,
     private val index: LlmProjectionIndex,
     private val entities: LlmProjectionEntities,
-) : SyncBusinessProjectionExtension {
+) : SyncBusinessProjectionExtension, SyncLegacyChatReceiver {
     private val chatDatabase get() = SyncFrozenSourceContext.database(liveChatDatabase, "chat")
     @Inject internal lateinit var attachments: LlmProjectionAttachments
     @Inject internal lateinit var genesis: LlmProjectionGenesis
@@ -244,31 +249,55 @@ class LlmSyncBusinessProjection @Inject internal constructor(
 
     /** 真实操作单独保存签名回执，不再通过 ID 前缀决定是否按快照处理。 */
     override suspend fun apply(operation: SyncOperationEntity) {
+        val prepared = prepare(operation) ?: return
+        write(listOf(prepared))
+    }
+
+    /** 先在 Reader 侧按同一授权视图准备胜者与正文，全部就绪后再原子写入 Chat。 */
+    override suspend fun applyLegacyChat(operations: Flow<SyncOperationEntity>) {
+        write(operations.mapNotNull { prepare(it) }.toList())
+    }
+
+    override fun legacyChatReferences(type: String, payload: JsonObject) = LlmSnapshotBodyField.joinReferences(type, payload)
+
+    override suspend fun legacyChatBounds(space: String) = chatDatabase.syncProjectionGenesisCutDao().listJoinBounds(space)
+
+    private data class Prepared(val row: LlmProjectionRecord, val receipt: LlmSyncApplyJournalEntity)
+
+    /** Chat 已提交但 Reader 回滚时重建字段与正文图，不再次覆盖后续本机编辑。 */
+    private suspend fun prepare(operation: SyncOperationEntity): Prepared? {
         if (!owns(operation.entityType)) throw SyncApplyDeferredException("Unsupported AI_HISTORY entity")
         val subject = LlmProjectionSubject.operation(operation)
-        if (operation.operationType != SyncMutationType.GLOBAL_DELETE.name && index.deleted(subject)) return
-        val journal = chatDatabase.syncApplyJournalDao()
+        if (operation.operationType != SyncMutationType.GLOBAL_DELETE.name && index.deleted(subject)) return null
         val previous = pagedOperationMerge.journal(operation.operationId)
         val encoded = SyncOperationWireCodec.encode(SyncOperationWireCodec.toWire(operation))
         check(previous == null || previous.operationJson == encoded) { "DOT_COLLISION in Chat apply journal" }
         if (operation.operationType == SyncMutationType.GLOBAL_DELETE.name) {
             // Chat 已提交后若 Reader 回滚，仍须重建墓碑及引用清理。
             pagedDeletion.operation(operation)
-            return
+            return null
         }
 
         val merged = pagedOperationMerge.winningPayload(operation)
         val payload = attachments.materialize(subject, merged)
-        // 即使 Chat 已提交，Reader 也要恢复字段和正文图；不能再次覆盖后续本地编辑。
-        if (previous?.materialized == true) return
+        if (previous?.materialized == true) return null
         val record = index.prepare(subject, payload, page = null)
+        val receipt = LlmSyncApplyJournalEntity(
+            operationId = operation.operationId, syncSpaceId = operation.syncSpaceId, entityType = operation.entityType,
+            entitySyncId = operation.entitySyncId, entityGeneration = operation.entityGeneration, operationJson = encoded,
+        )
+        return Prepared(record, receipt)
+    }
+
+    /** 任一父行、外键或正文缺失均回滚整段，不让子项未提交时父行单独可见。 */
+    private suspend fun write(batch: List<Prepared>) {
+        if (batch.isEmpty()) return
         chatDatabase.withTransaction {
-            entities.write(record)
-            journal.insert(LlmSyncApplyJournalEntity(
-                operationId = operation.operationId, syncSpaceId = operation.syncSpaceId,
-                entityType = operation.entityType, entitySyncId = operation.entitySyncId,
-                entityGeneration = operation.entityGeneration, operationJson = encoded,
-            ))
+            val journal = chatDatabase.syncApplyJournalDao()
+            for (item in batch) {
+                entities.write(item.row)
+                journal.insert(item.receipt)
+            }
         }
     }
 

@@ -32,8 +32,17 @@ data class SyncProjectionGenesisCutEntity(
     val capturedAt: Long,
 )
 
+/** 本机入组的候选日志上界，不表示任何副本已接收或持久化。 */
+data class SyncJoinAuthorBound(val actorIncarnationId: String, val throughSequence: Long)
+
 @Dao
 interface SyncProjectionGenesisCutDao {
+    /** 分页入组每条实体各有回执；在 Chat 内合并，只需按作者链核对一次 Reader。 */
+    @Query("""SELECT actorIncarnationId, MAX(sequence) AS throughSequence FROM sync_projection_genesis_cut
+        WHERE syncSpaceId=:space AND crossDbCutId GLOB 'join-baseline:?*' AND replicationLaneId='AI_HISTORY'
+        GROUP BY actorIncarnationId""")
+    suspend fun listJoinBounds(space: String): List<SyncJoinAuthorBound>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAll(values: List<SyncProjectionGenesisCutEntity>)
 

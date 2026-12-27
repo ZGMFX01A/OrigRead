@@ -1,9 +1,11 @@
 package me.ash.reader.llm.chat.data
 
+import kotlinx.serialization.json.JsonObject
 import me.ash.reader.infrastructure.sync.core.SyncBlobDurability
 import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
 import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec.TextTarget
 import me.ash.reader.infrastructure.sync.core.SyncPayloadBlobRefWire
+import me.ash.reader.infrastructure.sync.core.legacyFields
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 
 /** 正文从即时投影到延迟补齐都按同一组实体、引用用途和业务字段定位。 */
@@ -62,10 +64,26 @@ internal enum class LlmSnapshotBodyField(val type: SyncEntityType, val kind: Str
 
         /** 先检查整组引用再登记 Reader 图；工具结果、会话附件和旧版内联文本沿用原路径。 */
         fun references(type: String, payload: String): List<SyncPayloadBlobRefWire> =
-            SyncBlobPayloadCodec.references(payload).onEach { ref ->
-                check(target(type, ref.referenceKind).field == ref.field) {
-                    "SNAPSHOT_BODY_REFERENCE_MISMATCH: $type/${ref.referenceKind}/${ref.field}"
-                }
+            SyncBlobPayloadCodec.references(payload).onEach { requireTarget(type, it) }
+
+        /** 旧版外层清单来自活库，内层才是冻结字段。只合并传输义务，不改写原始操作或候选。 */
+        internal fun joinReferences(type: String, root: JsonObject): List<SyncPayloadBlobRefWire> {
+            val outer = SyncBlobPayloadCodec.references(root)
+            val fields = root.legacyFields() ?: return outer
+            val byKind = linkedMapOf<String, SyncPayloadBlobRefWire>()
+            for (ref in SyncBlobPayloadCodec.references(fields) + outer) {
+                requireTarget(type, ref)
+                val previous = byKind.put(ref.referenceKind, ref)
+                check(previous == null || previous == ref) { "AI_HISTORY_BLOB_CONFLICT: ${ref.referenceKind}" }
             }
+            return byKind.values.toList()
+        }
+
+        /** 传输和实际写列共用唯一的用途校验。 */
+        private fun requireTarget(type: String, ref: SyncPayloadBlobRefWire) {
+            check(target(type, ref.referenceKind).field == ref.field) {
+                "SNAPSHOT_BODY_REFERENCE_MISMATCH: $type/${ref.referenceKind}/${ref.field}"
+            }
+        }
     }
 }

@@ -55,7 +55,7 @@ class ReaderOperationBuilder @Inject constructor(
     internal suspend fun commitExternal(
         draft: SyncOutboxEntity,
         now: Long,
-        verify: (SyncPayloadBlobRefWire) -> Unit,
+        verifiedReferences: (SyncOutboxEntity) -> List<SyncPayloadBlobRefWire>,
     ) {
         val existing = findDot(draft)
         if (existing != null) {
@@ -66,8 +66,8 @@ class ReaderOperationBuilder @Inject constructor(
             }
             return
         }
-        val references = SyncBlobPayloadCodec.references(draft.payloadJson)
-        references.forEach(verify)
+        // 外部写者拥有历史载荷格式；只在首次提交前核验文件，重入不得恢复已解除的实体引用。
+        val references = verifiedReferences(draft)
         database.withTransaction {
             val author = currentAuthor(draft, authority.history(draft.syncSpaceId))
             val operation = buildOperation(draft, author, now)
@@ -154,6 +154,15 @@ class ReaderOperationBuilder @Inject constructor(
                 ownerEntitySyncId = op.entitySyncId, ownerEntityGeneration = op.entityGeneration,
                 referenceKind = ref.referenceKind, hash = ref.manifest.hash, now = op.createdAt,
             )
+            retain(op, ref)
+        }
+    }
+
+    /** 旧签名只补日志边，不恢复已被编辑或删除的业务归属；字节仍需由传输层验真。 */
+    internal suspend fun retainJoin(op: SyncOperationEntity, references: List<SyncPayloadBlobRefWire>) {
+        check(database.inTransaction())
+        for (ref in references) {
+            blobs.registerManifest(ref.manifest)
             retain(op, ref)
         }
     }

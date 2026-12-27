@@ -2,6 +2,8 @@ package me.ash.reader.llm.chat.data
 
 import javax.inject.Inject
 import me.ash.reader.infrastructure.sync.core.SyncApplyDeferredException
+import me.ash.reader.infrastructure.sync.core.SyncMissingParentException
+import me.ash.reader.infrastructure.sync.core.SyncPagedEntityDependencies
 import me.ash.reader.infrastructure.sync.identity.SyncCanonicalIdentity
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 
@@ -22,7 +24,8 @@ internal class LlmCascadeRows @Inject constructor(private val database: LlmChatD
             JOIN ${table(name)} parent ON parent.id=m.localId
             WHERE m.syncSpaceId=? AND m.entityType=? AND m.syncId=?"""
         return sql.query(statement, arrayOf(space, name, syncId)).use { cursor ->
-            if (!cursor.moveToFirst()) throw SyncApplyDeferredException("Missing $name entity $syncId")
+            if (!cursor.moveToFirst()) throw SyncMissingParentException("Missing $name entity $syncId",
+                SyncPagedEntityDependencies.Parent(name, syncId, null))
             cursor.getString(0)
         }
     }

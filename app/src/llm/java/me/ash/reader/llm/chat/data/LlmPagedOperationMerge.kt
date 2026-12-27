@@ -144,7 +144,12 @@ internal class LlmPagedOperationMerge @Inject constructor(
         internal fun incomingFields(operation: SyncOperationEntity): Map<String, List<SyncFieldCandidate>> {
             val fields = SyncPayloadMerge.candidates(listOf(operation))
             val refs = fields["blobRefs"]?.single() ?: return fields
-            LlmSnapshotBodyField.references(operation.entityType, """{"blobRefs":${refs.valueJson}}""")
+            // 会话预检可能早于预取，先拒绝内外层冲突，不能靠本机已有文件绕过原件核对。
+            if (operation.legacyJoinFields() != null) {
+                LlmSnapshotBodyField.joinReferences(operation.entityType, ReaderFieldPayload.parse(operation.payloadJson))
+            } else {
+                LlmSnapshotBodyField.references(operation.entityType, """{"blobRefs":${refs.valueJson}}""")
+            }
             return fields
         }
 

@@ -200,6 +200,9 @@ internal class SyncRemoteWindow(
     private val localPolicy: Map<String, String> = peer.localPolicy,
 ) {
     private lateinit var state: SyncStateVectorResponse
+    val localDeviceId get() = peer.negotiation.localDeviceId
+    /** 回退后服务端可沿用副本 ID；补件进度必须与本次向量所属历史一致。 */
+    val serverEpoch get() = (state.serverCursor ?: peer.negotiation.serverCursor)?.serverEpoch
     val policy get() = state.policyByLane
     val lanes get() = peer.capabilities.replicationLanes.filter { policy.enabled(it) }.toSet()
     val paused get() = policy.filterValues { it != "ENABLED" }.keys.toList()

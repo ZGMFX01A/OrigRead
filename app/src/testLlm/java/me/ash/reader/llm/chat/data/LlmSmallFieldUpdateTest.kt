@@ -63,6 +63,22 @@ class LlmSmallFieldUpdateTest {
         assertThrows(SyncApplyDeferredException::class.java) { LlmSmallFieldUpdate.change("tool_call", title) }
     }
 
+    /** 旧版签名保留两份相同索引只产生一次字节传输；冲突或错列必须在访问文件前失败。 */
+    @Test fun oldJoinTransportRequiresIdenticalCommitmentsAndExactFields() {
+        val target = LlmSnapshotBodyField.TOOL_RESULT
+        val ref = SyncBlobPayloadCodec.utf8TextReference(target, "结果")
+        val inner = Json.encodeToString(listOf(ref))
+        val same = Json.parseToJsonElement("""{"fields":{"blobRefs":$inner},"blobRefs":$inner}""").jsonObject
+        assertEquals(listOf(ref), LlmSnapshotBodyField.joinReferences("tool_call", same))
+        val other = Json.encodeToString(listOf(SyncBlobPayloadCodec.utf8TextReference(target, "另一份")))
+        val conflict = Json.parseToJsonElement("""{"fields":{"blobRefs":$inner},"blobRefs":$other}""").jsonObject
+        assertThrows(IllegalStateException::class.java) { LlmSnapshotBodyField.joinReferences("tool_call", conflict) }
+        assertThrows(IllegalStateException::class.java) { LlmSnapshotBodyField.joinReferences("context_ref", same) }
+        val invalid = Json.encodeToString(listOf(ref.copy(field = "argumentsJson")))
+        val wrong = Json.parseToJsonElement("""{"fields":{"blobRefs":$invalid}}""").jsonObject
+        assertThrows(IllegalStateException::class.java) { LlmSnapshotBodyField.joinReferences("tool_call", wrong) }
+    }
+
     /** 实际扩展只认关系实体的 RELATION_SET；实体快照、增量与原操作核销必须使用同一种变更。 */
     @Test fun snapshotAndOperationAgreeOnChatRelationshipMutations() {
         val chat = mock<LlmChatDatabase>()

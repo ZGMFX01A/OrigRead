@@ -209,6 +209,10 @@ interface SyncInboxDao : LocalMutationQueries {
     @androidx.room.RawQuery
     suspend fun listPendingPage(query: androidx.sqlite.db.SupportSQLiteQuery): List<SyncInboxPosition>
 
+    /** 仅续取本轮启用域内尚未投影的原件，已确认和已拒绝的日志不进入预取。 */
+    @androidx.room.RawQuery
+    suspend fun listPendingPayloads(query: androidx.sqlite.db.SupportSQLiteQuery): List<SyncInboxOperationEntity>
+
     @Query("SELECT * FROM sync_inbox_operation WHERE syncSpaceId=:syncSpaceId AND state='PENDING' AND replicationLaneId NOT IN (:pausedLanes) ORDER BY replicationLaneId, actorIncarnationId, sequence LIMIT :limit")
     suspend fun listPendingAllowed(syncSpaceId: String, pausedLanes: List<String>, limit: Int): List<SyncInboxOperationEntity>
 

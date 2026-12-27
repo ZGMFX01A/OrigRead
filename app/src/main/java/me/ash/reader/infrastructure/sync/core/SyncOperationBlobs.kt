@@ -3,6 +3,17 @@ package me.ash.reader.infrastructure.sync.core
 import kotlinx.serialization.json.Json
 import me.ash.reader.infrastructure.sync.identity.SyncEntityType
 
+/** 只有旧版 Chat UPSERT 可在冻结 fields 中签入传输索引，其他域和未知版本只读外层。 */
+internal fun AndroidSyncBusinessApplier.operationReferences(op: SyncOperationEnvelope): List<SyncPayloadBlobRefWire> {
+    if (op.replicationLaneId == SyncReplicationLane.AI_HISTORY.wireName && op.operationType == SyncMutationType.UPSERT.name &&
+        op.schemaVersion == JOIN_SCHEMA && op.payloadSchemaVersion == JOIN_SCHEMA && op.entityType in CHAT_DEPENDENCIES) {
+        val root = ReaderFieldPayload.parse(op.payloadJson)
+        if (root.legacyFields() != null) return legacyChatReferences(op.entityType, root)
+        return SyncBlobPayloadCodec.references(root)
+    }
+    return SyncBlobPayloadCodec.references(op.payloadJson)
+}
+
 /** 操作引用先按投影要求分流，再按内容分组；队列只跨本轮日志和维护阶段。 */
 internal class SyncOperationBlobs(
     private val view: SyncRemoteWindow,
@@ -14,7 +25,19 @@ internal class SyncOperationBlobs(
 
     /** 必需内容在推送日志之前先上传。 */
     suspend fun upload(batch: List<SyncOperationEnvelope>) {
-        for (blob in group(partition(batch, uploads))) upload(blob, io.authority)
+        for (blob in group(partition(batch, uploads, view.localDeviceId))) upload(blob, io.authority)
+    }
+
+    /** 已确认的旧日志不再推送；仅对其签名字段中的真拥有者预约，分块前复核原授权和暂停策略。 */
+    suspend fun restoreJoin(op: SyncOperationEntity, refs: List<SyncPayloadBlobRefWire>, checkAuthor: suspend () -> Unit) {
+        val authorize: suspend () -> Unit = {
+            checkAuthor()
+            io.authority.authorize(setOf(op.replicationLaneId), view)
+        }
+        for (blob in group(owned(SyncOperationWireCodec.toWire(op), refs))) {
+            authorize()
+            io.upload(blob, SyncUploadKind.JOIN, authorize)
+        }
     }
 
     /** 未知操作版本由业务应用器判定，不能按本机旧格式读取其附件。 */
@@ -30,22 +53,27 @@ internal class SyncOperationBlobs(
     private fun partition(
         batch: List<SyncOperationEnvelope>,
         lazy: MutableMap<String, List<SyncOwnedBlob>>,
+        sender: String? = null,
     ): List<SyncOwnedBlob> {
         val required = mutableListOf<SyncOwnedBlob>()
         for (op in batch) {
             if (!view.policy.enabled(op.replicationLaneId)) continue
-            val refs = SyncBlobPayloadCodec.references(op.payloadJson)
+            val refs = business.operationReferences(op)
             if (refs.isEmpty()) continue
-            val blobs = refs.map { ref ->
-                val owner = SyncBlobReferenceWire(op.replicationLaneId, op.entityType, op.entitySyncId,
-                    op.entityGeneration, ref.referenceKind, ref.manifest.hash)
-                SyncOwnedBlob(ref.manifest, listOf(owner))
-            }
-            if (refs.all { business.canApplyWithoutBlob(op.entityType, it.referenceKind) }) {
+            val blobs = owned(op, refs)
+            // 元数据可先展示不代表发送方可缺件。本人签发的日志必须先取得原件持久回执。
+            if (op.authorDeviceId != sender && refs.all { business.canApplyWithoutBlob(op.entityType, it.referenceKind) }) {
                 lazy[op.operationId] = blobs
             } else required += blobs
         }
         return required
+    }
+
+    /** 普通发送和历史缺件重连使用相同的原始实体、代次和用途。 */
+    private fun owned(op: SyncOperationEnvelope, refs: List<SyncPayloadBlobRefWire>) = refs.map { ref ->
+        val owner = SyncBlobReferenceWire(op.replicationLaneId, op.entityType, op.entitySyncId,
+            op.entityGeneration, ref.referenceKind, ref.manifest.hash)
+        SyncOwnedBlob(ref.manifest, listOf(owner))
     }
 
     /** 合并相同内容的拥有者，保留每个引用的授权域供消费前复核。 */
@@ -67,7 +95,7 @@ internal class SyncOperationBlobs(
         val lanes = blob.owners.mapTo(mutableSetOf()) { it.replicationLaneId }
         val authorize: suspend () -> Unit = { auth.authorize(lanes, view) }
         authorize()
-        io.upload(blob, snapshot = false, authorize = authorize)
+        io.upload(blob, SyncUploadKind.OPERATION, authorize)
     }
 
     /** 元数据应用后补齐下载队列。 */
@@ -128,7 +156,7 @@ internal class SyncSnapshotBlobs(
     suspend fun upload(index: SyncSnapshotBlobIndex, authorize: suspend () -> Unit) {
         for (blob in decode(index, local = true)) {
             authorize()
-            io.upload(blob, snapshot = true, authorize = authorize)
+            io.upload(blob, SyncUploadKind.SNAPSHOT, authorize)
         }
     }
 

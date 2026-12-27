@@ -43,13 +43,20 @@ class SyncMaintenanceSchedule @Inject constructor(private val database: AndroidD
     companion object {
         /** 维护时间属于指定空间，不属于所有账户共享的业务配置。 */
         private const val KEY_PREFIX = "sync-maintenance:"
+        /** 补查位置与日常维护时钟独立；空间 ID 作为完整后缀，不按冒号切分。 */
+        private const val JOIN_PREFIX = "sync-join-attachments:"
+        internal fun joinKey(space: String) = JOIN_PREFIX + space
 
         /** 保留已有键格式；空间 ID 自身可含冒号，不能按分隔符推算归属。 */
         private fun keyFor(space: String, local: Boolean) = if (local) "${KEY_PREFIX}local:$space" else "$KEY_PREFIX$space"
 
         /** 未识别的配置键仍按全局业务数据保护，维护键仅受实际所属空间的围栏约束。 */
-        internal fun protectedBy(key: String?, space: String): Boolean =
-            key == null || !key.startsWith(KEY_PREFIX) || key == keyFor(space, true) || key == keyFor(space, false)
+        internal fun protectedBy(key: String?, space: String): Boolean = when {
+            key == null -> true
+            key.startsWith(KEY_PREFIX) -> key == keyFor(space, true) || key == keyFor(space, false)
+            key.startsWith(JOIN_PREFIX) -> key == joinKey(space)
+            else -> true
+        }
 
         /** 原每日机会窗口，LAN 和 Cloud 共用在线键。 */
         private const val MAINTENANCE_INTERVAL_MS = 24L * 60L * 60L * 1000L

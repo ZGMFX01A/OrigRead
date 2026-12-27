@@ -2,7 +2,9 @@ package me.ash.reader.infrastructure.sync.core
 
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
@@ -24,7 +26,7 @@ import me.ash.reader.infrastructure.website.WebsiteRuleRepository
  * 协调器捕获后会将该操作置为 DEFERRED 状态，保留在 Ingestion 待处理列表中，
  * 绝不会误将未完全应用的操作推进至 AppliedCoverage。
  */
-class SyncApplyDeferredException(message: String) : IllegalStateException(message)
+open class SyncApplyDeferredException(message: String) : IllegalStateException(message)
 
 /**
  * Reader 业务数据库的 Received -> Applied 业务投影执行器。
@@ -47,7 +49,7 @@ class AndroidSyncBusinessApplier @Inject constructor(
     private val rssHubSubscriptionRepository: RssHubSubscriptionRepository,
     private val websiteParsePreferenceRepository: WebsiteParsePreferenceRepository,
     private val projectionExtensions: Set<@JvmSuppressWildcards SyncBusinessProjectionExtension> = emptySet(),
-) : SyncRemoteApplyHandler {
+) : SyncRemoteApplyHandler, SyncLegacyChatReceiver {
     @Inject lateinit var articleBodies: SyncArticleBodySelection
     @Inject lateinit var boundedArticles: SyncBoundedArticleRows
     @Inject lateinit var fieldRows: SyncFieldStateRows
@@ -190,6 +192,20 @@ class AndroidSyncBusinessApplier @Inject constructor(
         if (extension != null) return extension.apply(operation)
         throw SyncApplyDeferredException("Entity projection unavailable: ${operation.entityType}")
     }
+
+    /** 旧 Chat 反序段必须交给能在同一 Chat 事务内写入所有真实回执的扩展。 */
+    override suspend fun applyLegacyChat(operations: Flow<SyncOperationEntity>) {
+        legacyChat().applyLegacyChat(operations)
+    }
+
+    override fun legacyChatReferences(type: String, payload: JsonObject) = legacyChat().legacyChatReferences(type, payload)
+
+    /** 非 Chat 构建没有该库，也不会产生这类本机入组记录。 */
+    override suspend fun legacyChatBounds(space: String) =
+        projectionExtensions.filterIsInstance<SyncLegacyChatReceiver>().flatMap { it.legacyChatBounds(space) }
+
+    private fun legacyChat() = projectionExtensions.filterIsInstance<SyncLegacyChatReceiver>().singleOrNull()
+        ?: throw SyncApplyDeferredException("AI_HISTORY join projection unavailable")
 
     /** 拆分关系、正文和元数据，保证单个操作只解析一次主身份。 */
     private suspend fun library(operation: SyncOperationEntity) {

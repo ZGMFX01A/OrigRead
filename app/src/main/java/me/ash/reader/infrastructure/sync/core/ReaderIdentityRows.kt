@@ -103,6 +103,7 @@ internal class ReaderIdentityRows(
     /** 只有墓碑能把缺行解释为已消费的过期引用。 */
     private suspend fun missing(entity: ReaderEntityKey): Nothing? {
         if (deleted(entity)) return null
-        throw SyncApplyDeferredException("Waiting for ${entity.type} ${entity.id} generation ${entity.generation}")
+        throw SyncMissingParentException("Waiting for ${entity.type} ${entity.id} generation ${entity.generation}",
+            SyncPagedEntityDependencies.Parent(entity.type, entity.id, entity.generation))
     }
 }

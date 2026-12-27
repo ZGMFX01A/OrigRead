@@ -9,6 +9,8 @@ class SyncLocalCapture @Inject constructor(
     private val business: AndroidSyncBusinessApplier,
     private val signer: SyncOperationSigner,
 ) {
+    @Inject lateinit var legacyJoin: SyncLegacyJoinAttachments
+
     /** 正常推送只准备有界批次，随后固定本次日志上界。 */
     internal suspend fun prepare(peer: SyncSessionPeer): Boolean {
         val reader = builder.buildPending(peer.space, peer.limit, peer.now)
@@ -53,6 +55,7 @@ internal class SyncLogPush(
     /** 仅按远端明确声明的连续覆盖推进前缀，预算耗尽留待下一轮。 */
     suspend fun push() {
         val target = freeze()
+        restoreJoin(target)
         var batches = 0
         while (true) {
             output.authority.checkpoint()
@@ -69,6 +72,18 @@ internal class SyncLogPush(
         }
         // OWNER 收到尾日志才可能签发稳定证明。
         if (batches > 0) output.authority.exchange()
+    }
+
+    /** 只补同一远端历史已收齐而不再进入普通推送范围的旧附件，不能借此推进日志前缀。 */
+    private suspend fun restoreJoin(target: SyncCoverage) {
+        val lane = SyncReplicationLane.AI_HISTORY.wireName
+        if (!view.policy.enabled(lane)) return
+        val local = target[lane] ?: return
+        val remote = received[lane] ?: return
+        val bounds = local.mapValues { (actor, end) -> minOf(end, remote[actor] ?: 0L) }.filterValues { it > 0L }
+        if (bounds.isEmpty()) return
+        val destination = SyncLegacyJoinAttachments.Destination(peer, view.serverEpoch, output.blobs)
+        output.capture.legacyJoin.restore(peer.space, bounds, destination)
     }
 
     /** 发送前完成必需附件，回执完整验证后才能更新计数和前缀。 */

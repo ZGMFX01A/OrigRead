@@ -13,6 +13,10 @@ interface SyncDeviceTestGraph {
     /** 设备联调在正式协议进度回调内切换 LAN，精确复现同一轮 Cloud 会话。 */
     fun registry(): AndroidSyncEndpointRegistry
     fun operationBuilder(): ReaderOperationBuilder
+    fun runtime(): SyncRuntimeCoordinator
+    fun sessions(): AndroidSyncSessionCoordinator
+    fun allocator(): SyncOutboxAllocator
+    fun lanSpaces(): SyncLanSpaceRoutes
     fun signer(): SyncOperationSigner
     fun ledger(): AndroidSyncAuthLedgerService
     fun exporter(): SyncPagedSnapshotExport

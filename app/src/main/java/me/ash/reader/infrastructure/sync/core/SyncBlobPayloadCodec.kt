@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -20,8 +21,12 @@ object SyncBlobPayloadCodec {
     data class TextTarget(val field: String, val kind: String, val durability: SyncBlobDurability)
 
     /** 旧版内联正文没有引用；有声明的载荷必须能完整解码，不能当作无附件继续发送。 */
-    fun references(payloadJson: String): List<SyncPayloadBlobRefWire> {
-        val refs = json.parseToJsonElement(payloadJson).jsonObject["blobRefs"] ?: return emptyList()
+    fun references(payloadJson: String): List<SyncPayloadBlobRefWire> =
+        references(json.parseToJsonElement(payloadJson).jsonObject)
+
+    /** 仅解码指定层的原始清单，是否允许读取内层由持有版本和实体类型的调用方决定。 */
+    internal fun references(payload: JsonObject): List<SyncPayloadBlobRefWire> {
+        val refs = payload["blobRefs"] ?: return emptyList()
         if (refs == JsonNull) return emptyList()
         require(refs is JsonArray) { "Operation blobRefs must be an array" }
         return json.decodeFromJsonElement(ListSerializer(SyncPayloadBlobRefWire.serializer()), refs)

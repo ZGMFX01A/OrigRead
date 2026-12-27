@@ -16,6 +16,16 @@ class SyncBlobResources @Inject constructor(
 /** 同一个内容可有多个拥有者，是否允许稍后补齐须按每个引用判定。 */
 internal data class SyncOwnedBlob(val manifest: SyncBlobManifestWire, val owners: List<SyncBlobReferenceWire>)
 
+/** 推送前置条件和副本凭据随来源而异。 */
+internal enum class SyncUploadKind {
+    /** 普通日志必须首先验证本机文件。 */
+    OPERATION,
+    /** 快照允许复用远端已有的完整副本。 */
+    SNAPSHOT,
+    /** 已收日志只补正文，须取得当前协商副本的持久凭据。 */
+    JOIN,
+}
+
 /** 日志和快照共用分块、落盘和所有者处理，快照可复用对端已有的持久副本。 */
 internal class SyncSessionBlobIO(
     private val peer: SyncSessionPeer,
@@ -30,9 +40,10 @@ internal class SyncSessionBlobIO(
     private val transfer = resources.transfer
 
     /** 队列在进入此方法前按日志拥有者或快照发布范围授权，首个请求前不再跨越挂起点。 */
-    suspend fun upload(blob: SyncOwnedBlob, snapshot: Boolean, authorize: suspend () -> Unit) {
+    suspend fun upload(blob: SyncOwnedBlob, kind: SyncUploadKind, authorize: suspend () -> Unit) {
         val manifest = blob.manifest
         val caps = peer.capabilities
+        val snapshot = kind == SyncUploadKind.SNAPSHOT
         if (!snapshot) check(caps.blobTransfer) { "Remote endpoint does not support required Blob transfer" }
         if (caps.blobUploadReservations) {
             // 预约必须携带真实拥有者；它并不授予后续状态查询或 PUT 的权限。
@@ -40,15 +51,7 @@ internal class SyncSessionBlobIO(
         }
         if (!caps.blobTransfer) return missingReplica(manifest, "endpoint cannot persist")
         val request = request(manifest, authorize) { progress.sent(it) }
-        val upload = if (snapshot) {
-            if (caps.blobUploadReservations) authorize()
-            // 快照允许本地没有正文，先检查远端持久副本；未完成的同一次响应可用于续传。
-            val status = peer.session.getBlobStatus(manifest.hash)
-            if (status?.isDurableCopyOf(manifest) == true) return
-            SyncBlobTransferCoordinator.Upload(request) { status }
-        } else {
-            SyncBlobTransferCoordinator.Upload(request)
-        }
+        val upload = pendingUpload(kind, request) ?: return
         val source = localSource(blob)
         if (source == null) {
             check(snapshot) { "Local operation references an unavailable Blob" }
@@ -56,6 +59,28 @@ internal class SyncSessionBlobIO(
         }
         transfer.upload(upload, source)
         progress.report("SYNCING_BLOBS")
+    }
+
+    /** 已确认日志和快照允许先核对远端副本；不完整时沿用同一次探测断点。 */
+    private suspend fun pendingUpload(kind: SyncUploadKind, request: Request): SyncBlobTransferCoordinator.Upload? {
+        if (kind == SyncUploadKind.OPERATION) return SyncBlobTransferCoordinator.Upload(request)
+        if (peer.capabilities.blobUploadReservations) request.authorize()
+        val status = peer.session.getBlobStatus(request.manifest.hash)
+        val replica = peer.negotiation.remoteDeviceId.takeIf { kind == SyncUploadKind.JOIN }
+        if (status?.isDurableCopyOf(request.manifest) == true) {
+            if (replica != null) confirmJoinCopy(status, replica)
+            return null
+        }
+        return SyncBlobTransferCoordinator.Upload(request, replica) { status }
+    }
+
+    /** 只将服务端实报的持久身份、大小和时间记入当前空间；不借用旧历史或其他端点的回执。 */
+    private suspend fun confirmJoinCopy(status: SyncBlobStatusWire, replica: String) {
+        check(status.replicaId == replica) { "Blob replica differs from negotiated endpoint" }
+        resources.state.recordPersistedAck(SyncBlobPersistedAckWire(
+            syncSpaceId = peer.space, hash = status.hash, replicaId = replica,
+            totalBytes = status.totalBytes, persistedAt = checkNotNull(status.persistedAt),
+        ))
     }
 
     /** 所有拥有者都没有可流式读取的文件时，才向扩展域读取内存副本。 */

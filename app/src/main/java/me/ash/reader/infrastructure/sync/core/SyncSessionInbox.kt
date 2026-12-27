@@ -33,10 +33,17 @@ class SyncSessionInbox @Inject constructor(
         }
     }
 
-    /** 待应用记录可能来自断线前的页面；损坏的持久化操作不可跳过。 */
+    /** 已 ACK 日志不会重拉，反序段的必需原件可能在后续页；不以本页已应用数判断结束。 */
     internal suspend fun fetchPending(peer: SyncSessionPeer, view: SyncRemoteWindow, blobs: SyncOperationBlobs) {
-        val batch = pending(peer.space, view.paused, peer.limit).map { SyncOperationWireCodec.decode(it.operationJson) }
-        blobs.fetch(batch)
+        val request = SyncProjectionRequest(space = peer.space, limit = peer.limit, policy = view.policy)
+        var page = pending(peer.space, view.paused, peer.limit)
+        while (page.isNotEmpty()) {
+            blobs.fetch(page.map { SyncOperationWireCodec.decode(it.operationJson) })
+            if (page.size < peer.limit) return
+            val last = page.last()
+            val cursor = SyncInboxPosition(last.operationId, last.replicationLaneId, last.actorIncarnationId, last.sequence)
+            page = database.syncInboxDao().listPendingPayloads(request.payloadAfter(cursor))
+        }
     }
 
     /** ACK 后按当前持久状态批量筛选，历史拒绝重放不下载正文，保留原始传输顺序。 */

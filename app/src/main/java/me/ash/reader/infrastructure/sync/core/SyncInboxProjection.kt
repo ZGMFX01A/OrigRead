@@ -19,11 +19,16 @@ data class SyncProjectionRequest(
     val policy: Map<String, String> = emptyMap(),
     val sharedConfigDeferred: Boolean = false,
 ) {
-    /** 以最后一个 Dot 做续读键。列表长度只决定占位符数量，域名和游标均按值绑定。 */
-    internal fun pageAfter(last: SyncInboxPosition?): SimpleSQLiteQuery {
+    /** 业务投影只读取轻量主键，待补附件才按相同顺序读取原始签名信封。 */
+    internal fun pageAfter(last: SyncInboxPosition?) = pendingAfter(last, "operationId,replicationLaneId,actorIncarnationId,sequence")
+
+    internal fun payloadAfter(last: SyncInboxPosition) = pendingAfter(last, "*")
+
+    /** 以最后一个 Dot 做续读键。列名由上方固定投影选择，域名和游标均按值绑定。 */
+    private fun pendingAfter(last: SyncInboxPosition?, columns: String): SimpleSQLiteQuery {
         val paused = policy.filterValues { it != "ENABLED" }.keys
         val exclude = if (paused.isEmpty()) "" else "AND replicationLaneId NOT IN (${paused.joinToString { "?" }})"
-        val sql = """SELECT operationId,replicationLaneId,actorIncarnationId,sequence
+        val sql = """SELECT $columns
             FROM sync_inbox_operation WHERE syncSpaceId=? AND state='PENDING'
               AND (replicationLaneId,actorIncarnationId,sequence) > (?,?,?) $exclude
             ORDER BY replicationLaneId,actorIncarnationId,sequence LIMIT ?"""
@@ -41,7 +46,7 @@ internal class SyncInboxProjection(
     private val space = request.space
     private val now = request.now
     private val inbox = database.syncInboxDao()
-    private val applied = mutableListOf<String>()
+    private val applied = linkedSetOf<String>()
     private val deferred = mutableListOf<String>()
     private val failed = mutableListOf<String>()
 
@@ -54,7 +59,9 @@ internal class SyncInboxProjection(
             if (page.isEmpty()) break
             after = page.last()
             for (row in page) {
-                if (applied.size == request.limit) break
+                // 旧入组的依赖段可能跨页，不能拆分同一事务的回执或再次处理本页的已完成行。
+                if (applied.size >= request.limit) break
+                if (row.operationId in applied) continue
                 project(row, handler)
             }
         }
@@ -77,11 +84,27 @@ internal class SyncInboxProjection(
         }
         try {
             if (database.withTransaction { commit(row, op, handler) }) applied += id
+        } catch (missing: SyncMissingParentException) {
+            // 只有真实的父行缺失才尝试旧入组恢复，普通依赖和业务失败走原来的诊断路径。
+            recoverJoin(row, missing, handler)
         } catch (error: Exception) {
             // 取消由会话处理。实际投影失败必须留下可定位的错误，不伪装成依赖延迟。
             if (error is CancellationException) throw error
             recordProjectionError(id, error)
         }
+    }
+
+    /** 新事务未找到合法连续段时保留首次诊断；业务错误和取消不能解释为正常延期。 */
+    private suspend fun recoverJoin(row: SyncInboxPosition, missing: SyncMissingParentException, handler: SyncRemoteApplyHandler) {
+        val ids = try {
+            SyncLegacyJoin(database, authority, request).recover(row, missing, handler)
+        } catch (failure: Exception) {
+            // 事务回滚后记录整段阻塞原因，取消仍交会话处理。
+            if (failure is CancellationException) throw failure
+            recordProjectionError(row.operationId, failure)
+            return
+        }
+        if (ids == null) recordProjectionError(row.operationId, missing) else applied += ids
     }
 
     /** 缺依赖或确实被其他空间的安装围栏阻止时保留待办，不提前推进前缀。 */

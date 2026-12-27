@@ -25,6 +25,15 @@ class SyncMaintenanceScheduleTest {
         whenever(database.localConfigStateDao()).thenReturn(dao)
     }
 
+    /** 附件补查只属于完整的空间 ID；不能用冒号切分空间，也不能放行未知配置。 */
+    @Test fun joinAttachmentProgressOnlyBelongsToItsExactSpace() {
+        val key = "sync-join-attachments:a:b"
+        assertTrue(SyncMaintenanceSchedule.protectedBy(key, "a:b"))
+        assertFalse(SyncMaintenanceSchedule.protectedBy(key, "a"))
+        assertFalse(SyncMaintenanceSchedule.protectedBy(key, "b"))
+        assertTrue(SyncMaintenanceSchedule.protectedBy("user:$key", "other"))
+    }
+
     /** 同空间只有一个维护者；第二位等待者要读取前一个执行者提交的成功时间。 */
     @Test fun waitingPeerObservesCompletionAndSkips(): Unit = runBlocking {
         val finish = CompletableDeferred<Unit>()

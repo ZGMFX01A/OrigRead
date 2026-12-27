@@ -5,6 +5,11 @@ import javax.inject.Singleton
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import me.ash.reader.infrastructure.sync.core.ReaderOperationBuilder
+import me.ash.reader.infrastructure.sync.core.ReaderFieldPayload
+import me.ash.reader.infrastructure.sync.core.JOIN_SCHEMA
+import me.ash.reader.infrastructure.sync.core.SyncBlobPayloadCodec
+import me.ash.reader.infrastructure.sync.core.SyncPayloadBlobRefWire
+import me.ash.reader.infrastructure.sync.core.SyncReplicationLane
 import me.ash.reader.infrastructure.sync.core.SyncMutationType
 import me.ash.reader.infrastructure.sync.core.SyncOutboxEntity
 
@@ -25,12 +30,22 @@ class LlmOperationBuilder @Inject constructor(
         val outbox = chat.syncOutboxDao()
         val pending = outbox.listPending(syncSpaceId, limit)
         for (draft in pending) {
-            reader.commitExternal(resolve(draft), now, payloads::verify)
+            reader.commitExternal(resolve(draft), now, ::verifiedReferences)
             check(outbox.markBuilt(draft.outboxId, now) == 1) {
                 "Chat outbox changed before confirmation: ${draft.outboxId}"
             }
         }
         pending.size
+    }
+
+    /** 升级前尚未签名的入组草稿仍须登记所有原件；普通操作沿用顶层清单。 */
+    private fun verifiedReferences(draft: SyncOutboxEntity): List<SyncPayloadBlobRefWire> {
+        val refs = if (draft.replicationLaneId == SyncReplicationLane.AI_HISTORY.wireName &&
+            draft.mutationType == SyncMutationType.UPSERT.name && draft.payloadSchemaVersion == JOIN_SCHEMA) {
+            LlmSnapshotBodyField.joinReferences(draft.entityType, ReaderFieldPayload.parse(draft.payloadJson))
+        } else SyncBlobPayloadCodec.references(draft.payloadJson)
+        refs.forEach(payloads::verify)
+        return refs
     }
 
     /** 删除只携带原协议规定的删除标志，其他载荷在进入 Reader 写事务之前解析跨库引用。 */

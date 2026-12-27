@@ -118,6 +118,37 @@ class LlmOutboxCommitDeviceTest {
     /** 分页切点后的引用图变动不能替换冻结附件；按原记录键重入不重复分配。 */
     @Test fun pagedJoinKeepsFrozenChatBodiesAndOriginalDots(): Unit = fixture { verifyJoin(paged = true) }
 
+    /** 旧分配器把冻结字段包进 UPSERT.fields，活库引用清空时六种正文均没有外层传输清单。 */
+    @Test fun oldWrappedJoinRetainsSignedChatAttachments(): Unit = projectionFixture { projection ->
+        populateJoinHistory(chat, NOW)
+        val history = projection.prepareGenesis(SPACE, "baseline", NOW)
+        SyncBlobStateService(reader).clearMaterializedLaneReferences(SPACE, SyncReplicationLane.AI_HISTORY.wireName)
+        val entries = history.map { row ->
+            val draft = SyncOutboxDraft(entityType = row.entityType, entitySyncId = row.entitySyncId,
+                entityGeneration = row.generation, mutationType = SyncMutationType.UPSERT,
+                payloadJson = """{"fields":${row.fieldsJson}}""")
+            SyncOutboxAllocator.Entry(SyncReplicationLane.AI_HISTORY, draft)
+        }
+        val allocator = SyncOutboxAllocator(AndroidSyncRollbackWitnessStore(context))
+        val writer = SyncWritableActorContext(localAccountId = 1, syncSpaceId = SPACE, deviceId = actor.deviceId,
+            actorIncarnationId = actor.actorIncarnationId, lifecycleState = SyncSpaceLifecycleState.GENESIS_CAPTURING)
+        val drafts = chat.withTransaction {
+            allocator.allocate(chat.syncOutboxDao(), writer, SyncOutboxAllocator.Batch(entries))
+        }
+        assertEquals(entries.size, builder.buildPending(SPACE))
+        assertEquals(entries.size, SyncOperationSigner(reader, SyncDeviceSigningKeyStore()).signPending(SPACE))
+        val retained = mutableListOf<String>()
+        for (draft in drafts) {
+            val op = checkNotNull(committed(draft))
+            assertEquals(SyncOperationCanonicalizer.canonicalJson(draft.payloadJson), op.payloadJson)
+            assertTrue(SyncBlobPayloadCodec.references(op.payloadJson).isEmpty())
+            val refs = reader.syncBlobDao().listReferencesForOwner(SPACE, op.replicationLaneId, "__operation__", op.operationId, 0L)
+            retained += refs.map { it.referenceKind.removePrefix("payload:") }
+        }
+        assertEquals(listOf("citation_quote", "context_prompt_snapshot", "context_snapshot",
+            "conversation_article_original", "evidence_text", "tool_result"), retained.sorted())
+    }
+
     /** feed 的记录键自然排序早于 group。入组必须使父组先获得序号，重入不再分配。 */
     @Test fun pagedLibraryJoinAllocatesGroupBeforeItsFeed(): Unit = fixture {
         val pages = SyncPagedSnapshotStore(context)

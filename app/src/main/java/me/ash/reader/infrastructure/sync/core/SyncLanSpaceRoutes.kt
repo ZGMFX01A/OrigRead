@@ -29,6 +29,7 @@ class SyncLanSpaceRoutes @Inject constructor(
     @Inject lateinit var snapshots: SyncLanSnapshotRoutes
     @Inject lateinit var blobs: SyncLanBlobRoutes
     @Inject lateinit var policies: SyncLocalLanePolicy
+    @Inject lateinit var legacyJoin: SyncLegacyJoinAttachments
 
     /** 同一批次只读取本域需要的报文，正文 GET 不会先转换为字符串。 */
     internal suspend fun handle(call: LanSpaceCall): LanHttpResponse {
@@ -47,9 +48,18 @@ class SyncLanSpaceRoutes @Inject constructor(
     /** 协商、向量和覆盖回报具有固定请求方法，不接受跨方法复用。 */
     private suspend fun control(call: LanSpaceCall) = when (call.method to call.segments.getOrNull(3)) {
         "POST" to "session" -> negotiate(call)
-        "GET" to "state" -> lanJson(200, SyncLanRelay(database, call.space, ::policy).state())
+        "GET" to "state" -> state(call.space)
         "POST" to "coverage" -> SyncLanCoverage(database).report(call)
         else -> missing()
+    }
+
+    /** 公告可拉取历史之前恢复本机作者的旧签名引用；Blob GET 仍只接受正式的结构化授权。 */
+    private suspend fun state(space: String): LanHttpResponse {
+        val state = SyncLanRelay(database, space, ::policy).state()
+        val lane = SyncReplicationLane.AI_HISTORY.wireName
+        val retained = state.coverage.retained[lane]
+        if (state.policyByLane.enabled(lane) && !retained.isNullOrEmpty()) legacyJoin.restore(space, retained)
+        return lanJson(200, state)
     }
 
     /** 兼容号也必须出现在已验签的请求体中，不能只依靠请求头。 */
