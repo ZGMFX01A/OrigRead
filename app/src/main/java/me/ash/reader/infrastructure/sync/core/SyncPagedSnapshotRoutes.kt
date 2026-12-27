@@ -161,7 +161,7 @@ class SyncPagedSnapshotRoutes @Inject constructor(
     private suspend fun commit(stage: SyncPagedSnapshotJournal.Stage, manifest: SyncPagedSnapshotManifest): Response {
         check(stage.state in setOf("RECEIVING", "COMMITTING", "READY")) { "SNAPSHOT_CONFLICT: invalid receive journal state" }
         val now = System.currentTimeMillis()
-        store.verifyAndPublish(manifest, now)
+        store.publishReceived(manifest, now)
         journal.save(stage.copy(state = "COMMITTING", updatedAt = now))
         val binding = checkNotNull(database.syncRuntimeDao().findBindingBySpace(stage.space))
         // 安装错误继续暴露；COMMITTING 和完整页均保留，下一次重入恢复 Reader/Chat 的真实 journal。

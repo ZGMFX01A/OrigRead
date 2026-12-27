@@ -14,21 +14,28 @@ internal class SyncSnapshotReceivedIndex(
 
     /** 重建只清理派生表示；崩溃重试沿用同一 root 的已提交索引批次。 */
     fun build(manifest: SyncPagedSnapshotManifest) {
-        initialize(manifest)
-        for (lane in manifest.lanes) indexLane(manifest, lane)
+        val copied = initialize(manifest)
+        for (lane in manifest.lanes) if (lane != copied) indexLane(manifest, lane)
     }
 
-    /** 先发布不可安装状态，再有界清理；v2 标识禁止复用旧格式的半成品索引。 */
-    private fun initialize(manifest: SyncPagedSnapshotManifest) {
+    /** 复制只参与新接收的初始化。中断时仍为 CLEARING，重入从本包持久页重建，绝不混合行号与复制键。 */
+    private fun initialize(manifest: SyncPagedSnapshotManifest): SyncSnapshotLanePages? {
+        val bundle = manifest.snapshotBundleId
         val phase = "index-init:v2:${manifest.rootHash}"
-        if (store.find(manifest.snapshotBundleId)?.state == "INDEXING" && progress.cursor(manifest.snapshotBundleId, phase) == "DONE") return
-        progress.commit(SyncSnapshotBatchProgress.Batch(manifest.snapshotBundleId, phase, "CLEARING")) {
-            store.database.execSQL("UPDATE sync_paged_snapshot SET state='INDEXING' WHERE snapshot_bundle_id=?", arrayOf(manifest.snapshotBundleId))
+        val state = store.find(bundle)?.state
+        if (state == "INDEXING" && progress.cursor(bundle, phase) == "DONE") return null
+        progress.commit(SyncSnapshotBatchProgress.Batch(bundle, phase, "CLEARING")) {
+            store.database.execSQL("UPDATE sync_paged_snapshot SET state='INDEXING' WHERE snapshot_bundle_id=?", arrayOf(bundle))
+            store.database.execSQL("DELETE FROM sync_snapshot_batch_progress WHERE job_id=? AND phase LIKE 'index:%'", arrayOf(bundle))
         }
-        SyncSnapshotContentCleanup.index(store.database, manifest.snapshotBundleId)
-        progress.commit(SyncSnapshotBatchProgress.Batch(manifest.snapshotBundleId, phase, "DONE")) {
-            store.database.execSQL("DELETE FROM sync_snapshot_batch_progress WHERE job_id=? AND phase LIKE 'index:%'", arrayOf(manifest.snapshotBundleId))
+        SyncSnapshotContentCleanup.index(store.database, bundle)
+        val copied = if (state == "RECEIVING") SyncReceivedArticleIndex(store).copy(manifest) else null
+        progress.commit(SyncSnapshotBatchProgress.Batch(bundle, phase, "DONE")) {
+            // 已验证的完整域才能登记原协议行数；其余域继续沿用逐行解码和提交。
+            if (copied != null) store.database.execSQL("INSERT OR REPLACE INTO sync_snapshot_batch_progress VALUES(?,?,?)",
+                arrayOf(bundle, "index:v2:${manifest.rootHash}:${copied.replicationLaneId}", copied.recordCount.toString()))
         }
+        return copied
     }
 
     /** 逐行只准备一个有界 DTO 批次，单个合法大记录独占一个提交。 */

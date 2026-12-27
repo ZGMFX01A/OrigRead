@@ -39,7 +39,7 @@ class SyncPagedSnapshotTransfer @Inject constructor(private val store: SyncPaged
             }
         }
         options.authorize()
-        store.verifyAndPublish(manifest, options.now)
+        store.publishReceived(manifest, options.now)
     }
 
     /** 清单绑定后查询已接收的页号，补齐缺页才提交安装，不依赖内存发送计数。 */

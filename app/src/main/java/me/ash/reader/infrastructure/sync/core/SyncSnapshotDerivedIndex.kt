@@ -23,7 +23,8 @@ internal class SyncSnapshotDerivedIndex(private val database: SQLiteDatabase) {
         val args = arrayOf(input.target, input.source, input.lane, *keys.toTypedArray())
         for (table in SNAPSHOT_DERIVED_TABLES) {
             SyncSnapshotCancellation.checkpoint()
-            database.execSQL("INSERT OR REPLACE INTO $table SELECT ?,${copyColumns(table)} " +
+            // 与原记录同样仅补尚未复制的键；REPLACE 会穿透触发器，重置整包已占用字节。
+            database.execSQL("INSERT OR IGNORE INTO $table SELECT ?,${copyColumns(table)} " +
                 "FROM $table WHERE snapshot_bundle_id=? AND replication_lane_id=? AND record_key IN ($slots)", args)
         }
     }

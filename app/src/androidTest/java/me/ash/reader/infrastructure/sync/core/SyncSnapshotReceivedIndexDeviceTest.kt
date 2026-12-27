@@ -4,6 +4,7 @@ import android.database.sqlite.SQLiteConstraintException
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.Base64
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -121,8 +122,115 @@ class SyncSnapshotReceivedIndexDeviceTest {
         assertEquals(emptyList<Int>(), store.pageStatus(target).receivedPages.getValue(lane))
     }
 
+    /** 同源晋升可复用已验证的文章域，但目标的回执和页摘要必须独立成立。 */
+    @Test fun matchesEveryArticlePageBeforePublishingCopiedRows() = runBlocking {
+        val (source, target) = articleViews()
+        store.publishReceived(source, source.capturedAt)
+        store.publishReceived(target, target.capturedAt)
+        val phase = "index:copy:v2:$bundle:$ARTICLES"
+        val progress = SyncSnapshotBatchProgress(store.database)
+        checkNotNull(progress.cursor(promoted, phase))
+        assertEquals(target.lanes.single().recordCount.toString(), progress.cursor(promoted, "index:v2:${target.rootHash}:$ARTICLES"))
+        assertEquals(store.records(SyncPagedSnapshotStore.RecordFilter(bundle, ARTICLES)).toList(),
+            store.records(SyncPagedSnapshotStore.RecordFilter(promoted, ARTICLES)).toList())
+        assertEquals("VERIFIED", store.find(promoted)?.state)
+        assertUsage()
+    }
+
+    /** 旧版复制中断留下的错误预约须在打开时修正，不能让它妨碍新任务预约。 */
+    @Test fun restoresLegacyReservationOnOpen() = runBlocking {
+        val (source, target) = articleViews()
+        store.publishReceived(source, source.capturedAt)
+        store.publishReceived(target, target.capturedAt)
+        val db = store.database
+        db.execSQL("UPDATE sync_snapshot_resource_usage SET bytes=-1 WHERE bundle=?", arrayOf(promoted))
+        db.execSQL("UPDATE sync_snapshot_resource_usage_version SET version=2 WHERE bundle=?", arrayOf(promoted))
+        SyncSnapshotResourceBudget(db)
+        assertUsage()
+    }
+
+    /** 复制的后一批失败时不承认任何行号；丢失源后靠本包已经持久化的原始页面完成重建。 */
+    @Test fun interruptedCopyNeverMixesLogicalKeysAndWirePositions() = runBlocking {
+        val (source, target) = articleViews()
+        store.publishReceived(source, source.capturedAt)
+        val db = store.database
+        db.execSQL("""CREATE TEMP TRIGGER stop_copy BEFORE INSERT ON sync_snapshot_batch_progress
+            WHEN NEW.phase LIKE 'index:copy:%' AND EXISTS (SELECT 1 FROM sync_snapshot_batch_progress
+              WHERE job_id=NEW.job_id AND phase=NEW.phase) BEGIN SELECT RAISE(ABORT,'stop-copy'); END""")
+        val error = runCatching { store.publishReceived(target, target.capturedAt) }.exceptionOrNull()
+        check(error is SQLiteConstraintException && error.message.orEmpty().contains("stop-copy")) { error.toString() }
+        db.execSQL("DROP TRIGGER stop_copy")
+        assertEquals("INDEXING", store.find(promoted)?.state)
+        assertNull(SyncSnapshotBatchProgress(db).cursor(promoted, "index:v2:${target.rootHash}:$ARTICLES"))
+        val rows = SyncPagedSnapshotStore.RecordFilter(promoted, ARTICLES)
+        assertEquals(BATCH, store.records(rows).count())
+        assertUsage()
+        cleanupBundle(bundle)
+        store.publishReceived(target, target.capturedAt)
+        assertEquals(BATCH + 1, store.records(rows).count())
+        assertEquals("VERIFIED", store.find(promoted)?.state)
+        assertUsage()
+    }
+
+    /** 来源索引一旦发生变动，目标应重新从已校验的页面解码，不能复制半份旧索引。 */
+    @Test fun modifiedSourceIsNotACopyProof() = runBlocking {
+        val (source, target) = articleViews()
+        store.publishReceived(source, source.capturedAt)
+        store.database.delete("sync_paged_snapshot_record", "snapshot_bundle_id=?", arrayOf(bundle))
+        store.publishReceived(target, target.capturedAt)
+        assertNull(SyncSnapshotBatchProgress(store.database).cursor(promoted, "index:copy:v2:$bundle:$ARTICLES"))
+        assertEquals(BATCH + 1, store.records(SyncPagedSnapshotStore.RecordFilter(promoted, ARTICLES)).count())
+    }
+
+    /** 重算页、原记录和三张派生表的实际字节。回滚重算，避免测试替恢复路径修正累计值。 */
+    private fun assertUsage() {
+        val db = store.database
+        fun bytes() = db.rawQuery("SELECT bytes FROM sync_snapshot_resource_usage WHERE bundle=?", arrayOf(promoted))
+            .use { check(it.moveToFirst()); it.getLong(0) }
+        val actual = bytes()
+        db.beginTransaction()
+        try {
+            db.delete("sync_snapshot_resource_usage_version", "bundle=?", arrayOf(promoted))
+            SyncSnapshotResourceUsage.initialize(db, promoted)
+            assertEquals(bytes(), actual)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 文章的 Feed 关系同时生成实体索引、父边和字段承诺，保证计量覆盖全部派生表。 */
+    private fun articleRecords(id: Int): List<SyncSnapshotRecord> {
+        val entity = buildJsonObject {
+            put("entityType", "article"); put("entitySyncId", id.toString()); put("generation", 1)
+            put("fields", buildJsonObject { put("feedSyncId", "订阅源") })
+        }
+        val field = buildJsonObject {
+            put("entityType", "article"); put("entitySyncId", id.toString()); put("entityGeneration", 1)
+            put("fieldId", "feedSyncId"); put("valueJson", JsonPrimitive("订阅源").toString())
+            put("versionToken", SyncVersionToken.genesis(SyncVersionToken.Genesis(bundle, ARTICLES),
+                entitySyncId = id.toString(), fieldId = "feedSyncId"))
+        }
+        return listOf(SyncSnapshotRecord("ENTITY", SyncSnapshotRecordCodec.key("ENTITY", entity), entity),
+            SyncSnapshotRecord("FIELD_VERSION", SyncSnapshotRecordCodec.key("FIELD_VERSION", field), field))
+    }
+
+    /** 规范记录跨过 SQL 批边界，两个独立接收身份使用同一份真实页。 */
+    private fun articleViews(): Pair<SyncPagedSnapshotManifest, SyncPagedSnapshotManifest> {
+        val value = buildJsonObject { put("genesisBaselineId", bundle) }
+        val records = List(BATCH / 2, ::articleRecords).flatten() +
+            SyncSnapshotRecord("GENESIS", SyncSnapshotRecordCodec.key("GENESIS", value), value)
+        val source = receive(records, ARTICLES)
+        val draft = source.copy(snapshotBundleId = promoted, snapshotClass = "GC_BASELINE", authStabilityCheckpoint = "proof")
+        val target = draft.copy(rootHash = SyncPagedSnapshotWire.rootHash(draft))
+        val now = System.currentTimeMillis()
+        store.lifecycle.reserve(target, bundle, now)
+        store.beginReceive(target, now)
+        store.writePage(SyncSnapshotPageWrite(promoted, ARTICLES, 0, store.readPage(bundle, ARTICLES, 0)))
+        return source to target
+    }
+
     /** 单页仅用于索引测试；页摘要、业务身份、字段证据和持久化入口均使用正式实现。 */
-    private fun receive(records: List<SyncSnapshotRecord>): SyncPagedSnapshotManifest {
+    private fun receive(records: List<SyncSnapshotRecord>, lane: String = this.lane): SyncPagedSnapshotManifest {
         val bytes = records.joinToString("\n", postfix = "\n") { Json.encodeToString(it) }.toByteArray()
         val pages = SyncSnapshotLanePages(replicationLaneId = lane, frontierJson = "{}",
             pageHashes = listOf(SyncPagedSnapshotWire.hashBytes(bytes)), recordCount = records.size.toLong())
@@ -195,6 +303,8 @@ class SyncSnapshotReceivedIndexDeviceTest {
     }
 
     private companion object {
+        /** CORE 与 FULL 共享的文章域，两个视图各自保有一套原始页和索引。 */
+        const val ARTICLES = "ARTICLE_STATE"
         /** 对齐接收端的记录提交边界，单个批次跨越多条 SQLite 语句。 */
         const val BATCH = 256
     }

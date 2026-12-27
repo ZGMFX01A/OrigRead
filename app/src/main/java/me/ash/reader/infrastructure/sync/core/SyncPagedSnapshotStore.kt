@@ -25,6 +25,8 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
     private val persistence = SyncSnapshotRecordPersistence(SyncSnapshotRecordPersistence.Dependencies(
         database = database, sources = sources, readRecord = ::readRecordJson, derived = derived))
     private val validation = SyncSnapshotValidationCache(database)
+    // 推送和主动拉取可同时收到同一 cut 的不同范围，仅串行同源索引发布，不持有 Reader 锁。
+    private val receiving = SyncPeerSessions()
     internal val lifecycle = SyncSnapshotLifecycle(database, validation)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     init { SyncPagedSnapshotIndexes.create(database) }
@@ -119,6 +121,16 @@ class SyncPagedSnapshotStore @Inject constructor(@ApplicationContext context: Co
         SyncSnapshotReceivedIndex(this, SyncSnapshotReceivedBatch(database, sources)).build(manifest)
         validateAssociations(manifest.snapshotBundleId)
     }
+
+    /** 等待同源接收先完成，后到的清单可使用已核验的派生数据，网络传输及授权检查不在锁内。 */
+    internal suspend fun publishReceived(manifest: SyncPagedSnapshotManifest, now: Long) {
+        val family = listOf(manifest.syncSpaceId, manifest.authorDeviceId, manifest.sourceSnapshotBundleId, manifest.crossDbCutId)
+        receiving.run(json.encodeToString(family)) { verifyAndPublish(manifest, now) }
+    }
+
+    /** 本进程验页结果及持久索引版本必须同时对应这一修订，不能把旧版索引当作可复制的证据。 */
+    internal fun reusableIndex(bundle: String, root: String): Boolean =
+        validation.reusable(bundle, root) && validation.indexed(bundle, root)
 
     /** 派生批次先完整落盘，再验证并发布；INDEXING 从不具备业务安装权限。 */
     fun verifyAndPublish(manifest: SyncPagedSnapshotManifest, now: Long) {

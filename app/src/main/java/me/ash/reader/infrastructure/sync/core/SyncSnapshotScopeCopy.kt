@@ -18,6 +18,11 @@ internal class SyncSnapshotScopeCopy(private val store: SyncPagedSnapshotStore) 
         input.lanes.forEach { copyRecords(Scope(source = input.source, target = input.target, lane = it)) }
     }
 
+    /** 接收初始化使用独立断点，不得与本机晋升、合并或按原始行号续收的游标混用。 */
+    internal fun copyReceived(source: String, target: String, lane: String) {
+        copyRecords(Scope(source, target, lane), "index:copy:v2:$source:$lane")
+    }
+
     /** 来源受持久依赖保护，发布前仍保留未完成复制的空间预约。 */
     fun copy(input: SyncPagedSnapshotStore.Scope) {
         val manifest = input.manifest
@@ -85,8 +90,7 @@ internal class SyncSnapshotScopeCopy(private val store: SyncPagedSnapshotStore) 
     }
 
     /** 原记录和全部派生事实以稳定 kind/key 分批推进，不重新展开来源操作。 */
-    private fun copyRecords(scope: Scope) {
-        val phase = "scope.records:${scope.source}:${scope.lane}"
+    private fun copyRecords(scope: Scope, phase: String = "scope.records:${scope.source}:${scope.lane}") {
         var after = progress.cursor(scope.target, phase)?.let { kotlinx.serialization.json.Json.decodeFromString<List<String>>(it) }
             ?: listOf("", "")
         while (true) {

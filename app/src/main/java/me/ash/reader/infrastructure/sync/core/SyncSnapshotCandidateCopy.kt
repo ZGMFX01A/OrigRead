@@ -100,7 +100,8 @@ internal class SyncSnapshotCandidateCopy(private val store: SyncPagedSnapshotSto
             FROM sync_paged_snapshot_record WHERE kind='FIELD_VERSION' AND $filter""", args)
         store.database.execSQL("""INSERT OR IGNORE INTO sync_snapshot_source_link
             SELECT ?,replication_lane_id,record_key,source_key FROM sync_snapshot_source_link WHERE $filter""", args)
-        store.database.execSQL("""INSERT OR REPLACE INTO sync_snapshot_field_index
+        // 同键不同内容已走 merge；相同字段的再次出现不重写索引，也不重置包的空间计数。
+        store.database.execSQL("""INSERT OR IGNORE INTO sync_snapshot_field_index
             SELECT ?,replication_lane_id,record_key,version_token,logical_clock,causal_context_json,value_digest,preference_value_json
             FROM sync_snapshot_field_index WHERE $filter""", args)
     }
