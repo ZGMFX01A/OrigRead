@@ -51,7 +51,7 @@ val MIGRATION_CHAT_17_18 =
         }
     }
 
-/** R10 SYNC-3 persists the resumable Genesis cutover and Phase A snapshot metadata. */
+/** Reader v16 固定创世边界；快照元数据要与出站切点和操作覆盖一起完成迁移。 */
 val MIGRATION_15_16 =
     object : Migration(15, 16) {
         override fun migrate(db: SupportSQLiteDatabase) {
@@ -71,36 +71,7 @@ val MIGRATION_15_16 =
                 "CREATE UNIQUE INDEX IF NOT EXISTS index_sync_genesis_session_syncSpaceId_genesisBaselineId " +
                     "ON sync_genesis_session(syncSpaceId, genesisBaselineId)"
             )
-            db.execSQL(
-                "CREATE TABLE IF NOT EXISTS sync_snapshot_bundle (" +
-                    "snapshotBundleId TEXT NOT NULL, syncSpaceId TEXT NOT NULL, snapshotClass TEXT NOT NULL, " +
-                    "schemaVersion INTEGER NOT NULL, snapshotEpoch INTEGER NOT NULL, crossDbCutId TEXT NOT NULL, " +
-                    "replicationPolicyHash TEXT NOT NULL, requiredCoreShardIdsJson TEXT NOT NULL, " +
-                    "shardDescriptorsJson TEXT NOT NULL, authStabilityCheckpointId TEXT, rootHash TEXT NOT NULL, " +
-                    "createdByDeviceId TEXT NOT NULL, createdAt INTEGER NOT NULL, PRIMARY KEY(snapshotBundleId))"
-            )
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS index_sync_snapshot_bundle_syncSpaceId_createdAt " +
-                    "ON sync_snapshot_bundle(syncSpaceId, createdAt)"
-            )
-            db.execSQL(
-                "CREATE UNIQUE INDEX IF NOT EXISTS index_sync_snapshot_bundle_syncSpaceId_rootHash " +
-                    "ON sync_snapshot_bundle(syncSpaceId, rootHash)"
-            )
-            db.execSQL(
-                "CREATE TABLE IF NOT EXISTS sync_snapshot_shard (" +
-                    "snapshotBundleId TEXT NOT NULL, syncSpaceId TEXT NOT NULL, replicationLaneId TEXT NOT NULL, " +
-                    "frontierByActorJson TEXT NOT NULL, receivedCoverageSummaryJson TEXT NOT NULL, " +
-                    "entityStateJson TEXT NOT NULL, fieldVersionStateJson TEXT NOT NULL, " +
-                    "causalMergeMetadataJson TEXT NOT NULL, genesisCoverageJson TEXT NOT NULL, " +
-                    "deletionSummaryJson TEXT NOT NULL, generationSummaryJson TEXT NOT NULL, " +
-                    "blobManifestIndexJson TEXT NOT NULL, blobReferenceIndexJson TEXT NOT NULL, " +
-                    "shardHash TEXT NOT NULL, PRIMARY KEY(snapshotBundleId, replicationLaneId))"
-            )
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS index_sync_snapshot_shard_syncSpaceId_replicationLaneId " +
-                    "ON sync_snapshot_shard(syncSpaceId, replicationLaneId)"
-            )
+            createGenesisSnapshotTables(db)
             db.execSQL(
                 "CREATE TABLE IF NOT EXISTS sync_genesis_operation_coverage (" +
                     "operationId TEXT NOT NULL, genesisSessionId TEXT NOT NULL, includedAt INTEGER NOT NULL, " +
