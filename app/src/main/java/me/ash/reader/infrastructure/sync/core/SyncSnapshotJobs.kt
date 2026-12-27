@@ -24,7 +24,8 @@ import kotlinx.coroutines.withContext
 class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context) {
     private val database = SyncSnapshotJobsDatabase(context).writableDatabase
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private data class Owner(val job: Job, val submissionId: String?)
+    /** 仅 LAN 入站提交持有独立执行代次；主动恢复随当前出站会话停止，不能按旧提交凭据推断。 */
+    private data class Owner(val job: Job, val submissionId: String?, val inboundGeneration: Long?)
     private val owners = mutableMapOf<String, Owner>()
     private val admission = ReentrantLock()
     @Inject lateinit var spaceOwners: SyncSnapshotSpaceOwner
@@ -50,7 +51,7 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
         saveRunning(input, generation)
         // 首次调度前被取消也必须进入 runClaimed 的 finally；终态持同一准入锁提交。
         val executor = scope.launch(start = CoroutineStart.ATOMIC) { execute(input, generation, action) }
-        owners[input.space] = Owner(executor, input.submissionId)
+        owners[input.space] = Owner(executor, input.submissionId, inboundGeneration = generation)
         checkNotNull(matching(input)).copy(submissionId = input.submissionId)
     }
 
@@ -97,12 +98,13 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
         owner.job.cancel()
     }
 
-    /** 本机显式停止针对当前执行器，不从远程请求推断身份。 */
-    fun cancelForSpace(space: String) = admission.withLock {
-        val generation = database.rawQuery("SELECT generation FROM snapshot_job WHERE space=? AND state='RUNNING'", arrayOf(space)).use {
-            if (it.moveToFirst()) it.getLong(0) else null
+    /** 在受理锁内只通知被动 LAN 作业；锁外等候真实退出，避免阻塞终态提交。 */
+    internal fun cancelLanSubmissions(): List<Job> = admission.withLock {
+        owners.mapNotNull { (space, owner) ->
+            val generation = owner.inboundGeneration ?: return@mapNotNull null
+            if (owner.job.isActive) cancelRunning(space, generation)
+            owner.job
         }
-        if (generation != null) cancelRunning(space, generation)
     }
 
     /** 记录当前阶段；取消请求不会被阶段更新重新改回 RUNNING。 */
@@ -131,7 +133,7 @@ class SyncSnapshotJobs @Inject constructor(@ApplicationContext context: Context)
             }
             val next = previous.generation + 1L
             saveRunning(input, next)
-            owners[input.space] = Owner(executor, null)
+            owners[input.space] = Owner(executor, null, inboundGeneration = null)
             next
         }
         val owner = SyncSnapshotSpaceOwner.Input(space = input.space, identity = expected.identity,

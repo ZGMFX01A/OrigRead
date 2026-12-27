@@ -63,11 +63,13 @@ class AndroidSyncLanSocketListener @Inject constructor(
         }
     }
 
-    /** 先撤下入口，再释放本次启动拥有的资源。 */
-    @Synchronized
+    /** 生命周期由 LAN 运行时串行管理；等待旧请求退出时不占用监听器的登记锁。 */
     fun stop() {
-        val previous = running ?: return
-        running = null
+        val previous = synchronized(this) {
+            val current = running ?: return
+            running = null
+            current
+        }
         previous.close()
     }
 

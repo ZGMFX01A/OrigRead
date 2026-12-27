@@ -7,6 +7,7 @@ import java.net.URI
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -31,15 +32,17 @@ class AndroidSyncEndpointRegistry @Inject constructor(
     private val admission = SyncOutboundAdmission()
     private val lanSessions = SyncLanSessions { lanPreference.requested }
 
-    /** 用户关闭 LAN 时通知真实本地执行器，并用仍有效的会话请求远端取消。 */
+    /** 入站执行器由监听端受理，出站由票据持有。空间和持久端点都不能证明当前任务归属。 */
     suspend fun pauseLanSnapshots() {
-        val sessions = lanSessions.pause()
-        val spaces = database.syncEndpointDao().listAll().filter { it.transport.equals("LAN", true) }
-            .map { it.syncSpaceId }.toSet()
-        for (space in spaces) {
-            snapshotOwners.requestCancel(space)
-            snapshotJobs.cancelForSpace(space)
+        val shutdown = lanSessions.pause()
+        withSyncRelease({ shutdown.stopAndJoin() }) {
+            val inbound = snapshotJobs.cancelLanSubmissions()
+            withSyncRelease({ inbound.joinAll() }) { pauseRemote(shutdown.sessions) }
         }
+    }
+
+    /** 先用仍有效的认证连接暂停已提交的远端作业，网络失败或调用方取消也要释放本地执行器。 */
+    private suspend fun pauseRemote(sessions: List<AndroidSyncHttpEndpointSession>) {
         var failure: Exception? = null
         for (session in sessions) {
             try { session.requestSnapshotPause() }
@@ -175,7 +178,10 @@ class AndroidSyncEndpointRegistry @Inject constructor(
         var moreWork = false
         var pending = false
         for (target in endpoints) {
-            val result = admission.run(target, round.periodicLan) { publish -> syncEndpoint(target, round, publish) }
+            val attempt = suspend {
+                admission.run(target, round.periodicLan) { publish -> syncEndpoint(target, round, publish) }
+            }
+            val result = if (target.lan == null) attempt() else target.lan.run(attempt)
             if (result == null) failed += target.endpoint.endpointId
             moreWork = moreWork || result?.status == "MORE_WORK"
             pending = pending || result?.maintenanceStatus == "AUTH_STABILITY_PENDING"

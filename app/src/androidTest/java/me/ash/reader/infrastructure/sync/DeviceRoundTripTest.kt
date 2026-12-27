@@ -2,6 +2,7 @@ package me.ash.reader.infrastructure.sync
 
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import dagger.hilt.android.EntryPointAccessors
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -13,6 +14,7 @@ import me.ash.reader.infrastructure.android.AndroidApp
 import me.ash.reader.infrastructure.android.MainActivity
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointConfig
+import me.ash.reader.infrastructure.sync.core.SyncDeviceTestGraph
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 
@@ -124,8 +126,10 @@ class DeviceRoundTripTest {
         send("OFFLINE")
         check(input.readLine() == "CLOUD")
         val url = requireNotNull(input.readLine())
-        manager.saveEndpoint(AndroidSyncEndpointConfig(syncSpaceId = lan.syncSpaceId, baseUrl = url))
+        val cloud = AndroidSyncEndpointConfig(syncSpaceId = lan.syncSpaceId, baseUrl = url)
+        manager.saveEndpoint(cloud)
         synchronize()
+        stopLanDuringCloud(lan, cloud)
         val account = app.accountService.getCurrentAccount()
         val db = AndroidDatabase.getInstance(app)
         val id = requireNotNull(account.id)
@@ -139,5 +143,35 @@ class DeviceRoundTripTest {
         val row = article()
         check(row.isStarred && !row.isUnread)
         send("CLOUD_DONE")
+    }
+
+    /** 先完成双端离线后的云同步，再单独打开手机监听；已禁用的配对端点不能参与这次传输。 */
+    private suspend fun stopLanDuringCloud(lan: AndroidSyncEndpointConfig, cloud: AndroidSyncEndpointConfig) {
+        val registry = EntryPointAccessors.fromApplication(app, SyncDeviceTestGraph::class.java).registry()
+        val history = AndroidDatabase.getInstance(app).syncRunHistoryDao()
+        manager.saveEndpoint(lan.copy(enabled = false))
+        try {
+            manager.setLanSyncEnabled(true).join()
+            check(manager.syncState.value.isLanEnabled) { "手机 LAN 未成功开启" }
+            var interruptedRun: String? = null
+            val summary = registry.syncAll { progress ->
+                if (progress.stage == "AUTHORIZING") {
+                    // 协商已真实返回、授权交换尚未开始，暂停和恢复必须跨越同一条历史记录。
+                    val active = checkNotNull(history.findLatestForEndpoint(cloud.endpointId))
+                    check(active.transport == "CLOUD" && active.status == "RUNNING" && active.stage == progress.stage)
+                    interruptedRun = active.runId
+                    manager.setLanSyncEnabled(false).join()
+                    val stopped = manager.syncState.value
+                    check(!stopped.isLanRequested && !stopped.isLanEnabled && stopped.lanPort == null)
+                    check(stopped.lastError == null) { "LAN 关闭失败：${stopped.lastError}" }
+                }
+            }
+            check(summary.attempted == 1 && summary.succeeded == 1 && summary.completed) { "Cloud 同步失败：$summary" }
+            val finished = checkNotNull(history.find(checkNotNull(interruptedRun)))
+            check(finished.status == "SUCCEEDED" && finished.finishedAt != null) { "关闭 LAN 中断了 Cloud：$finished" }
+        } finally {
+            if (manager.syncState.value.isLanRequested) manager.setLanSyncEnabled(false).join()
+            manager.saveEndpoint(lan)
+        }
     }
 }

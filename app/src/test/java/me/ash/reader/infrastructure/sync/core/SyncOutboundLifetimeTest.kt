@@ -151,7 +151,7 @@ class SyncOutboundLifetimeTest {
         val connections = SyncOutboundConnections(client, mock(), peer)
         whenever(peer.connect<Unit>(any(), any(), any())).doSuspendableAnswer {
             enabled = false
-            assertTrue(lan.pause().isEmpty())
+            assertTrue(lan.pause().sessions.isEmpty())
             enabled = true
             it.getArgument<suspend (OkHttpClient, SyncConfirmedIdentity) -> Unit>(2)(client, SyncConfirmedIdentity("peer", "key"))
         }
@@ -159,7 +159,7 @@ class SyncOutboundLifetimeTest {
             connections.run(queued, "device") { fail("protocol entered after LAN pause") }
         }.exceptionOrNull()
         assertEquals("LAN sync was stopped", failure?.message)
-        assertTrue(lan.pause().isEmpty())
+        assertTrue(lan.pause().sessions.isEmpty())
     }
 
     /** 关闭捕获完整的已登记集合，解除登记不会改变关停方已取得的快照。 */
@@ -170,10 +170,22 @@ class SyncOutboundLifetimeTest {
         enabled = false
         val snapshot = lan.pause()
         ticket.remove(session)
-        assertEquals(listOf(session), snapshot)
+        assertEquals(listOf(session), snapshot.sessions)
         assertNull(lan.ticket())
         assertTrue(runCatching { ticket.checkCurrent() }.exceptionOrNull() is IllegalStateException)
-        assertTrue(lan.pause().isEmpty())
+        assertTrue(lan.pause().sessions.isEmpty())
+    }
+
+    /** 传输进度内直接关停不能等待自己，也不能把旧代取消传播到重新打开的票据。 */
+    @Test fun stoppingFromLanTaskDoesNotWaitForItself(): Unit = runBlocking {
+        val original = checkNotNull(queued.lan)
+        val stopped = original.run {
+            withSyncRelease({ lan.pause().stopAndJoin() }) { "finished" }
+        }
+        assertNull(stopped)
+        currentCoroutineContext().ensureActive()
+        assertNull(original.run { error("old LAN ticket admitted") })
+        assertTrue(checkNotNull(lan.ticket()).run { true } == true)
     }
 
     /** 成功历史必须晚于关闭资源，续跑与授权稳定同在时优先呈现续跑。 */

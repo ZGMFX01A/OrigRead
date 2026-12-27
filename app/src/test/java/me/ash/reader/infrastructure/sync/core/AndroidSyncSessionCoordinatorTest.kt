@@ -2,6 +2,9 @@ package me.ash.reader.infrastructure.sync.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -381,6 +384,44 @@ class AndroidSyncSessionCoordinatorTest {
         assertEquals(1, summary.succeeded)
         verify(registry.feedScopedConfigReconciler).reconcile("space")
         verify(f.installer).activateAfterTail(argThat { accountId == 1 && pausedLanes.isEmpty() }, eq("preview"))
+    }
+
+    /** 两轮手动同步先后卡在 LAN 准备和排队；关闭只结束 LAN，两轮仍须各自为 Cloud 完成准备。 */
+    @Test fun stoppingLanDuringPreparationLeavesFollowingCloudRunnable(): Unit = runBlocking {
+        val f = Fixture()
+        val lan = SyncEndpointEntity("lan:peer", "space", "https://peer", transport = "LAN", createdAt = 1, updatedAt = 1)
+        val cloud = SyncEndpointEntity("cloud", "space", "https://cloud", createdAt = 1, updatedAt = 1)
+        val registry = f.registry(lan)
+        registry.snapshotJobs = mock()
+        val endpoints = f.db.syncEndpointDao()
+        whenever(endpoints.listEnabled()).thenReturn(listOf(lan, cloud))
+        whenever(endpoints.listAll()).thenReturn(listOf(lan, cloud))
+        whenever(endpoints.findEnabled(cloud.endpointId)).thenReturn(cloud)
+        val release = CompletableDeferred<Unit>()
+        var preparations = 0
+        var exited = false
+        whenever(registry.feedScopedConfigReconciler.reconcile("space")).doSuspendableAnswer {
+            if (++preparations == 1) {
+                try { release.await() } finally { exited = true }
+            }
+            0
+        }
+        val first = async(start = CoroutineStart.UNDISPATCHED) { registry.syncAll() }
+        val queued = async(start = CoroutineStart.UNDISPATCHED) { registry.syncAll() }
+        try {
+            assertEquals(1, preparations)
+            registry.pauseLanSnapshots()
+            assertTrue("LAN preparation still active after pause", exited)
+        } finally {
+            release.complete(Unit)
+        }
+        for (summary in listOf(first.await(), queued.await())) {
+            assertEquals(listOf(lan.endpointId), summary.failedEndpointIds)
+            assertEquals(1, summary.succeeded)
+        }
+        // 中断的准备不能缓存给 Cloud；等待者不能创建第二个 LAN 执行器。
+        assertEquals(1 + listOf(first, queued).size, preparations)
+        verify(endpoints, times(1)).findEnabled(lan.endpointId)
     }
 
     /** A 暂停 LAN 留有安装围栏；B 的云会话仍接收独立日志，围栏解除后按原设置补做 CONFIG 和正文。 */

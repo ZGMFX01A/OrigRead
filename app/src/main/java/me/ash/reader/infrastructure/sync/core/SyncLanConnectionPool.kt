@@ -4,18 +4,35 @@ import android.util.Log
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Executors
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /** 未配对 LAN 连接的资源准入；队列、连接和同源并发都有明确上限。 */
 internal class SyncLanConnectionPool(private val handle: (Socket, Boolean) -> Unit) : AutoCloseable {
-    private val acceptors = Executors.newFixedThreadPool(ACCEPTOR_THREADS)
-    private val workers = ThreadPoolExecutor(WORKER_THREADS, WORKER_THREADS, 0L, TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(QUEUED_CONNECTIONS), ThreadPoolExecutor.AbortPolicy())
+    private val drained = CountDownLatch(EXECUTOR_COUNT)
+    private val inCallback = ThreadLocal<Boolean>()
+    private val acceptors = executor(ACCEPTOR_THREADS, LinkedBlockingQueue())
+    private val workers = executor(WORKER_THREADS, ArrayBlockingQueue(QUEUED_CONNECTIONS))
     private val sockets = mutableSetOf<Socket>()
     private val hosts = mutableMapOf<String, Int>()
+    private var closing = false
+
+    /** 线程池终止才表示最后一个请求已退出；shutdownNow 发出的中断不能穿透已进入的受理锁。 */
+    private fun executor(size: Int, queue: BlockingQueue<Runnable>) =
+        object : ThreadPoolExecutor(size, size, 0L, TimeUnit.MILLISECONDS, queue, ThreadPoolExecutor.AbortPolicy()) {
+            /** 标识本监听实例的回调，避免回调内部关停时等待自己。 */
+            override fun beforeExecute(thread: Thread, task: Runnable) = inCallback.set(true)
+
+            /** 回调退出后不保留线程标记。 */
+            override fun afterExecute(task: Runnable, failure: Throwable?) = inCallback.remove()
+
+            /** 只有接收和处理两组线程都退出，才可收集已提交的快照任务。 */
+            override fun terminated() = drained.countDown()
+        }
 
     /** accept 与阻塞读使用不同线程池，慢请求不能耗尽接受循环的线程。 */
     fun listen(server: ServerSocket, tls: Boolean) {
@@ -35,7 +52,7 @@ internal class SyncLanConnectionPool(private val handle: (Socket, Boolean) -> Un
     private fun submit(socket: Socket, tls: Boolean) {
         val host = socket.inetAddress.hostAddress.orEmpty()
         val admitted = synchronized(sockets) {
-            if ((hosts[host] ?: 0) >= CONNECTIONS_PER_HOST) false else {
+            if (closing || (hosts[host] ?: 0) >= CONNECTIONS_PER_HOST) false else {
                 hosts[host] = (hosts[host] ?: 0) + 1
                 sockets.add(socket)
                 true
@@ -72,13 +89,21 @@ internal class SyncLanConnectionPool(private val handle: (Socket, Boolean) -> Un
         }
     }
 
+    /** 监听端口已由调用方关闭。封住 accept 返回至登记之间的空窗，释放锁后再等工作线程归还连接。 */
     override fun close() {
-        synchronized(sockets) { sockets.forEach(::closeSocket) }
+        val pending = synchronized(sockets) {
+            closing = true
+            sockets.toList()
+        }
+        pending.forEach(::closeSocket)
         acceptors.shutdownNow()
         workers.shutdownNow()
+        if (inCallback.get() != true) drained.await()
     }
 
     private companion object {
+        /** 同一轮监听持有接收和处理两个线程池。 */
+        const val EXECUTOR_COUNT = 2
         // 两个接受循环分别服务 bootstrap 与 TLS。
         const val ACCEPTOR_THREADS = 2
         // 限制未认证阻塞读取占用的线程和排队 socket。

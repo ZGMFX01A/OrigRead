@@ -3,11 +3,15 @@ package me.ash.reader.infrastructure.sync.core
 import java.net.URI
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import okhttp3.OkHttpClient
@@ -82,18 +86,64 @@ class SyncLanPeerConnector @Inject constructor(
 /** 暂停和登记在同一短临界区交接；网络握手、协议请求和远程暂停都不持有此锁。 */
 internal class SyncLanSessions(private val requested: () -> Boolean) {
     private val active = mutableSetOf<AndroidSyncHttpEndpointSession>()
+    private val attempts = mutableMapOf<Attempt, Job>()
     private var current = Ticket()
 
-    /** 每次关停作废整代票据，避免关闭后马上重开让旧连接误入新轮次。 */
-    fun pause(): List<AndroidSyncHttpEndpointSession> = synchronized(active) {
+    /** 随协程上下文传递调用身份，进度回调直接发起暂停时不能在清理阶段等待自己。 */
+    class Attempt : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<Attempt>
+    }
+
+    /** 只有显式关闭 LAN 才允许本轮继续处理其他传输；外层取消仍按协程语义传播。 */
+    private class Stopped : CancellationException("LAN sync was stopped")
+
+    /** 关闭操作只持有旧票据的稳定快照，网络通知期间不阻塞登记锁。 */
+    class Shutdown(
+        val sessions: List<AndroidSyncHttpEndpointSession>,
+        private val pending: Map<Attempt, Job>,
+    ) {
+        /** 先广播取消再等待，避免排队者在前一执行器退出后重新取得准入。 */
+        suspend fun stopAndJoin() {
+            val caller = currentCoroutineContext()[Attempt]
+            pending.values.forEach { it.cancel(Stopped()) }
+            for ((attempt, job) in pending) if (attempt !== caller) job.join()
+        }
+    }
+
+    /** 作废整代票据，同时取走排队、准备和已建连的任务，关闭后马上重开也不会误停新轮次。 */
+    fun pause(): Shutdown = synchronized(active) {
+        val shutdown = Shutdown(active.toList(), attempts.toMap())
         current = Ticket()
-        active.toList()
+        active.clear()
+        attempts.clear()
+        shutdown
     }
 
     /** 轮次选取端点时保留当前代次；关闭期间不再接受 LAN 任务。 */
     fun ticket(): Ticket? = synchronized(active) { current.takeIf { requested() } }
 
     inner class Ticket internal constructor() {
+        /** 每个 LAN 目标独占子协程；取消不传给批次，也不会让尚未轮到的旧票据重新进入排队。 */
+        suspend fun <T> run(action: suspend () -> T): T? = try {
+            val attempt = Attempt()
+            withContext(attempt) {
+                synchronized(active) {
+                    if (this@Ticket !== current || !requested()) return@withContext null
+                    attempts[attempt] = coroutineContext.job
+                }
+                try {
+                    action()
+                } finally {
+                    synchronized(active) { attempts.remove(attempt) }
+                }
+            }
+        } catch (stopped: Stopped) {
+            // 只把本次 LAN 关闭计为该端点失败；父级取消、历史写入或资源回收失败必须暴露。
+            currentCoroutineContext().ensureActive()
+            if (stopped.suppressed.isNotEmpty()) throw SyncRunBoundaryFailure("SYNC_OWNER_CLEANUP", stopped)
+            null
+        }
+
         /** 排队和准备可能跨越关停，进入下一阶段前重新确认。 */
         fun checkCurrent() = synchronized(active) {
             check(this === current && requested()) { "LAN sync was stopped" }

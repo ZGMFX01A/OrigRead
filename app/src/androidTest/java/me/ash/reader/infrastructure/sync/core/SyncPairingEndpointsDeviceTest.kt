@@ -5,9 +5,17 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -394,6 +402,137 @@ class SyncPairingEndpointsDeviceTest {
         assertEquals(before, history())
         assertEquals("PROVISIONAL_AUTHORIZED", db.syncInboxDao().findAuthorizationState(received))
     }
+
+    /** Cloud 即使需要续做分页入组，也不能被同空间已停用的配对记录中断。 */
+    @Test fun disablingLanKeepsCloudGenesisPreparationRunning(): Unit = runBlocking(Dispatchers.IO) {
+        for (source in SyncGenesisExecution.Source.entries) checkCloudPreparation(source)
+    }
+
+    /** 用正式 Genesis 执行器和控制库，在写入会话之后、准备文件期间精确插入关闭操作。 */
+    private suspend fun checkCloudPreparation(source: SyncGenesisExecution.Source) {
+        val db = Room.inMemoryDatabaseBuilder(app, AndroidDatabase::class.java).build()
+        val account = db.accountDao().insert(Account(name = "cloud", type = AccountType.Local)).toInt()
+        val actors = SyncActorAuthority(db.syncRuntimeDao(), AndroidSyncRollbackWitnessStore(app), setOf(db.syncOutboxDao()))
+        val runtime = SyncRuntimeCoordinator(db, actors)
+        val space = runtime.prepareSpace(account).syncSpaceId
+        try {
+            val owner = SyncSnapshotSpaceOwner(app)
+            val registry = registry(db).also {
+                it.snapshotOwners = owner
+                it.snapshotJobs = SyncSnapshotJobs(app).also { jobs -> jobs.spaceOwners = owner }
+            }
+            db.syncEndpointDao().upsert(endpoint("cloud", space))
+            db.syncEndpointDao().upsert(endpoint(legacy, space).copy(transport = "LAN", enabled = false))
+            val execution = SyncGenesisExecution(db, runtime, ledger(db, SyncDeviceSigningKeyStore())).also { it.owners = owner }
+            val checkpoint = CancellationException("test reached end of preparation")
+            val options = SyncGenesisExecution.Options(accountId = account, space = space, source = source, prepare = {
+                val before = checkNotNull(owner.current(space))
+                assertEquals("RUNNING", before.state)
+                assertEquals(source.phase, before.phase)
+                registry.pauseLanSnapshots()
+                assertEquals(before, owner.current(space))
+                // 只验证准备阶段，在创建任何业务快照前主动结束本次测试。
+                throw checkpoint
+            }) { error("unexpected snapshot build") }
+            val observed = runCatching { execution.run(options) { error("unexpected recovery") } }.exceptionOrNull()
+            assertEquals(checkpoint, observed)
+        } finally {
+            db.close()
+            SyncSnapshotJobsDatabase(app).use { it.writableDatabase.delete("snapshot_space_owner", "space=?", arrayOf(space)) }
+        }
+    }
+
+    /** 入站提交可以先于本机持久端点存在；停 LAN 返回时单独受理的执行器必须已经退出。 */
+    @Test fun disablingLanStopsInboundSubmissionWithoutEndpoint(): Unit = runBlocking(Dispatchers.IO) {
+        val db = Room.inMemoryDatabaseBuilder(app, AndroidDatabase::class.java).build()
+        val space = UUID.randomUUID().toString()
+        val owner = SyncSnapshotSpaceOwner(app)
+        val jobs = SyncSnapshotJobs(app).also { it.spaceOwners = owner }
+        val registry = registry(db).also { it.snapshotOwners = owner; it.snapshotJobs = jobs }
+        val input = SyncSnapshotJobInput(space, device, inboundManifest(space))
+        val release = CompletableDeferred<Unit>()
+        try {
+            val accepted = jobs.submit(input) { release.await() }
+            registry.pauseLanSnapshots()
+            val terminal = jobs.status(space, device, input.manifest.snapshotBundleId)
+            assertEquals(accepted.generation, terminal.generation)
+            assertEquals("PAUSED", terminal.state)
+            assertEquals("EXECUTOR_EXITED", terminal.phase)
+        } finally {
+            release.complete(Unit)
+            jobs.awaitCommit(input)
+            db.close()
+            SyncSnapshotJobsDatabase(app).use {
+                it.writableDatabase.delete("snapshot_job", "space=?", arrayOf(space))
+                it.writableDatabase.delete("snapshot_space_owner", "space=?", arrayOf(space))
+            }
+        }
+    }
+
+    /** 旧连接已进入处理线程，恰在非可中断的受理锁前停下；关停不能提前越过它扫描作业。 */
+    @Test fun listenerDrainsLateSubmissionBeforePause(): Unit = runBlocking(Dispatchers.IO) {
+        val db = Room.inMemoryDatabaseBuilder(app, AndroidDatabase::class.java).build()
+        val space = UUID.randomUUID().toString()
+        val jobs = SyncSnapshotJobs(app).also { it.spaceOwners = SyncSnapshotSpaceOwner(app) }
+        val registry = registry(db).also { it.snapshotJobs = jobs }
+        val input = SyncSnapshotJobInput(space, device, inboundManifest(space))
+        val release = CompletableDeferred<Unit>()
+        try {
+            val drained = delayedSubmission { jobs.submit(input) { release.await() } }
+            registry.pauseLanSnapshots()
+            assertTrue("listener closed before the old request submitted", drained)
+            assertEquals("PAUSED", jobs.status(space, device, input.manifest.snapshotBundleId).state)
+        } finally {
+            release.complete(Unit)
+            jobs.awaitCommit(input)
+            db.close()
+            SyncSnapshotJobsDatabase(app).use {
+                it.writableDatabase.delete("snapshot_job", "space=?", arrayOf(space))
+                it.writableDatabase.delete("snapshot_space_owner", "space=?", arrayOf(space))
+            }
+        }
+    }
+
+    /** 关停中断到达后才开放受理锁，记录旧请求提交与关闭返回的实际顺序。 */
+    private fun delayedSubmission(submit: () -> Unit): Boolean {
+        val gate = ReentrantLock()
+        val entered = CountDownLatch(1)
+        val interrupted = CountDownLatch(1)
+        val submitted = CompletableFuture<Unit>()
+        val closed = CompletableFuture<Boolean>()
+        val pool = SyncLanConnectionPool { _, _ ->
+            entered.countDown()
+            try { CountDownLatch(1).await() } catch (stop: InterruptedException) {
+                // 关停打断普通等待后，复现已通过认证的请求继续进入不可中断受理区。
+                interrupted.countDown()
+                runCatching { gate.withLock(submit) }.fold(submitted::complete, submitted::completeExceptionally)
+            }
+        }
+        ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            pool.listen(server, tls = false)
+            Socket(server.inetAddress, server.localPort).use {
+                gate.withLock {
+                    entered.await()
+                    server.close()
+                    thread {
+                        runCatching { pool.close(); submitted.isDone }.fold(closed::complete, closed::completeExceptionally)
+                    }
+                    interrupted.await()
+                }
+                submitted.get()
+                return closed.get()
+            }
+        }
+    }
+
+    /** 只提交控制库需要的作业身份，安装动作等待关停，不发布业务根。 */
+    private fun inboundManifest(space: String) = SyncPagedSnapshotManifest(
+        formatVersion = PAGED_SNAPSHOT_FORMAT, snapshotBundleId = "bundle:$space", sourceSnapshotBundleId = "source:$space",
+        syncSpaceId = space, snapshotClass = "WORKING", genesisBaselineId = "genesis", crossDbCutId = "cut",
+        policyHash = "policy", capturedAt = NOW, lanes = listOf(SyncSnapshotLanePages("AUTH", "{}", emptyList(), 0L)),
+        coverage = emptyMap(), requiredCoreShardIds = emptyList(), authStabilityCheckpoint = null,
+        coverageCommitment = null, authorDeviceId = device, rootHash = "root:$space", authorSignature = "signature",
+    )
 
     /** 首次领取捕获后尚未写入绑定就暂停或失败，重开控制库必须按原会话进入捕获。 */
     @Test fun preparingBindingRecoversClaimBeforeSessionWasWritten(): Unit = runBlocking(Dispatchers.IO) {
