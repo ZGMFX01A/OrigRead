@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.sync.core
 
 import androidx.room.Dao
+import androidx.room.Delete
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
@@ -415,13 +416,9 @@ interface SyncInboxDao : LocalMutationQueries {
     )
     suspend fun provisionalFields(syncSpaceId: String): List<SyncProvisionalField>
 
-    @Query(
-        """
-        DELETE FROM sync_field_version
-        WHERE syncSpaceId = :syncSpaceId AND entityType = :entityType AND entitySyncId = :entitySyncId AND fieldId = :fieldId
-        """,
-    )
-    suspend fun deleteFieldVersion(syncSpaceId: String, entityType: String, entitySyncId: String, fieldId: String): Int
+    /** 回滚只移除原逻辑身份的该字段；由 Room 依据胜者表四列主键生成条件。 */
+    @Delete(entity = SyncFieldVersionEntity::class)
+    suspend fun deleteFieldVersion(field: SyncFieldStateRows.Field): Int
 
     @Query(
         """

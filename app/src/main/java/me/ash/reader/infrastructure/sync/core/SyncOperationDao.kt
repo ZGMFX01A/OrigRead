@@ -31,26 +31,6 @@ interface SyncOperationDao {
     @RawQuery
     suspend fun relaySequences(query: SupportSQLiteQuery): List<SyncRelayPosition>
 
-    @Query("""
-        SELECT operation.* FROM sync_operation_log operation
-        LEFT JOIN sync_inbox_operation inbox ON inbox.operationId = operation.operationId
-        WHERE operation.syncSpaceId = :space AND operation.entityType = :type
-          AND operation.entitySyncId = :entity AND operation.entityGeneration = :generation
-          AND (inbox.operationId IS NULL OR inbox.state = 'APPLIED')
-          AND operation.buildStatus != 'REJECTED'
-    """)
-    suspend fun listAppliedEntityOperations(space: String, type: String, entity: String, generation: Long): List<SyncOperationEntity>
-
-    @Query("""
-        SELECT * FROM sync_outbox WHERE syncSpaceId = :space AND entityType = :type
-          AND entitySyncId = :entity AND entityGeneration = :generation
-          AND status = 'PENDING_BUILD' AND genesisIncludedAt IS NULL
-    """)
-    suspend fun listPendingEntityOutbox(space: String, type: String, entity: String, generation: Long): List<SyncOutboxEntity>
-
-    @Query("SELECT * FROM sync_outbox WHERE syncSpaceId = :space AND actorIncarnationId = :actor AND replicationLaneId = :lane AND sequence = :sequence LIMIT 1")
-    suspend fun findLocalOutboxByDot(space: String, actor: String, lane: String, sequence: Long): SyncOutboxEntity?
-
     @Query("SELECT EXISTS(SELECT 1 FROM sync_actor_author WHERE syncSpaceId = :space AND actorIncarnationId = :actor AND authorDeviceId = :author)")
     suspend fun hasActorAuthor(space: String, actor: String, author: String): Boolean
     @Query("SELECT EXISTS(SELECT 1 FROM sync_actor_author WHERE syncSpaceId = :space AND actorIncarnationId = :actor AND authorDeviceId != :author)")

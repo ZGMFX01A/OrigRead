@@ -159,7 +159,7 @@ internal class ReaderFieldRegisters(
                 sourceOperationId = null, causalContextJson = null, logicalClock = null)
         }
         if (restored == null) {
-            dao.deleteFieldVersion(current.syncSpaceId, current.entityType, current.entitySyncId, current.fieldId)
+            dao.deleteFieldVersion(ReaderEntityKey(current).key(current.fieldId))
         } else dao.upsertFieldVersion(restored.copy(updatedAt = System.currentTimeMillis()))
     }
 

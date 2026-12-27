@@ -437,7 +437,7 @@ class AndroidSyncBusinessApplierTest {
             whenever(database.syncInboxDao().findRollbackBaseline("space", "article", "remote-art-1", 0, "isStarred"))
                 .thenReturn(SyncFieldRollbackBaselineEntity("space", "article", "remote-art-1", 0, "isStarred", "false"))
             createApplier(database).rollbackField(primaryScope, setOf("bad-op-1"))
-            verify(database.syncInboxDao()).deleteFieldVersion("space", "article", "remote-art-1", "isStarred")
+            verify(database.syncInboxDao()).deleteFieldVersion(primaryScope.field)
             verify(database.articleDao()).update(article.copy(isStarred = false))
         }
     }
@@ -514,7 +514,7 @@ class AndroidSyncBusinessApplierTest {
             whenever(inbox.findFieldVersion("space", "article", current.entitySyncId, current.fieldId)).thenReturn(current)
             createApplier(database).rollbackField(primaryScope, setOf("bad-op-1"))
             verify(inbox, never()).upsertFieldVersion(any())
-            verify(inbox, never()).deleteFieldVersion(any(), any(), any(), any())
+            verify(inbox, never()).deleteFieldVersion(any())
             verify(database, never()).articleDao()
         }
     }
@@ -578,7 +578,7 @@ class AndroidSyncBusinessApplierTest {
                 runBlocking { createApplier(database).rollbackField(primaryScope, setOf("bad-op-1")) }
             }
             verify(database.articleDao(), never()).update(any())
-            verify(database.syncInboxDao(), never()).deleteFieldVersion(any(), any(), any(), any())
+            verify(database.syncInboxDao(), never()).deleteFieldVersion(any())
         }
     }
 
@@ -707,8 +707,8 @@ class AndroidSyncBusinessApplierTest {
             val applier = createApplier(database)
             applier.rollbackField(primaryScope, revokedAliases)
             applier.rollbackField(aliasScope, revokedAliases)
-            verify(inbox).deleteFieldVersion("space", "article", "remote-art-1", "isStarred")
-            verify(inbox).deleteFieldVersion("space", "article", "article-b", "isStarred")
+            verify(inbox).deleteFieldVersion(primaryScope.field)
+            verify(inbox).deleteFieldVersion(aliasScope.field)
             // A 收藏、B 取消后物理行已经是 false。任一撤销都不能再写回被污染的 true。
             verify(database.articleDao(), never()).update(any())
             verify(inbox).updateRollbackBaseline(old.copy(entitySyncId = "article-b"))
