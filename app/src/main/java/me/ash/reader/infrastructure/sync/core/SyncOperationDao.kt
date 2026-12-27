@@ -144,21 +144,6 @@ interface SyncOperationDao {
     )
     suspend fun listRecoveryWithState(syncSpaceId: String): List<SyncRecoveryOperation>
 
-    @Query(
-        """
-        DELETE FROM sync_operation_log
-        WHERE syncSpaceId=:syncSpaceId
-          AND replicationLaneId=:lane
-          AND actorIncarnationId=:actor
-          AND sequence<=:prefix
-        """
-    )
-    suspend fun deleteThroughPrefix(
-        syncSpaceId: String,
-        lane: String,
-        actor: String,
-        prefix: Long,
-    ): Int
 
     @Query(
         """

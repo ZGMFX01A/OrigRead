@@ -46,9 +46,10 @@ class LlmOutboxCommitDeviceTest {
         val tombstone = checkNotNull(reader.syncInboxDao().findTombstone(SPACE, last.entityType, last.entitySyncId))
         assertEquals(1L, tombstone.entityGeneration)
         assertEquals(committed(last)?.operationId, tombstone.sourceOperationId)
-        chat.syncOutboxDao().deleteBuiltThroughPrefix(
-            syncSpaceId = SPACE, lane = last.replicationLaneId, actor = last.actorIncarnationId, prefix = last.sequence,
-        )
+        chat.withTransaction {
+            val cut = SyncReaderCutPrefix(last.replicationLaneId, last.actorIncarnationId, last.sequence)
+            SyncStablePrefix(SPACE, cut).deleteBuiltOutbox(chat.openHelper.writableDatabase)
+        }
         assertEquals(0, chat.syncOutboxDao().countBySpace(SPACE))
         relation(SyncMutationType.RELATION_SET)
         assertEquals(2L, pending().single().entityGeneration)

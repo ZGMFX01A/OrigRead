@@ -442,25 +442,14 @@ interface SyncInboxDao : LocalMutationQueries {
     )
     suspend fun listAppliedProvisionalInbox(syncSpaceId: String): List<SyncProvisionalEffect>
 
-    @Query(
-        """
-        SELECT EXISTS(
-            SELECT 1 FROM sync_inbox_operation
-            WHERE syncSpaceId=:syncSpaceId
-              AND replicationLaneId=:lane
-              AND actorIncarnationId=:actor
-              AND sequence<=:prefix
-              AND state='APPLIED'
-              AND authorizationState='PROVISIONAL_AUTHORIZED'
-        )
-        """
-    )
-    suspend fun hasAppliedProvisionalAtOrBefore(
-        syncSpaceId: String,
-        lane: String,
-        actor: String,
-        prefix: Long,
-    ): Boolean
+    /** 用空间和授权状态索引只读仍可撤销的投影，不按每个作者从第一条历史日志重扫。 */
+    @Query("""
+        SELECT replicationLaneId AS lane, actorIncarnationId AS actor, MIN(sequence) AS sequence
+        FROM sync_inbox_operation
+        WHERE syncSpaceId=:space AND state='APPLIED' AND authorizationState='PROVISIONAL_AUTHORIZED'
+        GROUP BY replicationLaneId, actorIncarnationId
+    """)
+    suspend fun firstProvisionalEffects(space: String): List<SyncReaderCutPrefix>
 
     @Query(
         """

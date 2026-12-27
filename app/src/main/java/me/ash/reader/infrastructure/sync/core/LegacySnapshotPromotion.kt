@@ -51,9 +51,10 @@ class LegacySnapshotPromotion @Inject constructor(
 
     /** 仍有临时投影时，GC 不得丢失回滚前任及原始签名。 */
     private suspend fun requireStable(view: SyncSnapshotStreamManifestWire) {
-        val inbox = database.syncInboxDao()
+        val provisional = database.syncInboxDao().provisionalStarts(view.syncSpaceId)
         for ((lane, actors) in view.coverage) for ((actor, prefix) in actors) {
-            check(!inbox.hasAppliedProvisionalAtOrBefore(view.syncSpaceId, lane, actor, prefix)) {
+            val first = provisional[lane to actor]
+            check(first == null || first > prefix) {
                 "GC_BASELINE contains provisional effect at $lane/$actor<=$prefix"
             }
         }

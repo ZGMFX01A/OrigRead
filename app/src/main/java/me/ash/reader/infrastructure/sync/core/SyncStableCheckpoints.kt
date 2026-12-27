@@ -6,6 +6,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import me.ash.reader.infrastructure.db.AndroidDatabase
 
+/** 同一签名覆盖向量只读取一次临时投影。最早未稳定序号在前缀内，即足以拒绝这个切点。 */
+internal suspend fun SyncInboxDao.provisionalStarts(space: String): Map<Pair<String, String>, Long> =
+    firstProvisionalEffects(space).associate { (lane, actor, sequence) -> (lane to actor) to sequence }
+
 /** 晋升和压缩必须以当前已验签的 AUTH 历史为准，不依赖表内哈希的字典序。 */
 class SyncStableCheckpoints @Inject constructor(
     private val database: AndroidDatabase,
@@ -74,13 +78,15 @@ class SyncStableCheckpoints @Inject constructor(
 
     /** 已应用但仍可撤销的投影不能进入稳定基线，哪怕对应操作尚未出现在本机日志里。 */
     private suspend fun verifyEffects(claim: Claim, accepted: SyncCoverage) {
+        val provisional = database.syncInboxDao().provisionalStarts(claim.space)
         for ((lane, actors) in claim.coverage) {
             for ((actor, prefix) in actors) {
                 val stable = accepted[lane]?.get(actor) ?: 0L
                 check(stable >= prefix) {
                     "REBASE_UNSAFE: Snapshot exceeds stable authorized coverage at $lane/$actor: $prefix > $stable"
                 }
-                check(!database.syncInboxDao().hasAppliedProvisionalAtOrBefore(claim.space, lane, actor, prefix)) {
+                val first = provisional[lane to actor]
+                check(first == null || first > prefix) {
                     "REBASE_UNSAFE: Snapshot contains provisional effects at $lane/$actor<=$prefix"
                 }
             }

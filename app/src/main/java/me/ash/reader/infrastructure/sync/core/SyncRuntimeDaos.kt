@@ -183,22 +183,6 @@ interface SyncOutboxDao {
     )
     suspend fun markBuilt(outboxId: String, updatedAt: Long): Int
 
-    @Query(
-        """
-        DELETE FROM sync_outbox
-        WHERE syncSpaceId=:syncSpaceId
-          AND replicationLaneId=:lane
-          AND actorIncarnationId=:actor
-          AND sequence<=:prefix
-          AND status='BUILT'
-        """
-    )
-    suspend fun deleteBuiltThroughPrefix(
-        syncSpaceId: String,
-        lane: String,
-        actor: String,
-        prefix: Long,
-    ): Int
 }
 
 @androidx.room.Dao

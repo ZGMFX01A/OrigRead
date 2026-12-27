@@ -172,11 +172,10 @@ class LlmProjectionRecoveryDeviceTest {
         installer.batches.crossDatabase(phase, sequenceOf(record(first))) {
             assertTrue(owner.materializePagedEntity(page(first)))
         }
-        val journal = chat.syncApplyJournalDao()
-        assertTrue(journal.listEntity(SPACE, first.entityType, first.entitySyncId, FIRST).isEmpty())
+        assertTrue(receiptStates(first).isEmpty())
         assertEquals(record(first).key, installer.batches.progress(phase)?.cursor)
         assertTrue(owner.materializePagedEntity(page(next)))
-        assertTrue(journal.listEntity(SPACE, next.entityType, next.entitySyncId, NEXT).single().materialized)
+        assertEquals(listOf(true), receiptStates(next))
         assertEquals("SNAPSHOT_INSTALL_STARTED", installer.validateEntities(manifest)?.reason)
 
         // 只移除旧代删除证据，后继回执和游标本身不足以解释旧回执的缺失。
@@ -189,6 +188,16 @@ class LlmProjectionRecoveryDeviceTest {
 
     /** 正式根和跨库进度通过生产代码写入；仅验证恢复预检，不模拟发布或验签结果。 */
     private inner class Target(val reader: AndroidDatabase, val chat: LlmChatDatabase, val store: SyncPagedSnapshotStore) {
+        /** 测试只比较该代次回执的条数及物化标记，不用生产 DAO 为断言读回所有签名正文。 */
+        fun receiptStates(entity: SyncGenesisProjectionEntity): List<Boolean> {
+            val query = """SELECT materialized FROM llm_sync_apply_journal
+                WHERE syncSpaceId=? AND entityType=? AND entitySyncId=? AND entityGeneration=?"""
+            val ids = arrayOf(SPACE, entity.entityType, entity.entitySyncId, entity.generation)
+            return chat.openHelper.readableDatabase.query(query, ids).use { cursor ->
+                buildList { while (cursor.moveToNext()) add(cursor.getInt(0) != 0) }
+            }
+        }
+
         val owner = LlmDeviceProjection(reader, chat, SyncLocalBlobStore(context)).projection(store)
         private val actors = SyncActorAuthority(reader.syncRuntimeDao(), AndroidSyncRollbackWitnessStore(context),
             setOf(reader.syncOutboxDao(), chat.syncOutboxDao()))

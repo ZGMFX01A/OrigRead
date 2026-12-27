@@ -4,7 +4,9 @@ import androidx.room.withTransaction
 import javax.inject.Inject
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.core.SyncCoverage
+import me.ash.reader.infrastructure.sync.core.SyncReaderCutPrefix
 import me.ash.reader.infrastructure.sync.core.SyncReplicationLane
+import me.ash.reader.infrastructure.sync.core.SyncStablePrefix
 import me.ash.reader.infrastructure.sync.core.SyncTombstoneEntity
 import me.ash.reader.infrastructure.sync.core.SyncVersionToken
 
@@ -23,9 +25,8 @@ class LlmStableOutbox @Inject constructor(
         for ((actor, prefix) in cuts) preserve(Cut(space, actor, prefix))
         chat.withTransaction {
             for ((actor, prefix) in cuts) {
-                chat.syncOutboxDao().deleteBuiltThroughPrefix(
-                    syncSpaceId = space, lane = lane, actor = actor, prefix = prefix,
-                )
+                val stable = SyncStablePrefix(space, SyncReaderCutPrefix(lane, actor, prefix))
+                stable.deleteBuiltOutbox(chat.openHelper.writableDatabase)
             }
         }
     }

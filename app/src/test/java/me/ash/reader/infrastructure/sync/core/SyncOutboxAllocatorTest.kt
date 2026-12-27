@@ -212,21 +212,4 @@ private class FakeSyncOutboxDao : SyncOutboxDao {
             )
         return 1
     }
-
-    override suspend fun deleteBuiltThroughPrefix(
-        syncSpaceId: String,
-        lane: String,
-        actor: String,
-        prefix: Long,
-    ): Int {
-        val before = outbox.size
-        outbox.removeAll {
-            it.syncSpaceId == syncSpaceId &&
-                it.replicationLaneId == lane &&
-                it.actorIncarnationId == actor &&
-                it.sequence <= prefix &&
-                it.status == SyncOutboxStatus.BUILT.name
-        }
-        return before - outbox.size
-    }
 }

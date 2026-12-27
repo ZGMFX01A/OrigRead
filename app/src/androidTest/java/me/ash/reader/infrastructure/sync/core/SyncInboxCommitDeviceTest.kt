@@ -140,6 +140,23 @@ class SyncInboxCommitDeviceTest {
         assertEquals(512L, row.retainedPrefix)
     }
 
+    /** 稳定切点只受本空间已投影的临时操作影响；拒绝后应立刻看到下一条，而不是旧最小值。 */
+    @Test fun provisionalCutFollowsCommittedEffects(): Unit = fixture(owner = "cut-owner") { db, receiver, grant ->
+        val first = envelope(grant, 1L)
+        val next = envelope(grant, 2L)
+        val inbox = db.syncInboxDao()
+        receiver.ingest(listOf(first, next), NOW)
+        assertTrue(inbox.provisionalStarts(space).isEmpty())
+        db.withTransaction {
+            assertEquals(1, inbox.markApplied(first.operationId, NOW))
+            assertEquals(1, inbox.markApplied(next.operationId, NOW))
+            assertEquals(mapOf((lane to actor) to first.sequence), inbox.provisionalStarts(space))
+            assertTrue(inbox.provisionalStarts("other-space").isEmpty())
+            assertEquals(1, inbox.markRevoked(first.operationId, "AUTH_REVOKED", "digest", NOW))
+            assertEquals(mapOf((lane to actor) to next.sequence), inbox.provisionalStarts(space))
+        }
+    }
+
     /** WORKING 先覆盖第一条，再撤销其临时授权；第二条仍可投影，但不能补回被拒绝的历史。 */
     @Test fun revokedSnapshotSourceBlocksAppliedButNotProcessing(): Unit = fixture { db, receiver, grant ->
         val inbox = db.syncInboxDao()

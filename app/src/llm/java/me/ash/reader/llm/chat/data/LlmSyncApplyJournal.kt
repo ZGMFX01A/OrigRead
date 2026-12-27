@@ -38,9 +38,6 @@ interface LlmSyncApplyJournalDao {
     @Query("SELECT * FROM llm_sync_apply_journal WHERE operationId=:operationId")
     suspend fun find(operationId: String): LlmSyncApplyJournalEntity?
 
-    @Query("SELECT * FROM llm_sync_apply_journal WHERE syncSpaceId=:space AND entityType=:type AND entitySyncId=:id AND entityGeneration=:generation")
-    suspend fun listEntity(space: String, type: String, id: String, generation: Long): List<LlmSyncApplyJournalEntity>
-
     @Query("UPDATE llm_sync_apply_journal SET materialized=0 WHERE syncSpaceId=:space AND entityType=:type AND entitySyncId=:id")
     suspend fun resetMaterialization(space: String, type: String, id: String)
 
