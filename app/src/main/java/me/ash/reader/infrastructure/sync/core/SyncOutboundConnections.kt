@@ -73,8 +73,10 @@ class SyncLanPeerConnector @Inject constructor(
         val tls = SyncLanTlsTransport.connect(
             baseClient = networkMonitor.bindLanClient(client, URI(endpoint.baseUrl).host),
             secureBaseUrl = endpoint.baseUrl,
-            expectedPublicKeySpkiBase64 = peer.staticPublicKey,
-            expectedDeviceId = peer.deviceId,
+            pin = SyncLanTlsTransport.PeerPin(
+                deviceId = peer.deviceId,
+                publicKeySpkiBase64 = peer.staticPublicKey,
+            ),
         )
         withSyncRelease({ tls.close() }) {
             trusted.updateLastSeen(peer.syncSpaceId, peer.deviceId, System.currentTimeMillis())

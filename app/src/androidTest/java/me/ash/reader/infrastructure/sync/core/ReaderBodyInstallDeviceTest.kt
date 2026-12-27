@@ -246,7 +246,8 @@ class ReaderBodyInstallDeviceTest {
         }
         val raw = SyncOperationCanonicalizer.canonicalValue(payload)
         val actor = java.util.UUID.randomUUID().toString()
-        val op = base.copy(operationId = SyncOperationCanonicalizer.operationId(base.syncSpaceId, actor, base.replicationLaneId, base.sequence),
+        val dot = SyncOperationDot(actor, base.replicationLaneId, base.sequence)
+        val op = base.copy(operationId = SyncOperationCanonicalizer.operationId(base.syncSpaceId, dot),
             actorIncarnationId = actor, entitySyncId = "join:$actor", operationType = "UPSERT",
             payloadJson = raw, payloadHash = SyncOperationCanonicalizer.sha256Hex(raw))
         val keys = EntryPointAccessors.fromApplication(app, SyncDeviceTestGraph::class.java).keys()

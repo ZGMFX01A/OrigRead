@@ -90,7 +90,9 @@ class SyncStableGcDeviceTest {
         // AUTH cut 的规范形式省略零前缀与空域，快照本身仍须列出全部已选 lane。
         val cut = manifest.coverage.mapValues { (_, actors) -> actors.filterValues { it > 0L } }
             .filterValues { it.isNotEmpty() }
-        val acceptance = SyncAuthWireCodec.ownerRecoverySigningMaterial(space, epoch, next, cut)
+        val acceptance = SyncAuthWireCodec.ownerRecoverySigningMaterial(
+            SyncAuthWireCodec.OwnerTransition(space, epoch, next), cut,
+        )
             .replace("ORIGREAD_OWNER_RECOVERY_PROOF_V1", "ORIGREAD_OWNER_TRANSFER_ACCEPTANCE_V1")
         val payload = buildJsonObject {
             put("publicKeySpkiBase64", keys.publicKeySpkiBase64(next))

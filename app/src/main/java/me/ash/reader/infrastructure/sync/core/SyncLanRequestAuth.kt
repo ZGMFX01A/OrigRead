@@ -12,14 +12,14 @@ internal val LAN_BLOB_HASH = Regex("^[0-9a-f]{64}$")
 /** 本次请求的验签证据，读取正文后不能换成空间中的另一把密钥。 */
 internal data class LanAdmission(
     val space: String, val identity: SyncConfirmedIdentity,
-    val timestamp: String, val nonce: String, val digest: String,
+    val headers: SyncHttpSigningHeaders,
 ) {
     val key = "$space\u0000${identity.deviceId}"
 
     /** 头部认证和字节读取结束都检查有效期，慢上传不能绕开现有窗口。 */
     fun requireFresh(now: Long) {
         val skew = SyncHttpAuthCanonicalizer.MAX_CLOCK_SKEW_MS
-        val sent = timestamp.toLongOrNull()
+        val sent = headers.timestamp.toLongOrNull()
         check(sent != null && sent in (now - skew)..(now + skew)) { "REQUEST_EXPIRED" }
     }
 }
@@ -47,10 +47,12 @@ class SyncLanRequestAuth @Inject constructor(
         val peer = checkNotNull(peers.trustedPeer(space, device)) { "AUTH_FAILED" }
         val identity = SyncConfirmedIdentity(device, peer.publicKeySpkiBase64)
         check(peer.status == "ACTIVE" && ledger.isPairedMember(space, identity)) { "AUTH_REVOKED" }
-        val evidence = LanAdmission(
-            space = space, identity = identity, timestamp = request.required(SyncHttpAuthCanonicalizer.HEADER_TIMESTAMP),
-            nonce = request.required(SyncHttpAuthCanonicalizer.HEADER_NONCE), digest = request.required("x-sync-body-sha256"),
+        val headers = SyncHttpSigningHeaders(
+            timestamp = request.required(SyncHttpAuthCanonicalizer.HEADER_TIMESTAMP),
+            nonce = request.required(SyncHttpAuthCanonicalizer.HEADER_NONCE),
+            bodySha256 = request.required("x-sync-body-sha256"),
         )
+        val evidence = LanAdmission(space, identity, headers)
         verifyHeaders(request, evidence)
         check(slots.acquire(evidence.key)) { "OVERLOADED: Peer concurrent request limit reached" }
         return evidence
@@ -59,11 +61,8 @@ class SyncLanRequestAuth @Inject constructor(
     /** 签名使用原始目标字符串，保留路径编码和查询顺序。 */
     private fun verifyHeaders(request: SyncHttpRequest, ticket: LanAdmission) {
         ticket.requireFresh(System.currentTimeMillis())
-        check(LAN_NONCE.matches(ticket.nonce) && LAN_BLOB_HASH.matches(ticket.digest)) { "AUTH_FAILED" }
-        val material = SyncHttpAuthCanonicalizer.canonicalSigningMaterial(
-            method = request.method, path = request.target, timestamp = ticket.timestamp,
-            nonce = ticket.nonce, bodySha256 = ticket.digest,
-        )
+        check(LAN_NONCE.matches(ticket.headers.nonce) && LAN_BLOB_HASH.matches(ticket.headers.bodySha256)) { "AUTH_FAILED" }
+        val material = SyncHttpAuthCanonicalizer.canonicalSigningMaterial(request.method, request.target, ticket.headers)
         val signature = request.required(SyncHttpAuthCanonicalizer.HEADER_SIGNATURE)
         check(keys.verifyBase64(ticket.identity.publicKeySpkiBase64, material.toByteArray(), signature)) { "INVALID_SIGNATURE" }
     }
@@ -72,11 +71,11 @@ class SyncLanRequestAuth @Inject constructor(
     internal suspend fun complete(request: SyncHttpRequest, ticket: LanAdmission): LanSpaceCall {
         val now = System.currentTimeMillis()
         ticket.requireFresh(now)
-        if (ticket.digest != SyncHttpAuthCanonicalizer.sha256Hex(request.bodyBytes)) {
+        if (ticket.headers.bodySha256 != SyncHttpAuthCanonicalizer.sha256Hex(request.bodyBytes)) {
             throw LanRejection(401, "INVALID_SIGNATURE", "Request body differs from signed digest")
         }
         check(ledger.isPairedMember(ticket.space, ticket.identity)) { "AUTH_REVOKED" }
-        if (!nonces.checkAndRecord("${ticket.key}\u0000${ticket.nonce}", now)) {
+        if (!nonces.checkAndRecord("${ticket.key}\u0000${ticket.headers.nonce}", now)) {
             throw LanRejection(401, "REPLAY_DETECTED", "Request nonce has already been used")
         }
         val uri = URI.create(request.target)

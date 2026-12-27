@@ -42,22 +42,19 @@ object SyncAuthWireCodec {
             throw SyncAuthWireValidationException(error.message ?: "Invalid AUTH JSON")
         }
 
+    /** 按 AUTH v1 的字段顺序派生身份；签发时使用规范化后的载荷摘要。 */
     fun authObjectId(
-        syncSpaceId: String,
-        authEpoch: Long,
-        objectType: SyncAuthObjectType,
-        authorDeviceId: String,
-        payloadHash: String,
-        authSequence: Long = 0L,
+        objectValue: SyncAuthProtocolObject,
+        payloadHash: String = objectValue.payloadHash,
     ): String {
         val material =
             listOf(
                 "ORIGREAD_SYNC_AUTH_ID_V1",
-                framed("syncSpaceId", syncSpaceId),
-                framed("authEpoch", authEpoch.toString()),
-                framed("authSequence", authSequence.toString()),
-                framed("objectType", objectType.name),
-                framed("authorDeviceId", authorDeviceId),
+                framed("syncSpaceId", objectValue.syncSpaceId),
+                framed("authEpoch", objectValue.authEpoch.toString()),
+                framed("authSequence", objectValue.authSequence.toString()),
+                framed("objectType", objectValue.objectType.name),
+                framed("authorDeviceId", objectValue.authorDeviceId),
                 framed("payloadHash", payloadHash),
             ).joinToString("\n")
         return "auth1:${SyncOperationCanonicalizer.sha256Hex(material)}"
@@ -88,7 +85,7 @@ object SyncAuthWireCodec {
     fun signingDigest(objectValue: SyncAuthProtocolObject): String =
         SyncOperationCanonicalizer.sha256Hex(signingMaterial(objectValue))
 
-    /** Canonicalize and sign an AUTH object with the installation key. */
+    /** 先规范化载荷并重算对象身份，再用本机密钥签发完整 AUTH 对象。 */
     fun sign(
         objectValue: SyncAuthProtocolObject,
         keyStore: SyncDeviceSigningKeyStore,
@@ -99,15 +96,7 @@ object SyncAuthWireCodec {
             objectValue.copy(
                 payloadJson = payloadJson,
                 payloadHash = payloadHash,
-                authObjectId =
-                    authObjectId(
-                        objectValue.syncSpaceId,
-                        objectValue.authEpoch,
-                        objectValue.objectType,
-                        objectValue.authorDeviceId,
-                        payloadHash,
-                        objectValue.authSequence,
-                    ),
+                authObjectId = authObjectId(objectValue, payloadHash),
                 signingDigest = "",
                 authorSignature = "",
             )
@@ -121,7 +110,8 @@ object SyncAuthWireCodec {
         ).also(::validate)
     }
 
-    fun validate(objectValue: SyncAuthProtocolObject) {
+    /** 协议版本、必填字段和任期先于载荷解析检查，保持线格式错误的报告顺序。 */
+    private fun validateEnvelope(objectValue: SyncAuthProtocolObject) {
         if (objectValue.protocolVersion != SYNC_PROTOCOL_VERSION) {
             invalid("Unsupported Sync protocol version")
         }
@@ -140,7 +130,11 @@ object SyncAuthWireCodec {
         if (objectValue.authEpoch < 0L) invalid("authEpoch must be non-negative")
         if (objectValue.authSequence < 0L) invalid("authSequence must be non-negative")
         if (objectValue.targetDeviceId?.isBlank() == true) invalid("targetDeviceId must be blank or non-empty")
+    }
 
+    /** 先核对载荷和两个授权切点的规范形式，再检查摘要、对象身份和签名材料。 */
+    fun validate(objectValue: SyncAuthProtocolObject) {
+        validateEnvelope(objectValue)
         val payload = canonicalJson(objectValue.payloadJson)
         if (payload != objectValue.payloadJson) invalid("payloadJson is not canonical")
         val previous = canonicalCoverage(objectValue.previousEpochFinalAcceptedPrefixByActorLane)
@@ -159,17 +153,7 @@ object SyncAuthWireCodec {
         if (objectValue.payloadHash != SyncOperationCanonicalizer.sha256Hex(payload)) {
             invalid("AUTH payloadHash mismatch")
         }
-        if (
-            objectValue.authObjectId !=
-                authObjectId(
-                    objectValue.syncSpaceId,
-                    objectValue.authEpoch,
-                    objectValue.objectType,
-                    objectValue.authorDeviceId,
-                    objectValue.payloadHash,
-                    objectValue.authSequence,
-                )
-        ) {
+        if (objectValue.authObjectId != authObjectId(objectValue)) {
             invalid("AUTH authObjectId mismatch")
         }
         if (objectValue.signingDigest != signingDigest(objectValue)) {
@@ -205,39 +189,18 @@ object SyncAuthWireCodec {
         return canonicalJson(json.encodeToString(coverageSerializer, normalized))
     }
 
-    /** Canonical signing material for OWNER_RECOVERY proof. */
-    fun ownerRecoverySigningMaterial(
-        syncSpaceId: String,
-        authEpoch: Long,
-        targetDeviceId: String,
-        previousCut: Map<String, Map<String, Long>>,
-    ): String =
+    /** 所有权转移和恢复都绑定新任期的目标设备，不把目标公钥混入原有证明材料。 */
+    class OwnerTransition(val syncSpaceId: String, val authEpoch: Long, val targetDeviceId: String)
+
+    /** 按既有字段顺序编码 OWNER_RECOVERY 证明及上一任期的最终切点。 */
+    fun ownerRecoverySigningMaterial(owner: OwnerTransition, previousCut: SyncCoverage): String =
         listOf(
             "ORIGREAD_OWNER_RECOVERY_PROOF_V1",
-            framed("syncSpaceId", syncSpaceId),
-            framed("authEpoch", authEpoch.toString()),
-            framed("targetDeviceId", targetDeviceId),
+            framed("syncSpaceId", owner.syncSpaceId),
+            framed("authEpoch", owner.authEpoch.toString()),
+            framed("targetDeviceId", owner.targetDeviceId),
             framed("previousEpochFinalAcceptedPrefixByActorLane", canonicalCoverage(previousCut)),
         ).joinToString("\n")
-
-    /** 验证 OWNER_RECOVERY 的密码学恢复证明签名 */
-    fun verifyOwnerRecoveryProof(
-        syncSpaceId: String,
-        authEpoch: Long,
-        targetDeviceId: String,
-        previousCut: Map<String, Map<String, Long>>,
-        recoveryProofBase64: String,
-        spaceRootPublicKeySpkiBase64: String,
-        keyStore: SyncDeviceSigningKeyStore,
-    ): Boolean =
-        runCatching {
-            val material = ownerRecoverySigningMaterial(syncSpaceId, authEpoch, targetDeviceId, previousCut)
-            keyStore.verifyBase64(
-                publicKeySpkiBase64 = spaceRootPublicKeySpkiBase64,
-                material = material.toByteArray(Charsets.UTF_8),
-                signatureBase64 = recoveryProofBase64,
-            )
-        }.getOrDefault(false)
 
     private fun canonicalJson(value: String): String =
         try {

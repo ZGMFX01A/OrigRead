@@ -11,6 +11,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonNull
 
+/** 草稿、字段历史和日志构建共享同一个冻结的 Outbox Dot。 */
+internal fun SyncOutboxEntity.operationId(): String =
+    SyncOperationCanonicalizer.operationId(syncSpaceId, SyncOperationDot(actorIncarnationId, replicationLaneId, sequence))
+
 object SyncOperationCanonicalizer {
     private val json = Json
 
@@ -36,13 +40,9 @@ object SyncOperationCanonicalizer {
     fun signingDigest(operation: SyncOperationEntity): String =
         sha256Hex(signingMaterial(operation))
 
-    /** Stable protocol identity. Device-local outbox IDs are intentionally not wire identities. */
-    fun operationId(
-        syncSpaceId: String,
-        actorIncarnationId: String,
-        replicationLaneId: String,
-        sequence: Long,
-    ): String {
+    /** 使用空间和完整 Dot 派生跨端身份，不能以本机 Outbox 主键代替。 */
+    fun operationId(syncSpaceId: String, dot: SyncOperationDot): String {
+        val (actorIncarnationId, replicationLaneId, sequence) = dot
         require(syncSpaceId.isNotBlank()) { "syncSpaceId must not be blank" }
         require(actorIncarnationId.isNotBlank()) { "actorIncarnationId must not be blank" }
         require(replicationLaneId.isNotBlank()) { "replicationLaneId must not be blank" }

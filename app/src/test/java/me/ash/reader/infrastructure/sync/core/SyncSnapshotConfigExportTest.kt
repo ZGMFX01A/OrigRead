@@ -143,7 +143,7 @@ class SyncSnapshotConfigExportTest {
         val keys = SyncDeviceSigningKeyStore()
         val lane = SyncSnapshotRecordLane.entityLane(type)
         val op = SyncOperationEntity(
-            operationId = SyncOperationCanonicalizer.operationId("space", "actor", lane, 1),
+            operationId = SyncOperationCanonicalizer.operationId("space", SyncOperationDot("actor", lane, 1)),
             syncSpaceId = "space", authorDeviceId = "device", actorIncarnationId = "actor",
             replicationLaneId = lane, sequence = 1, logicalClock = 1, causalContextJson = """{"lanes":[],"schemaVersion":1}""",
             dependencyDotsJson = "[]", entityType = type, entitySyncId = winner.entitySyncId, entityGeneration = 0,

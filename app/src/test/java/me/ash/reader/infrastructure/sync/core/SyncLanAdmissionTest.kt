@@ -23,7 +23,7 @@ class SyncLanAdmissionTest {
         val target = "/v1/spaces/space/operations?page=1"
         val digest = SyncHttpAuthCanonicalizer.sha256Hex(body)
         val material = SyncHttpAuthCanonicalizer.canonicalSigningMaterial(
-            method = "POST", path = target, timestamp = timestamp, nonce = nonce, bodySha256 = digest,
+            "POST", target, SyncHttpSigningHeaders(timestamp, nonce, digest),
         )
         val headers = mapOf(
             SYNC_COMPATIBILITY_HEADER to SYNC_COMPATIBILITY_VERSION.toString(),

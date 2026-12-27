@@ -40,15 +40,7 @@ class AndroidSnapshotInstallServiceTest {
         val payloadHash = SyncOperationCanonicalizer.sha256Hex(payloadJson)
         val withId =
             SyncAuthProtocolObject(
-                authObjectId =
-                    SyncAuthWireCodec.authObjectId(
-                        syncSpaceId = syncSpaceId,
-                        authEpoch = 0L,
-                        objectType = SyncAuthObjectType.SPACE_ROOT,
-                        authorDeviceId = "device-1",
-                        payloadHash = payloadHash,
-                        authSequence = 0L,
-                    ),
+                authObjectId = "",
                 syncSpaceId = syncSpaceId,
                 authEpoch = 0L,
                 authSequence = 0L,
@@ -59,7 +51,7 @@ class AndroidSnapshotInstallServiceTest {
                 payloadHash = payloadHash,
                 signingDigest = "",
                 authorSignature = "fixture-signature",
-            )
+            ).let { it.copy(authObjectId = SyncAuthWireCodec.authObjectId(it)) }
         return withId.copy(signingDigest = SyncAuthWireCodec.signingDigest(withId))
     }
 
@@ -311,15 +303,7 @@ class AndroidSnapshotInstallServiceTest {
                 val payloadHash = SyncOperationCanonicalizer.sha256Hex(payloadJson)
                 val rootWithId =
                     SyncAuthProtocolObject(
-                        authObjectId =
-                            SyncAuthWireCodec.authObjectId(
-                                syncSpaceId = syncSpaceId,
-                                authEpoch = 0L,
-                                objectType = SyncAuthObjectType.SPACE_ROOT,
-                                authorDeviceId = "device-1",
-                                payloadHash = payloadHash,
-                                authSequence = 0L,
-                            ),
+                        authObjectId = "",
                         syncSpaceId = syncSpaceId,
                         authEpoch = 0L,
                         authSequence = 0L,
@@ -330,7 +314,7 @@ class AndroidSnapshotInstallServiceTest {
                         payloadHash = payloadHash,
                         signingDigest = "",
                         authorSignature = "fixture-signature",
-                    )
+                    ).let { it.copy(authObjectId = SyncAuthWireCodec.authObjectId(it)) }
                 val root = rootWithId.copy(signingDigest = SyncAuthWireCodec.signingDigest(rootWithId))
                 `when`(syncAuthLedgerDao.list(syncSpaceId)).thenReturn(
                     listOf(
@@ -1110,7 +1094,7 @@ class AndroidSnapshotInstallServiceTest {
         })
         val payload = """{"field":"name","value":"new"}"""
         val unsigned = SyncOperationEntity(
-            operationId = SyncOperationCanonicalizer.operationId(syncSpaceId, "actor-1", "LIBRARY", 2L),
+            operationId = SyncOperationCanonicalizer.operationId(syncSpaceId, SyncOperationDot("actor-1", "LIBRARY", 2L)),
             syncSpaceId = syncSpaceId, actorIncarnationId = "actor-1", authorDeviceId = "member",
             replicationLaneId = "LIBRARY", sequence = 2, logicalClock = 2, entityType = "group",
             entitySyncId = "group-sync-1", entityGeneration = 0, operationType = "FIELD_SET",
@@ -1491,7 +1475,7 @@ class AndroidSnapshotInstallServiceTest {
     private fun SyncOperationEntity.resign(keys: SyncDeviceSigningKeyStore): SyncOperationEntity {
         val canonical = SyncOperationCanonicalizer.canonicalJson(payloadJson)
         val unsigned = copy(
-            operationId = SyncOperationCanonicalizer.operationId(syncSpaceId, actorIncarnationId, replicationLaneId, sequence),
+            operationId = SyncOperationCanonicalizer.operationId(syncSpaceId, SyncOperationDot(actorIncarnationId, replicationLaneId, sequence)),
             payloadJson = canonical, payloadHash = SyncOperationCanonicalizer.sha256Hex(canonical),
             signingDigest = "", authorSignature = null,
         )

@@ -79,7 +79,7 @@ class SyncSpaceJoinBaselineCapture @Inject constructor(
     /** 新基线操作也是本机已观察的字段版本，后续编辑必须引用这些 Dot。 */
     private suspend fun persistFieldVersions(outbox: SyncOutboxEntity, fields: JsonObject) {
         val token = SyncVersionToken.operation(outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence)
-        val id = SyncOperationCanonicalizer.operationId(outbox.syncSpaceId, outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence)
+        val id = outbox.operationId()
         fields.forEach { (field, value) ->
             database.syncInboxDao().upsertFieldVersion(SyncFieldVersionEntity(syncSpaceId = outbox.syncSpaceId,
                 entityType = outbox.entityType, entitySyncId = outbox.entitySyncId, fieldId = field,

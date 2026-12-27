@@ -38,7 +38,7 @@ internal class ReaderFieldHistory(
         val sequence = row.getValue("sequence").jsonPrimitive.long
         val token = SyncVersionToken.operation(actor, lane, sequence)
         val source = row["operationId"]?.jsonPrimitive?.content
-            ?: SyncOperationCanonicalizer.operationId(entity.space, actor, lane, sequence)
+            ?: SyncOperationCanonicalizer.operationId(entity.space, SyncOperationDot(actor, lane, sequence))
         val context = row.getValue("causalContextJson").jsonPrimitive.content
         val clock = row["logicalClock"]?.jsonPrimitive?.long ?: sequence
         val now = System.currentTimeMillis()

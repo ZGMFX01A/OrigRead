@@ -29,7 +29,7 @@ class SyncOperationCanonicalizerTest {
         )
         assertEquals(
             "op1:c72e27cd6a19a23c0f3e853d363336fe5e7c8caa654f746fd0407c39a847000b",
-            SyncOperationCanonicalizer.operationId("space-1", "actor-A", "ARTICLE_STATE", 4),
+            SyncOperationCanonicalizer.operationId("space-1", SyncOperationDot("actor-A", "ARTICLE_STATE", 4)),
         )
 
         val operation =

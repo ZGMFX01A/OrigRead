@@ -133,8 +133,6 @@ class LocalMutationJournal @Inject constructor(
     }
 
     private fun SyncOutboxEntity.token() = SyncVersionToken.operation(actorIncarnationId, replicationLaneId, sequence)
-    private fun SyncOutboxEntity.operationId() =
-        SyncOperationCanonicalizer.operationId(syncSpaceId, actorIncarnationId, replicationLaneId, sequence)
 }
 
 /** 同一代别名才共享删除及父配置槽位。 */

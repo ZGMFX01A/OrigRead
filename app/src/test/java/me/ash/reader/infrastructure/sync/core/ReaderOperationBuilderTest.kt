@@ -35,9 +35,7 @@ class ReaderOperationBuilderTest {
         assertEquals(
             SyncOperationCanonicalizer.operationId(
                 outbox.syncSpaceId,
-                outbox.actorIncarnationId,
-                outbox.replicationLaneId,
-                outbox.sequence,
+                SyncOperationDot(outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence),
             ),
             operation.operationId,
         )

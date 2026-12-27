@@ -182,10 +182,7 @@ class ReaderOperationBuilder @Inject constructor(
         SyncConfigExport.checkOperation(outbox.entityType, outbox.mutationType, payload)
         val canonical = SyncOperationCanonicalizer.canonicalValue(payload)
         val provisional = SyncOperationEntity(
-            operationId = SyncOperationCanonicalizer.operationId(
-                syncSpaceId = outbox.syncSpaceId, actorIncarnationId = outbox.actorIncarnationId,
-                replicationLaneId = outbox.replicationLaneId, sequence = outbox.sequence,
-            ),
+            operationId = outbox.operationId(),
             syncSpaceId = outbox.syncSpaceId, authorDeviceId = author.device,
             actorIncarnationId = outbox.actorIncarnationId, replicationLaneId = outbox.replicationLaneId,
             // 因果关系由上下文承载；v1 仅用同一 Dot 的序号作确定性排序。

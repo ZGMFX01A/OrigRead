@@ -38,12 +38,7 @@ internal class LlmPagedOperationMerge @Inject constructor(
         val now = System.currentTimeMillis()
         for ((field, winner) in winners) {
             val dot = SyncVersionToken.parseOperationDot(winner.token)
-            val source = dot?.let {
-                SyncOperationCanonicalizer.operationId(
-                    syncSpaceId = operation.syncSpaceId, actorIncarnationId = it.actorIncarnationId,
-                    replicationLaneId = it.replicationLaneId, sequence = it.sequence,
-                )
-            }
+            val source = dot?.let { SyncOperationCanonicalizer.operationId(operation.syncSpaceId, it) }
             reader.syncInboxDao().upsertFieldVersion(SyncFieldVersionEntity(
                 syncSpaceId = operation.syncSpaceId, entityType = operation.entityType, entitySyncId = operation.entitySyncId,
                 fieldId = field, entityGeneration = operation.entityGeneration, versionToken = winner.token,
@@ -117,7 +112,7 @@ internal class LlmPagedOperationMerge @Inject constructor(
             val dot = checkNotNull(SyncVersionToken.parseOperationDot(candidate.token))
             reader.syncInboxDao().upsertFieldCandidate(SyncFieldCandidateEntity(SyncFieldVersionEntity(operation.syncSpaceId,
                 operation.entityType, operation.entitySyncId, field, operation.entityGeneration, candidate.token,
-                SyncOperationCanonicalizer.operationId(operation.syncSpaceId, dot.actorIncarnationId, dot.replicationLaneId, dot.sequence),
+                SyncOperationCanonicalizer.operationId(operation.syncSpaceId, dot),
                 candidate.valueJson, System.currentTimeMillis(), candidate.causalContextJson, candidate.logicalClock)))
         }
     }

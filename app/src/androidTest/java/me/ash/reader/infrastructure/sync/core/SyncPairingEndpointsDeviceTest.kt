@@ -318,7 +318,9 @@ class SyncPairingEndpointsDeviceTest {
         val root = before.first()
         val nextEpoch = root.authEpoch + 1L
         val substitute = "replacement-owner"
-        val recovery = SyncAuthWireCodec.ownerRecoverySigningMaterial("reader", nextEpoch, device, emptyMap())
+        val recovery = SyncAuthWireCodec.ownerRecoverySigningMaterial(
+            SyncAuthWireCodec.OwnerTransition("reader", nextEpoch, device), emptyMap(),
+        )
         val acceptance = recovery.replaceFirst("ORIGREAD_OWNER_RECOVERY_PROOF_V1", "ORIGREAD_OWNER_TRANSFER_ACCEPTANCE_V1")
         val payload = buildJsonObject {
             put("publicKeySpkiBase64", keys.publicKeySpkiBase64(substitute))
@@ -691,7 +693,7 @@ class SyncPairingEndpointsDeviceTest {
             val grant = checkNotNull(ledger.findActiveGrant("reader", author))
             val payload = """{"fields":{"name":"group"}}"""
             val draft = SyncOperationEntity(
-                operationId = SyncOperationCanonicalizer.operationId("reader", actor, lane, sequence), syncSpaceId = "reader",
+                operationId = SyncOperationCanonicalizer.operationId("reader", SyncOperationDot(actor, lane, sequence)), syncSpaceId = "reader",
                 authorDeviceId = author, actorIncarnationId = actor, replicationLaneId = lane, sequence = sequence,
                 logicalClock = sequence, causalContextJson = "{}", dependencyDotsJson = "[]", entityType = "group",
                 entitySyncId = actor, entityGeneration = 0L, operationType = "UPSERT", payloadSchemaVersion = 1,

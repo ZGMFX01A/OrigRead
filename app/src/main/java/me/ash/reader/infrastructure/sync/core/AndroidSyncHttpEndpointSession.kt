@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -50,11 +51,11 @@ class AndroidSyncHttpEndpointSession(
             explicitNulls = true
         }
 
+    /** 以本机支持的协议协商本次会话，提交和暂停能力分别由远端声明。 */
     override suspend fun negotiateProtocolAndCapabilities(): SyncSessionNegotiation {
-        val negotiation = requestJson(
+        val negotiation = requestJson<SyncSessionNegotiation>(
             "POST",
             "/v1/spaces/${path(syncSpaceId)}/session",
-            SyncSessionNegotiation.serializer(),
             json.encodeToString(
                 SessionRequest.serializer(),
                 SessionRequest(deviceId = deviceId, protocolVersions = listOf(SYNC_PROTOCOL_VERSION)),
@@ -65,24 +66,26 @@ class AndroidSyncHttpEndpointSession(
         return negotiation
     }
 
+    /** 拉取当前空间的授权历史，交由账本服务验证。 */
     override suspend fun getAuthLedger(): SyncAuthLedgerPage =
-        requestJson(
+        requestJson<SyncAuthLedgerPage>(
             "GET",
             "/v1/spaces/${path(syncSpaceId)}/auth/ledger",
-            SyncAuthLedgerPage.serializer(),
         )
 
+    /** 提交已签发的 AUTH 对象，接收对端确认后的账本页。 */
     override suspend fun pushAuthObjects(objects: List<SyncAuthProtocolObject>): SyncAuthLedgerPage =
-        requestJson(
+        requestJson<SyncAuthLedgerPage>(
             "POST",
             "/v1/spaces/${path(syncSpaceId)}/auth/ledger",
-            SyncAuthLedgerPage.serializer(),
             json.encodeToString(AuthObjectsRequest.serializer(), AuthObjectsRequest(objects)),
         )
 
+    /** 拉取对端各域覆盖向量，用于计算缺失区间。 */
     override suspend fun getRemoteStateVector(): SyncStateVectorResponse =
-        requestJson("GET", "/v1/spaces/${path(syncSpaceId)}/state", SyncStateVectorResponse.serializer())
+        requestJson<SyncStateVectorResponse>("GET", "/v1/spaces/${path(syncSpaceId)}/state")
 
+    /** 保留区间和游标原有的 URL 编码顺序，签名覆盖完整查询串。 */
     override suspend fun requestOperations(ranges: List<SyncRangeWire>, cursor: SyncCursorWire?): SyncOperationPage {
         val rangeJson = json.encodeToString(ListSerializerHolder.ranges, ranges)
         val query = StringBuilder("?ranges=").append(URLEncoder.encode(rangeJson, StandardCharsets.UTF_8.name()))
@@ -91,16 +94,14 @@ class AndroidSyncHttpEndpointSession(
                 URLEncoder.encode(json.encodeToString(SyncCursorWire.serializer(), cursor), StandardCharsets.UTF_8.name())
             )
         }
-        return requestJson("GET", "/v1/spaces/${path(syncSpaceId)}/operations$query", SyncOperationPage.serializer())
+        return requestJson<SyncOperationPage>("GET", "/v1/spaces/${path(syncSpaceId)}/operations$query")
     }
 
+    /** 按既有分批规则提交日志，每批独立解析服务端回执。 */
     override suspend fun pushOperations(batch: List<SyncOperationEnvelope>): SyncOperationBatchResult =
-        pushHttpOperationBatches(batch, json) { body -> requestJson(
-            "POST",
-            "/v1/spaces/${path(syncSpaceId)}/operations",
-            SyncOperationBatchResult.serializer(),
-            body,
-        ) }
+        pushHttpOperationBatches(batch, json) { body ->
+            requestJson<SyncOperationBatchResult>("POST", "/v1/spaces/${path(syncSpaceId)}/operations", body)
+        }
 
     override suspend fun getLatestSnapshot(snapshotClass: String?, lanes: List<String>): SyncSnapshotBundleWire? {
         val query = buildList {
@@ -140,14 +141,14 @@ class AndroidSyncHttpEndpointSession(
         else json.decodeFromString(SyncSnapshotStreamManifestWire.serializer(), body)
     }
 
+    /** 分域读取指定来源快照的分片，避免混用不同清单。 */
     override suspend fun fetchSnapshotStreamShard(
         sourceSnapshotBundleId: String,
         lane: String,
     ): SyncSnapshotShardWire =
-        requestJson(
+        requestJson<SyncSnapshotShardWire>(
             "GET",
             "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(sourceSnapshotBundleId)}/shards/${path(lane)}",
-            SyncSnapshotShardWire.serializer(),
         )
 
     override suspend fun pushSnapshotStreamManifest(manifest: SyncSnapshotStreamManifestWire) {
@@ -189,8 +190,10 @@ class AndroidSyncHttpEndpointSession(
 
     /** 固定字节页可包含跨页记录，调用方不得把 lane 页合并成一个 JSON 对象。 */
     override suspend fun fetchSnapshotPage(snapshotBundleId: String, lane: String, pageIndex: Int): SyncSnapshotBytePage =
-        requestJson("GET", "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshotBundleId)}/pages/${path(lane)}/$pageIndex",
-            SyncSnapshotBytePage.serializer())
+        requestJson<SyncSnapshotBytePage>(
+            "GET",
+            "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshotBundleId)}/pages/${path(lane)}/$pageIndex",
+        )
 
     /** 接收端先绑定作者、Space 与页面摘要，随后只接受清单覆盖的页。 */
     override suspend fun pushPagedSnapshotManifest(manifest: SyncPagedSnapshotManifest) {
@@ -221,7 +224,7 @@ class AndroidSyncHttpEndpointSession(
             snapshotSubmissions[snapshotBundleId] = submission
         }
         val initial = try {
-            requestJson("POST", "$base/commit?jobs=v1", SyncSnapshotJobStatus.serializer(), body).also {
+            requestJson<SyncSnapshotJobStatus>("POST", "$base/commit?jobs=v1", body).also {
                 submission.receipt.complete(it)
             }
         } catch (error: Throwable) {
@@ -235,7 +238,7 @@ class AndroidSyncHttpEndpointSession(
         while (status.state != "COMPLETED") {
             check(status.state in setOf("RUNNING", "CANCELLING")) { "SNAPSHOT_JOB_${status.state}: ${status.error ?: status.phase}" }
             delay(SNAPSHOT_JOB_POLL_MS)
-            status = requestJson("GET", "$base/job-status", SyncSnapshotJobStatus.serializer())
+            status = requestJson<SyncSnapshotJobStatus>("GET", "$base/job-status")
             check(status.identity(snapshotBundleId, rootHash) == identity) { "SNAPSHOT_JOB_CONFLICT: polled generation changed" }
         }
         snapshotSubmissions.remove(snapshotBundleId, submission)
@@ -273,7 +276,7 @@ class AndroidSyncHttpEndpointSession(
         val identity = initial.identity(bundle, submission.root)
         if (initial.state == "COMPLETED") return
         val body = json.encodeToString(SyncSnapshotJobIdentity.serializer(), identity)
-        val status = requestJson("POST", "$base/job-cancel", SyncSnapshotJobStatus.serializer(), body)
+        val status = requestJson<SyncSnapshotJobStatus>("POST", "$base/job-cancel", body)
         check(status.identity(bundle, submission.root) == identity && status.state != "RUNNING") {
             "SNAPSHOT_JOB_CONFLICT: cancelled executor identity changed"
         }
@@ -287,7 +290,7 @@ class AndroidSyncHttpEndpointSession(
         } catch (failure: Exception) {
             // 只认原 POST 登记的执行器；查询到同根的后继代次不能证明原任务已暂停。
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val status = requestJson("GET", "$base/job-status", SyncSnapshotJobStatus.serializer())
+            val status = requestJson<SyncSnapshotJobStatus>("GET", "$base/job-status")
             if (status.submissionId != id) throw IllegalStateException(
                 "SNAPSHOT_JOB_CONFLICT: missing receipt for the original submission", failure)
             status
@@ -296,8 +299,10 @@ class AndroidSyncHttpEndpointSession(
 
     /** 页号由接收端验证实际持久化字节后返回，发送端不推测远端接收进度。 */
     override suspend fun getSnapshotPageStatus(snapshotBundleId: String): SyncSnapshotPageStatus =
-        requestJson("GET", "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshotBundleId)}/pages/status",
-            SyncSnapshotPageStatus.serializer())
+        requestJson<SyncSnapshotPageStatus>(
+            "GET",
+            "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshotBundleId)}/pages/status",
+        )
 
     override suspend fun acceptRecoverySnapshot(
         snapshotBundleId: String,
@@ -328,6 +333,7 @@ class AndroidSyncHttpEndpointSession(
         return if (body == "null") null else json.decodeFromString(SyncBlobStatusWire.serializer(), body)
     }
 
+    /** 按原始范围请求 Blob，GET 签名使用空正文。 */
     override suspend fun fetchBlob(hash: String, offset: Long, length: Long?): SyncBlobChunkWire {
         val requestPath = "/v1/spaces/${path(syncSpaceId)}/blobs/${path(hash)}"
         val builder = Request.Builder().url("$baseUrl$requestPath")
@@ -336,7 +342,7 @@ class AndroidSyncHttpEndpointSession(
         } else {
             builder.header("Range", "bytes=$offset-${offset + length - 1}")
         }
-        applyAuthHeaders(builder, "GET", requestPath, ByteArray(0))
+        builder.applyAuthHeaders("GET", requestPath, ByteArray(0))
         val request = builder.get().build()
 
         return withContext(Dispatchers.IO) {
@@ -350,6 +356,7 @@ class AndroidSyncHttpEndpointSession(
         }
     }
 
+    /** 签入实际上传的二进制字节，最后一块必须收到匹配的持久化回执。 */
     override suspend fun pushBlob(chunk: SyncBlobChunkWire): SyncBlobPersistedAckWire? {
         val bytes = Base64.decode(chunk.bytesBase64, Base64.DEFAULT)
         val requestPath = "/v1/spaces/${path(syncSpaceId)}/blobs/${path(chunk.hash)}"
@@ -362,7 +369,7 @@ class AndroidSyncHttpEndpointSession(
             .header("x-sync-restart", chunk.restart.toString())
             .put(bytes.toRequestBody("application/octet-stream".toMediaType()))
 
-        applyAuthHeaders(builder, "PUT", requestPath, bytes)
+        builder.applyAuthHeaders("PUT", requestPath, bytes)
         val request = builder.build()
         return withContext(Dispatchers.IO) {
             client.consumeSyncResponse(request) { response ->
@@ -415,13 +422,11 @@ class AndroidSyncHttpEndpointSession(
 
     override suspend fun close() = Unit
 
-    private suspend fun <T> requestJson(
-        method: String,
-        path: String,
-        serializer: kotlinx.serialization.KSerializer<T>,
-        body: String? = null,
-    ): T = json.decodeFromJsonElement(serializer, SyncStrictJson.parse(requestText(method, path, body)))
+    /** 按调用处声明的响应类型解码，仍由严格解析器先检查远端 JSON。 */
+    private suspend inline fun <reified T> requestJson(method: String, path: String, body: String? = null): T =
+        json.decodeFromJsonElement<T>(SyncStrictJson.parse(requestText(method, path, body)))
 
+    /** 文本按 UTF-8 生成正文承诺，签名使用含查询参数的原始相对路径。 */
     private suspend fun requestText(method: String, path: String, body: String? = null): String {
         val bodyBytes = body?.toByteArray(StandardCharsets.UTF_8) ?: ByteArray(0)
         val builder = Request.Builder().url("$baseUrl$path")
@@ -430,7 +435,7 @@ class AndroidSyncHttpEndpointSession(
         } else {
             builder.method(method, null)
         }
-        applyAuthHeaders(builder, method, path, bodyBytes)
+        builder.applyAuthHeaders(method, path, bodyBytes)
         val request = builder.build()
         return execute(request)
     }
@@ -448,36 +453,31 @@ class AndroidSyncHttpEndpointSession(
      * 为 HTTP 请求追加认证与签名头。
      * 当配置了 [signingKeys] 时，生成时间戳、防重放 Nonce 与规范签名，防止冒名与重放。
      */
-    private fun applyAuthHeaders(
-        builder: Request.Builder,
+    private fun Request.Builder.applyAuthHeaders(
         method: String,
         path: String,
         bodyBytes: ByteArray,
     ) {
-        builder.header("accept", "application/json")
-        builder.header(SYNC_COMPATIBILITY_HEADER, SYNC_COMPATIBILITY_VERSION.toString())
-        builder.header(SyncHttpAuthCanonicalizer.HEADER_DEVICE_ID, deviceId)
+        header("accept", "application/json")
+        header(SYNC_COMPATIBILITY_HEADER, SYNC_COMPATIBILITY_VERSION.toString())
+        header(SyncHttpAuthCanonicalizer.HEADER_DEVICE_ID, deviceId)
         if (!accessToken.isNullOrBlank()) {
-            builder.header("authorization", "Bearer $accessToken")
+            header("authorization", "Bearer $accessToken")
         }
 
         if (signingKeys != null) {
-            val timestamp = System.currentTimeMillis().toString()
-            val nonce = UUID.randomUUID().toString()
-            val bodySha256 = SyncHttpAuthCanonicalizer.sha256Hex(bodyBytes)
-            val material = SyncHttpAuthCanonicalizer.canonicalSigningMaterial(
-                method = method,
-                path = path,
-                timestamp = timestamp,
-                nonce = nonce,
-                bodySha256 = bodySha256,
-            ).toByteArray(StandardCharsets.UTF_8)
-
+            val signed = SyncHttpSigningHeaders(
+                timestamp = System.currentTimeMillis().toString(),
+                nonce = UUID.randomUUID().toString(),
+                bodySha256 = SyncHttpAuthCanonicalizer.sha256Hex(bodyBytes),
+            )
+            val material = SyncHttpAuthCanonicalizer.canonicalSigningMaterial(method, path, signed)
+                .toByteArray(StandardCharsets.UTF_8)
             val signature = signingKeys.signBase64(deviceId, material)
-            builder.header(SyncHttpAuthCanonicalizer.HEADER_TIMESTAMP, timestamp)
-            builder.header("x-sync-body-sha256", bodySha256)
-            builder.header(SyncHttpAuthCanonicalizer.HEADER_NONCE, nonce)
-            builder.header(SyncHttpAuthCanonicalizer.HEADER_SIGNATURE, signature)
+            header(SyncHttpAuthCanonicalizer.HEADER_TIMESTAMP, signed.timestamp)
+            header("x-sync-body-sha256", signed.bodySha256)
+            header(SyncHttpAuthCanonicalizer.HEADER_NONCE, signed.nonce)
+            header(SyncHttpAuthCanonicalizer.HEADER_SIGNATURE, signature)
         }
     }
 

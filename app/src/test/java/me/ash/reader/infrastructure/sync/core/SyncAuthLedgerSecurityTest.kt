@@ -181,7 +181,9 @@ class SyncAuthLedgerSecurityTest {
         val f = Fixture()
         val root = f.root()
         val target = "unknown"
-        val material = SyncAuthWireCodec.ownerRecoverySigningMaterial("space", 1L, target, emptyMap())
+        val material = SyncAuthWireCodec.ownerRecoverySigningMaterial(
+            SyncAuthWireCodec.OwnerTransition("space", 1L, target), emptyMap(),
+        )
         val key = f.keys.publicKeySpkiBase64(target)
         val proof = f.keys.signBase64("owner", material.toByteArray())
         val request = root.copy(

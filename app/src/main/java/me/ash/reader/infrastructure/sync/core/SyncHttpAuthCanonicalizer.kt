@@ -3,6 +3,9 @@ package me.ash.reader.infrastructure.sync.core
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
+/** 请求双方按原文本签入时间戳、随机数与正文承诺，不能重排或重编码头值。 */
+data class SyncHttpSigningHeaders(val timestamp: String, val nonce: String, val bodySha256: String)
+
 /**
  * HTTP 传输层请求签名规范与防重放工具类。
  *
@@ -51,18 +54,11 @@ object SyncHttpAuthCanonicalizer {
      *
      * @param method HTTP 请求方法（大写，如 GET, POST）
      * @param path 请求的目标路径和查询参数（如 /v1/spaces/space-1/operations?ranges=%5B%5D）
-     * @param timestamp 请求头中的时间戳字符串
-     * @param nonce 请求头中的随机 Nonce 字符串
-     * @param bodySha256 请求体的 SHA-256 小写十六进制摘要
+     * @param headers 请求头中的时间戳、随机数与正文 SHA-256 小写十六进制摘要
      * @return 规范化的待签名字符串
      */
-    fun canonicalSigningMaterial(
-        method: String,
-        path: String,
-        timestamp: String,
-        nonce: String,
-        bodySha256: String,
-    ): String = "${method.uppercase()}\n$path\n$timestamp\n$nonce\n$bodySha256"
+    fun canonicalSigningMaterial(method: String, path: String, headers: SyncHttpSigningHeaders): String =
+        "${method.uppercase()}\n$path\n${headers.timestamp}\n${headers.nonce}\n${headers.bodySha256}"
 
     /**
      * 内存 Nonce 查重与防重放缓存。

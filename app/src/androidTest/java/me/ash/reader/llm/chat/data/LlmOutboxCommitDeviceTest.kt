@@ -493,7 +493,7 @@ class LlmOutboxCommitDeviceTest {
             ))
             val payload = """{"deleted":true}"""
             val deletion = old.copy(
-                operationId = SyncOperationCanonicalizer.operationId(SPACE, writer, old.replicationLaneId, 1L),
+                operationId = SyncOperationCanonicalizer.operationId(SPACE, SyncOperationDot(writer, old.replicationLaneId, 1L)),
                 actorIncarnationId = writer, authorDeviceId = device, sequence = 1L, authGrantId = grant.authObjectId,
                 operationType = SyncMutationType.GLOBAL_DELETE.name, payloadJson = payload,
                 payloadHash = SyncOperationCanonicalizer.sha256Hex(payload),

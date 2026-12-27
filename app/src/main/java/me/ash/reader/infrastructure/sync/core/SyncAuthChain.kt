@@ -131,31 +131,35 @@ internal class SyncAuthChain(
         check(entry.authEpoch == previous.authEpoch + 1L) {
             "Owner epoch must advance exactly once (expected ${previous.authEpoch + 1L}, got ${entry.authEpoch})"
         }
-        if (entry.objectType == SyncAuthObjectType.OWNER_RECOVERY) return verifyRecovery(entry)
+        val owner = SyncAuthWireCodec.OwnerTransition(space, entry.authEpoch, entry.ownerDeviceId)
+        if (entry.objectType == SyncAuthObjectType.OWNER_RECOVERY) return verifyRecovery(entry, owner)
         check(entry.authorDeviceId == previous.ownerDeviceId) { "Only the current owner (${previous.ownerDeviceId}) can transfer ownership" }
         val payload = Json.parseToJsonElement(entry.payloadJson).jsonObject
         val acceptance = payload["ownerAcceptanceSignature"]?.jsonPrimitive?.content
         check(!acceptance.isNullOrBlank()) { "OWNER_TRANSFER requires the new owner's signed acceptance" }
         val material = SyncAuthWireCodec.ownerRecoverySigningMaterial(
-            syncSpaceId = space, authEpoch = entry.authEpoch, targetDeviceId = entry.ownerDeviceId,
-            previousCut = entry.previousEpochFinalAcceptedPrefixByActorLane,
+            owner, entry.previousEpochFinalAcceptedPrefixByActorLane,
         ).replaceFirst("ORIGREAD_OWNER_RECOVERY_PROOF_V1", "ORIGREAD_OWNER_TRANSFER_ACCEPTANCE_V1")
         check(keys.verifyBase64(targetKey, material.toByteArray(Charsets.UTF_8), acceptance)) { "Invalid OWNER_TRANSFER acceptance" }
     }
 
     /** 恢复密钥取自最初确认的空间根，不能采用本次恢复请求自带的凭据。 */
-    private fun verifyRecovery(entry: SyncAuthProtocolObject) {
+    private fun verifyRecovery(entry: SyncAuthProtocolObject, owner: SyncAuthWireCodec.OwnerTransition) {
         val payload = Json.parseToJsonElement(entry.payloadJson).jsonObject
         val recovery = payload["recoveryProof"]?.jsonPrimitive?.content
         check(!recovery.isNullOrBlank()) { "Owner recovery requires a non-blank recoveryProof when the current owner is unavailable" }
         val genesis = checkNotNull(root) { "Cannot find SPACE_ROOT in AUTH ledger for space $space" }
         val declared = Json.parseToJsonElement(genesis.payloadJson).jsonObject["spaceRootPublicKey"]?.jsonPrimitive?.content
         val key = checkNotNull(declared) { "Cannot resolve SpaceRoot public key for recovery validation" }
-        val valid = SyncAuthWireCodec.verifyOwnerRecoveryProof(
-            syncSpaceId = space, authEpoch = entry.authEpoch, targetDeviceId = entry.ownerDeviceId,
-            previousCut = entry.previousEpochFinalAcceptedPrefixByActorLane, recoveryProofBase64 = recovery,
-            spaceRootPublicKeySpkiBase64 = key, keyStore = keys,
-        )
+        // 保持原证明校验语义：材料编码或根密钥验签失败均拒绝恢复。
+        val valid = runCatching {
+            val material = SyncAuthWireCodec.ownerRecoverySigningMaterial(owner, entry.previousEpochFinalAcceptedPrefixByActorLane)
+            keys.verifyBase64(
+                publicKeySpkiBase64 = key,
+                material = material.toByteArray(Charsets.UTF_8),
+                signatureBase64 = recovery,
+            )
+        }.getOrDefault(false)
         check(valid) { "OWNER_RECOVERY proof signature verification failed for space $space" }
     }
 }

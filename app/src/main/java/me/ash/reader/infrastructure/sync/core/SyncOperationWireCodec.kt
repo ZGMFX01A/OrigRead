@@ -81,6 +81,7 @@ object SyncOperationWireCodec {
     fun decode(value: String): SyncOperationEnvelope =
         json.decodeFromJsonElement(SyncOperationEnvelope.serializer(), SyncStrictJson.parse(value))
 
+    /** 按线格式、规范正文和完整 Dot 的顺序核对操作及其签名摘要。 */
     fun validate(envelope: SyncOperationEnvelope) {
         require(envelope.protocolVersion == SYNC_PROTOCOL_VERSION) { "Unsupported Sync protocol version" }
         require(envelope.operationId.isNotBlank()) { "operationId must not be blank" }
@@ -102,7 +103,8 @@ object SyncOperationWireCodec {
         require(SyncOperationCanonicalizer.canonicalJson(envelope.causalContextJson) == envelope.causalContextJson) { "causalContextJson is not canonical" }
         require(SyncOperationCanonicalizer.canonicalJson(envelope.dependencyDotsJson) == envelope.dependencyDotsJson) { "dependencyDotsJson is not canonical" }
         require(envelope.payloadHash == SyncOperationCanonicalizer.sha256Hex(payload)) { "payloadHash mismatch" }
-        require(envelope.operationId == SyncOperationCanonicalizer.operationId(envelope.syncSpaceId, envelope.actorIncarnationId, envelope.replicationLaneId, envelope.sequence)) { "operationId mismatch" }
+        val dot = SyncOperationDot(envelope.actorIncarnationId, envelope.replicationLaneId, envelope.sequence)
+        require(envelope.operationId == SyncOperationCanonicalizer.operationId(envelope.syncSpaceId, dot)) { "operationId mismatch" }
         require(envelope.signingDigest == SyncOperationCanonicalizer.signingDigest(fromWireUnchecked(envelope))) { "signingDigest mismatch" }
     }
 

@@ -198,9 +198,7 @@ class LegacyAliasCaptureDeviceTest {
     private fun operation(key: ReaderEntityKey, grant: ActiveAuthGrant, write: Write): SyncOperationEntity {
         val now = System.currentTimeMillis()
         val (sequence, payload) = write
-        val id = SyncOperationCanonicalizer.operationId(
-            syncSpaceId = key.space, actorIncarnationId = actor, replicationLaneId = lane, sequence = sequence,
-        )
+        val id = SyncOperationCanonicalizer.operationId(key.space, SyncOperationDot(actor, lane, sequence))
         val draft = SyncOperationEntity(
             operationId = id, syncSpaceId = key.space, authorDeviceId = peer, actorIncarnationId = actor,
             replicationLaneId = lane, sequence = sequence, logicalClock = sequence, causalContextJson = "{}",

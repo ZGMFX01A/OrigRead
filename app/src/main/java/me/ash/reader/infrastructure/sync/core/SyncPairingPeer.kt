@@ -71,8 +71,10 @@ class SyncPairingPeer @Inject constructor(
         return SyncLanTlsTransport.connect(
             baseClient = networkMonitor.bindLanClient(client, host),
             secureBaseUrl = SyncPairing.formatSyncUrl(host, port),
-            expectedPublicKeySpkiBase64 = session.remoteStaticPublicKey,
-            expectedDeviceId = session.remoteDeviceId,
+            pin = SyncLanTlsTransport.PeerPin(
+                deviceId = session.remoteDeviceId,
+                publicKeySpkiBase64 = session.remoteStaticPublicKey,
+            ),
         )
     }
 

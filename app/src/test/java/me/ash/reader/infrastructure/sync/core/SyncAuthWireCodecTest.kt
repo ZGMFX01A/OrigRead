@@ -8,17 +8,9 @@ class SyncAuthWireCodecTest {
     fun `auth fixture binds sequence in framed id and digest`() {
         val payload = "{\"ownerDeviceId\":\"device-owner\",\"spaceName\":\"demo\"}"
         val payloadHash = SyncOperationCanonicalizer.sha256Hex(payload)
-        val objectId =
-            SyncAuthWireCodec.authObjectId(
-                syncSpaceId = "space-1",
-                authEpoch = 0,
-                objectType = SyncAuthObjectType.SPACE_ROOT,
-                authorDeviceId = "device-owner",
-                payloadHash = payloadHash,
-            )
         val objectValue =
             SyncAuthProtocolObject(
-                authObjectId = objectId,
+                authObjectId = "",
                 syncSpaceId = "space-1",
                 authEpoch = 0,
                 objectType = SyncAuthObjectType.SPACE_ROOT,
@@ -28,7 +20,8 @@ class SyncAuthWireCodecTest {
                 payloadHash = payloadHash,
                 signingDigest = "",
                 authorSignature = "fixture-signature",
-            ).let { it.copy(signingDigest = SyncAuthWireCodec.signingDigest(it)) }
+            ).let { it.copy(authObjectId = SyncAuthWireCodec.authObjectId(it)) }
+                .let { it.copy(signingDigest = SyncAuthWireCodec.signingDigest(it)) }
 
         SyncAuthWireCodec.validate(objectValue)
 
@@ -49,14 +42,7 @@ class SyncAuthWireCodecTest {
         val payloadHash = SyncOperationCanonicalizer.sha256Hex(payload)
         val objectValue =
             SyncAuthProtocolObject(
-                authObjectId =
-                    SyncAuthWireCodec.authObjectId(
-                        "space-1",
-                        0,
-                        SyncAuthObjectType.SPACE_ROOT,
-                        "device-owner",
-                        payloadHash,
-                    ),
+                authObjectId = "",
                 syncSpaceId = "space-1",
                 authEpoch = 0,
                 objectType = SyncAuthObjectType.SPACE_ROOT,
@@ -66,7 +52,7 @@ class SyncAuthWireCodecTest {
                 payloadHash = payloadHash,
                 signingDigest = "placeholder",
                 authorSignature = "fixture-signature",
-            )
+            ).let { it.copy(authObjectId = SyncAuthWireCodec.authObjectId(it)) }
 
         runCatching { SyncAuthWireCodec.validate(objectValue) }
             .onSuccess { error("Expected non-canonical payload to be rejected") }

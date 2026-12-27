@@ -134,9 +134,7 @@ class SyncLanSocketAuthTest {
         val material = SyncHttpAuthCanonicalizer.canonicalSigningMaterial(
             "GET",
             targetPath,
-            timestamp,
-            nonce,
-            SyncHttpAuthCanonicalizer.EMPTY_BODY_SHA256,
+            SyncHttpSigningHeaders(timestamp, nonce, SyncHttpAuthCanonicalizer.EMPTY_BODY_SHA256),
         )
         val validSig = keyStore.signBase64(deviceId, material.toByteArray(StandardCharsets.UTF_8))
         val conn = URL("http://127.0.0.1:$port$targetPath").openConnection() as HttpURLConnection

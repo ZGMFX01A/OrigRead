@@ -515,7 +515,7 @@ class SyncInboxCommitDeviceTest {
     private fun envelope(grant: String, sequence: Long, id: String = "group"): SyncOperationEnvelope {
         val payload = """{"fields":{"name":"group"}}"""
         val operation = SyncOperationEntity(
-            operationId = SyncOperationCanonicalizer.operationId(space, actor, lane, sequence), syncSpaceId = space,
+            operationId = SyncOperationCanonicalizer.operationId(space, SyncOperationDot(actor, lane, sequence)), syncSpaceId = space,
             authorDeviceId = author, actorIncarnationId = actor, replicationLaneId = lane, sequence = sequence,
             logicalClock = sequence, causalContextJson = "{}", dependencyDotsJson = "[]", entityType = "group",
             entitySyncId = id, entityGeneration = 0, operationType = "UPSERT", payloadSchemaVersion = 1,

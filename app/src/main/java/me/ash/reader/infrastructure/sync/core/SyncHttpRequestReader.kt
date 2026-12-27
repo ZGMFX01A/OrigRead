@@ -19,10 +19,21 @@ internal object SyncHttpRequestReader {
     private const val READ_BUFFER_BYTES = 16 * 1024
     // bootstrap nonce 只有少量 JSON 字段，不允许携带业务规模的正文。
     private const val MAX_CHALLENGE_BODY_BYTES = 4 * 1024
+    // 普通同步路由使用默认额度，特殊上传仅匹配下列完整路径。
     private const val MAX_DEFAULT_BODY_BYTES = 16 * 1024 * 1024
+    // 完整快照和流式分片使用同一上传额度。
     private const val MAX_SNAPSHOT_BODY_BYTES = 64 * 1024 * 1024
+    // 二进制正文按单块上传限制读取。
     private const val MAX_BLOB_CHUNK_BODY_BYTES = 2 * 1024 * 1024
+    // 配对请求不应占用业务路由的大正文额度。
     private const val MAX_PAIRING_BODY_BYTES = 256 * 1024
+
+    /** 限定到具体 Blob，不匹配预约和状态接口。 */
+    private val BLOB_UPLOAD = Regex("^/v1/spaces/[^/]+/blobs/[^/]+$")
+    /** 只匹配完整快照路径，分页接口继续按普通路由处理。 */
+    private val SNAPSHOT_UPLOAD = Regex("^/v1/spaces/[^/]+/snapshots/[^/]+$")
+    /** 流式分片使用独立路径，清单与提交不共享其额度。 */
+    private val SHARD_UPLOAD = Regex("^/v1/spaces/[^/]+/snapshots/[^/]+/stream/shards/[^/]+$")
 
     /** 先读取头并执行准入鉴权，再分段读取正文；最终路由仍对真实正文 hash 验签。 */
     fun read(input: InputStream, authorize: (SyncHttpRequest) -> Unit = {}): SyncHttpRequest {
@@ -84,23 +95,20 @@ internal object SyncHttpRequestReader {
             requireNotNull(it.toIntOrNull()) { "Invalid content length" }
         } ?: 0
 
+    /** 只按请求方法和原始路径分配读取额度，不将查询串计入路由。 */
     private fun bodyLimit(method: String, target: String): Int {
         val path = target.substringBefore('?')
         if (method == "GET" && path == "/healthz") return 0
         if (method == "POST" && path == "/v1/auth/challenge") return MAX_CHALLENGE_BODY_BYTES
         if (method == "POST" && path.startsWith("/v1/pairing/")) return MAX_PAIRING_BODY_BYTES
-        if ((method == "PUT" || method == "POST") && Regex("^/v1/spaces/[^/]+/blobs/[^/]+$").matches(path)) {
-            return MAX_BLOB_CHUNK_BODY_BYTES
-        }
-        if ((method == "PUT" || method == "POST") && Regex("^/v1/spaces/[^/]+/snapshots/[^/]+$").matches(path)) {
-            return MAX_SNAPSHOT_BODY_BYTES
-        }
-        if (
-            (method == "PUT" || method == "POST") &&
-            Regex("^/v1/spaces/[^/]+/snapshots/[^/]+/stream/shards/[^/]+$").matches(path)
-        ) {
-            return MAX_SNAPSHOT_BODY_BYTES
-        }
-        return MAX_DEFAULT_BODY_BYTES
+        if (method != "PUT" && method != "POST") return MAX_DEFAULT_BODY_BYTES
+        return uploadLimit(path)
+    }
+
+    /** PUT 和 POST 对同一资源使用相同的上传额度。 */
+    private fun uploadLimit(path: String): Int = when {
+        BLOB_UPLOAD.matches(path) -> MAX_BLOB_CHUNK_BODY_BYTES
+        SNAPSHOT_UPLOAD.matches(path) || SHARD_UPLOAD.matches(path) -> MAX_SNAPSHOT_BODY_BYTES
+        else -> MAX_DEFAULT_BODY_BYTES
     }
 }
