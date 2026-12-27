@@ -78,7 +78,7 @@ internal fun SyncSettingsPending(onBack: () -> Unit, page: SyncSettingsLoad, ret
 private fun SettingsReadFailure(message: String, retry: () -> Unit) {
     Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(message, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
-        TextButton(onClick = retry) { Text("重新加载") }
+        TextButton(onClick = retry) { Text(stringResource(R.string.origread_sync_reload)) }
     }
 }
 
@@ -95,7 +95,7 @@ internal fun SyncSettingsScaffold(model: SyncSettingsContentState, actions: Sync
         },
         actions = {
             TextButton(onClick = { actions.localState.changeMode(!model.advancedMode) }) {
-                Text(if (model.advancedMode) "简洁模式" else "高级模式")
+                Text(if (model.advancedMode) stringResource(R.string.origread_sync_simple) else stringResource(R.string.origread_sync_advanced))
             }
         },
         content = {
@@ -114,7 +114,7 @@ internal fun SyncSettingsScaffold(model: SyncSettingsContentState, actions: Sync
 private fun SyncSettingsHeader(advanced: Boolean) {
     DisplayText(
         text = stringResource(R.string.origread_sync),
-        desc = if (advanced) "高级诊断与同步配置" else "自动发现附近设备，也可连接自己的同步服务器",
+        desc = if (advanced) stringResource(R.string.origread_sync_advanced_desc) else stringResource(R.string.origread_sync_simple_desc),
     )
 }
 
@@ -137,15 +137,15 @@ private fun LazyListScope.addSimpleSettingsItems(model: SyncSettingsContentState
 private fun GenesisRecoveryCard(recovery: SyncSettingsRecovery, model: SyncSettingsContentState, intents: SyncSettingsPageIntents) {
     val error = model.managerState.lastError
     val title = when {
-        recovery.kind == RecoveryKind.RECEIVE -> "正在恢复接收的初始数据"
-        error.isNullOrBlank() -> "正在准备多设备同步"
-        else -> "多设备同步初始化失败"
+        recovery.kind == RecoveryKind.RECEIVE -> stringResource(R.string.origread_sync_restoring)
+        error.isNullOrBlank() -> stringResource(R.string.origread_sync_preparing)
+        else -> stringResource(R.string.origread_sync_setup_failed)
     }
     val description = when (recovery.kind) {
-        RecoveryKind.RECEIVE -> "初始数据安装尚未完成，继续同步可恢复剩余数据。"
-        RecoveryKind.RESUME -> "将继续使用原初始化会话，不会重新创建同步空间。"
-        RecoveryKind.INITIALIZE -> if (error.isNullOrBlank()) "首次使用会自动完成初始化，无需手动配置。"
-            else "可以重试，或进入高级模式查看详细原因。"
+        RecoveryKind.RECEIVE -> stringResource(R.string.origread_sync_restore_hint)
+        RecoveryKind.RESUME -> stringResource(R.string.origread_sync_resume_hint)
+        RecoveryKind.INITIALIZE -> if (error.isNullOrBlank()) stringResource(R.string.origread_sync_first_setup)
+            else stringResource(R.string.origread_sync_retry_hint)
     }
     Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -165,9 +165,9 @@ private fun GenesisRecoveryCard(recovery: SyncSettingsRecovery, model: SyncSetti
 /** 简洁模式使用短按钮名，高级模式明确说明将续跑捕获还是恢复接收。 */
 @Composable
 private fun recoveryLabel(kind: RecoveryKind, advanced: Boolean): String = when (kind) {
-    RecoveryKind.RECEIVE -> if (advanced) "继续恢复已接收数据" else "继续恢复"
-    RecoveryKind.RESUME -> if (advanced) "继续初始化同步空间" else "继续初始化"
-    RecoveryKind.INITIALIZE -> if (advanced) stringResource(R.string.origread_sync_activate) else "重试"
+    RecoveryKind.RECEIVE -> if (advanced) stringResource(R.string.origread_sync_resume_received) else stringResource(R.string.origread_sync_resume_restore)
+    RecoveryKind.RESUME -> if (advanced) stringResource(R.string.origread_sync_resume_space) else stringResource(R.string.origread_sync_resume_setup)
+    RecoveryKind.INITIALIZE -> if (advanced) stringResource(R.string.origread_sync_activate) else stringResource(R.string.origread_sync_retry)
 }
 
 /** 附近设备扫描入口。 */
@@ -178,13 +178,13 @@ private fun SimpleLanHeader(state: SyncManagerState, actions: SyncSettingsPageAc
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("局域网设备", style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.origread_sync_lan_devices), style = MaterialTheme.typography.titleMedium)
         TextButton(onClick = {
             actions.requestLocalNetworkPermission {
                 if (!state.isLanRequested) actions.intents.toggleLan(true)
                 actions.intents.scanLan()
             }
-        }) { Text(if (state.isDiscovering) "搜索中…" else "重新扫描") }
+        }) { Text(if (state.isDiscovering) stringResource(R.string.origread_sync_searching) else stringResource(R.string.origread_sync_rescan)) }
     }
 }
 
@@ -199,10 +199,10 @@ private fun SimpleTrustedDeviceCard(device: SyncTrustedDeviceEntity, isSyncing: 
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(device.displayName, style = MaterialTheme.typography.titleSmall)
-                Text("${device.platform} · 已连接", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                Text(stringResource(R.string.origread_sync_connected, device.platform), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
             OutlinedButton(onClick = onSync, enabled = !isSyncing, contentPadding = ButtonDefaults.TextButtonContentPadding) {
-                Text(if (isSyncing) "同步中" else "同步")
+                Text(if (isSyncing) stringResource(R.string.origread_sync_syncing) else stringResource(R.string.origread_sync_action))
             }
         }
     }
@@ -219,10 +219,10 @@ private fun SimpleNearbyPeerCard(peer: AndroidSyncDiscoveredPeer, actions: SyncS
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(peer.displayName, style = MaterialTheme.typography.titleSmall)
-                Text("附近设备", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                Text(stringResource(R.string.origread_sync_nearby), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
             Button(onClick = { actions.intents.initiatePairing(peer.host, peer.port) }, contentPadding = ButtonDefaults.TextButtonContentPadding) {
-                Text("连接")
+                Text(stringResource(R.string.origread_sync_connect))
             }
         }
     }
@@ -236,8 +236,8 @@ private fun EmptyNearbyDevicesCard(isDiscovering: Boolean) {
             if (isDiscovering) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
             Spacer(modifier = Modifier.width(if (isDiscovering) 12.dp else 0.dp))
             Column {
-                Text(if (isDiscovering) "正在查找附近的 OrigRead 设备" else "暂未发现附近设备", style = MaterialTheme.typography.titleSmall)
-                Text("请确保另一台设备与本机处于同一局域网。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                Text(if (isDiscovering) stringResource(R.string.origread_sync_finding) else stringResource(R.string.origread_sync_none_nearby), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.origread_sync_same_lan), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
         }
     }
@@ -247,7 +247,7 @@ private fun EmptyNearbyDevicesCard(isDiscovering: Boolean) {
 private fun LazyListScope.addCloudEndpointItems(model: SyncSettingsContentState, actions: SyncSettingsPageActions) {
     val settings = model.endpointSettings
     val endpoints = settings.endpoints
-    if (!model.advancedMode) item { PaddingHeader("服务器同步") }
+    if (!model.advancedMode) item { PaddingHeader(stringResource(R.string.origread_sync_server_section)) }
     when {
         settings.errorMessage != null -> item { SettingsReadFailure(settings.errorMessage, actions.intents::retrySettings) }
         endpoints == null -> item { CircularProgressIndicator(modifier = Modifier.padding(16.dp)) }
@@ -256,7 +256,7 @@ private fun LazyListScope.addCloudEndpointItems(model: SyncSettingsContentState,
             items(endpoints, key = { it.endpointId }) { AdvancedCloudEndpointCard(it, model, actions) }
         }
         endpoints.isEmpty() -> item { AddCloudEndpointItem(actions, advanced = false) }
-        else -> item { SimpleCloudEndpointCard(endpoints.first(), model.managerState, actions) }
+        else -> item { SimpleCloudEndpointCard(endpoints.first(), model, actions) }
     }
 }
 
@@ -264,8 +264,8 @@ private fun LazyListScope.addCloudEndpointItems(model: SyncSettingsContentState,
 @Composable
 private fun AddCloudEndpointItem(actions: SyncSettingsPageActions, advanced: Boolean) {
     SettingItem(
-        title = if (advanced) stringResource(R.string.origread_sync_cloud_endpoint) else "配置同步服务器",
-        desc = if (advanced) "配置自建 Durable Cloud 同步服务器" else "填写域名或静态 IP、端口和密钥即可",
+        title = if (advanced) stringResource(R.string.origread_sync_cloud_endpoint) else stringResource(R.string.origread_sync_configure),
+        desc = stringResource(R.string.origread_sync_configure_hint),
         icon = Icons.Outlined.Add,
         onClick = { showCloudEndpointForm(actions, null) },
     )
@@ -275,20 +275,27 @@ private fun AddCloudEndpointItem(actions: SyncSettingsPageActions, advanced: Boo
 @Composable
 private fun SimpleCloudEndpointCard(
     endpoint: AndroidSyncEndpointConfig,
-    state: SyncManagerState,
+    model: SyncSettingsContentState,
     actions: SyncSettingsPageActions,
 ) {
+    val state = model.managerState
+    val busy = SettingsAction.Endpoint(endpoint.endpointId) in model.actionState.activeActions
     Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text("已连接同步服务器", style = MaterialTheme.typography.titleSmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.origread_sync_configured), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                RemoveCloudEndpoint(endpoint, model, actions)
+            }
             Spacer(modifier = Modifier.height(4.dp))
             Text(endpoint.baseUrl, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
+            val latest = model.page.history.firstOrNull { it.endpointId == endpoint.endpointId }
+            if (latest?.status == FAILURE_STATUS) latest.errorMessage?.let { SyncErrorText(it) }
             Spacer(modifier = Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = actions.intents::syncNow, enabled = !state.isSyncing) {
-                    Text(if (state.isSyncing) "同步中…" else "立即同步")
+                Button(onClick = actions.intents::syncNow, enabled = endpoint.enabled && !state.isSyncing && !busy) {
+                    Text(if (state.isSyncing) stringResource(R.string.origread_sync_syncing_progress) else stringResource(R.string.origread_sync_now))
                 }
-                OutlinedButton(onClick = { showCloudEndpointForm(actions, endpoint.endpointId) }) { Text("更改配置") }
+                OutlinedButton(enabled = !busy, onClick = { showCloudEndpointForm(actions, endpoint.endpointId) }) { Text(stringResource(R.string.origread_sync_edit)) }
             }
         }
     }
@@ -303,10 +310,10 @@ private fun SimpleSyncFailureCard(actions: SyncSettingsPageActions) {
     ) {
         Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("同步暂时不可用", style = MaterialTheme.typography.titleSmall)
-                Text("可进入高级模式查看详细诊断信息。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                Text(stringResource(R.string.origread_sync_unavailable), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.origread_sync_details_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
-            TextButton(onClick = { actions.localState.changeMode(true) }) { Text("查看详情") }
+            TextButton(onClick = { actions.localState.changeMode(true) }) { Text(stringResource(R.string.origread_sync_details)) }
         }
     }
 }
@@ -333,15 +340,17 @@ private fun AdvancedIdentityCard(model: SyncSettingsContentState, actions: SyncS
     Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("本机身份", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                Text(PHASE_LABELS.getValue(state.phase), color = phaseColor(state.phase), style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(R.string.origread_sync_identity), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                Text(stringResource(PHASE_LABELS.getValue(state.phase)), color = phaseColor(state.phase), style = MaterialTheme.typography.labelMedium)
             }
             Spacer(modifier = Modifier.height(8.dp))
-            Text("设备 ID: ${state.deviceId ?: "未初始化"}", style = MaterialTheme.typography.bodyMedium)
+            val deviceId = state.deviceId ?: stringResource(R.string.origread_sync_uninitialized)
+            val spaceId = state.syncSpaceId ?: stringResource(R.string.origread_sync_unbound)
+            Text(stringResource(R.string.origread_sync_device_id, deviceId), style = MaterialTheme.typography.bodyMedium)
             Spacer(modifier = Modifier.height(4.dp))
-            Text("同步空间: ${state.syncSpaceId ?: "未绑定"}", style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(R.string.origread_sync_space, spaceId), style = MaterialTheme.typography.bodyMedium)
             model.recovery?.let { IdentityRecoveryAction(it, model, actions.intents) }
-            state.lastError?.takeIf { it.isNotBlank() }?.let { IdentityErrorText(it) }
+            state.lastError?.takeIf { it.isNotBlank() }?.let { SyncErrorText(it) }
         }
     }
 }
@@ -357,9 +366,9 @@ private fun IdentityRecoveryAction(recovery: SyncSettingsRecovery, model: SyncSe
     }
 }
 
-/** 身份错误留在身份卡片内，错误内容由管理器提供。 */
+/** 在对应身份或端点下展示本次运行的具体错误。 */
 @Composable
-private fun IdentityErrorText(error: String) {
+private fun SyncErrorText(error: String) {
     Spacer(modifier = Modifier.height(8.dp))
     Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
 }
@@ -370,8 +379,8 @@ private fun AdvancedLanListenerItem(state: SyncManagerState, actions: SyncSettin
     SettingItem(
         title = stringResource(R.string.origread_sync_lan_listener),
         desc = when {
-            state.isLanEnabled -> "监听运行中，端口: ${state.lanPort}"
-            state.isLanRequested -> "局域网同步已开启，当前因后台、权限或网络状态暂停监听"
+            state.isLanEnabled -> stringResource(R.string.origread_sync_listening, state.lanPort.toString())
+            state.isLanRequested -> stringResource(R.string.origread_sync_paused)
             else -> stringResource(R.string.origread_sync_lan_listener_desc)
         },
         icon = Icons.Outlined.Lan,
@@ -389,7 +398,7 @@ private fun AdvancedLanListenerItem(state: SyncManagerState, actions: SyncSettin
 private fun AdvancedDiscoveryItem(state: SyncManagerState, actions: SyncSettingsPageActions) {
     SettingItem(
         title = stringResource(R.string.origread_sync_discover),
-        desc = if (state.isDiscovering) "正在扫描局域网..." else "发现局域网内的其他 OrigRead 节点",
+        desc = if (state.isDiscovering) stringResource(R.string.origread_sync_scanning_lan) else stringResource(R.string.origread_sync_discovery_hint),
         icon = Icons.Outlined.Devices,
         onClick = { actions.requestLocalNetworkPermission { actions.intents.scanLan() } },
         action = { if (state.isDiscovering) CircularProgressIndicator(modifier = Modifier.size(24.dp)) },
@@ -408,10 +417,10 @@ private fun AdvancedDiscoveredPeerCard(peer: AndroidSyncDiscoveredPeer, state: S
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(peer.displayName, style = MaterialTheme.typography.titleSmall)
-                Text("地址: ${peer.host}:${peer.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                Text(stringResource(R.string.origread_sync_address, peer.host, peer.port), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
-            if (trusted) OutlinedButton(onClick = actions.intents::syncNow) { Text("立即同步") }
-            else Button(onClick = { actions.intents.initiatePairing(peer.host, peer.port) }) { Text("发起配对") }
+            if (trusted) OutlinedButton(onClick = actions.intents::syncNow) { Text(stringResource(R.string.origread_sync_now)) }
+            else Button(onClick = { actions.intents.initiatePairing(peer.host, peer.port) }) { Text(stringResource(R.string.origread_sync_pair)) }
         }
     }
 }
@@ -423,12 +432,12 @@ private fun AdvancedConnectionActions(actions: SyncSettingsPageActions) {
         OutlinedButton(modifier = Modifier.weight(1f), onClick = { actions.localState.showManualConnectDialog = true }) {
             Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("手动连接设备", style = MaterialTheme.typography.labelMedium)
+            Text(stringResource(R.string.origread_sync_manual), style = MaterialTheme.typography.labelMedium)
         }
         OutlinedButton(modifier = Modifier.weight(1f), onClick = { actions.localState.showDiagnosticsDialog = true }) {
             Icon(Icons.Outlined.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("网络诊断", style = MaterialTheme.typography.labelMedium)
+            Text(stringResource(R.string.origread_sync_diagnostics), style = MaterialTheme.typography.labelMedium)
         }
     }
 }
@@ -436,17 +445,16 @@ private fun AdvancedConnectionActions(actions: SyncSettingsPageActions) {
 /** 可信设备区段仅在存在本地授权记录时出现。 */
 private fun LazyListScope.addTrustedDeviceItems(model: SyncSettingsContentState, actions: SyncSettingsPageActions) {
     if (model.managerState.trustedDevices.isEmpty()) return
-    item { PaddingHeader("配对设备") }
+    item { PaddingHeader(stringResource(R.string.origread_sync_paired_devices)) }
     items(model.managerState.trustedDevices, key = { "device-${it.deviceId}" }) { device ->
         val target = SyncSettingsDevice(model.endpointSettings.scope, device)
-        val busy = SettingsAction.Device(device.id) in model.actionState.activeActions
-        TrustedDeviceCard(target, busy, actions.intents)
+        TrustedDeviceCard(target, model, actions.intents)
     }
 }
 
 /** 可信设备卡片显示指纹、时间，并把撤销和遗忘动作交给 ViewModel。 */
 @Composable
-private fun TrustedDeviceCard(target: SyncSettingsDevice, busy: Boolean, intents: SyncSettingsPageIntents) {
+private fun TrustedDeviceCard(target: SyncSettingsDevice, model: SyncSettingsContentState, intents: SyncSettingsPageIntents) {
     val device = target.device
     val revoked = device.trustState == REVOKED_STATE
     val pairedAt = SimpleDateFormat(PAIRED_TIME_PATTERN, Locale.getDefault()).format(Date(device.pairedAt))
@@ -456,7 +464,10 @@ private fun TrustedDeviceCard(target: SyncSettingsDevice, busy: Boolean, intents
     ) {
         Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             TrustedDeviceDetails(device, revoked, pairedAt)
-            TrustedDeviceAction(target, busy, intents)
+            val state = model.managerState
+            if (revoked || (state.isOwner && state.deviceId != device.deviceId)) {
+                TrustedDeviceAction(target, SettingsAction.Device(device.id) in model.actionState.activeActions, intents)
+            }
         }
     }
 }
@@ -465,23 +476,23 @@ private fun TrustedDeviceCard(target: SyncSettingsDevice, busy: Boolean, intents
 @Composable
 private fun RowScope.TrustedDeviceDetails(device: SyncTrustedDeviceEntity, revoked: Boolean, pairedAt: String) {
     val status = when (device.trustState) {
-        TRUSTED_STATE -> "已信任"
-        REVOKED_STATE -> "已撤销"
-        PENDING_PAIR_STATE -> "待重新配对"
+        TRUSTED_STATE -> stringResource(R.string.origread_sync_trusted)
+        REVOKED_STATE -> stringResource(R.string.origread_sync_revoked)
+        PENDING_PAIR_STATE -> stringResource(R.string.origread_sync_repair_required)
         else -> device.trustState
     }
     Column(modifier = Modifier.weight(1f)) {
         Text(device.displayName, style = MaterialTheme.typography.titleSmall)
         Text(
-            "[${device.platform}] $status",
+            stringResource(R.string.origread_sync_device_status, device.platform, status),
             style = MaterialTheme.typography.labelSmall,
             color = if (revoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
         )
         if (device.trustState == PENDING_PAIR_STATE) {
-            Text("设备密钥已更换，请扫描附近设备或手动连接，重新核对配对码。", style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.origread_sync_key_changed), style = MaterialTheme.typography.bodySmall)
         }
-        Text("指纹: ${device.fingerprint.take(FINGERPRINT_LABEL_LENGTH)}...", fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
-        Text("配对时间: $pairedAt", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+        Text(stringResource(R.string.origread_sync_fingerprint, device.fingerprint.take(FINGERPRINT_LABEL_LENGTH)), fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
+        Text(stringResource(R.string.origread_sync_paired_at, pairedAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
     }
 }
 
@@ -491,7 +502,7 @@ private fun TrustedDeviceAction(target: SyncSettingsDevice, busy: Boolean, inten
     if (target.device.trustState == REVOKED_STATE) FeedbackIconButton(
         enabled = !busy,
         imageVector = Icons.Outlined.Delete,
-        contentDescription = "忘记",
+        contentDescription = stringResource(R.string.origread_sync_forget),
         onClick = { intents.forgetTrustedDevice(target) },
     )
     else if (target.device.trustState == TRUSTED_STATE) OutlinedButton(
@@ -499,7 +510,7 @@ private fun TrustedDeviceAction(target: SyncSettingsDevice, busy: Boolean, inten
         onClick = { intents.revokeTrustedDevice(target) },
         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
         contentPadding = ButtonDefaults.TextButtonContentPadding,
-    ) { Text("撤销", style = MaterialTheme.typography.labelMedium) }
+    ) { Text(stringResource(R.string.origread_sync_revoke), style = MaterialTheme.typography.labelMedium) }
 }
 
 /** 云端点行只接受当前页面作用域下的删除意图。 */
@@ -513,16 +524,26 @@ private fun AdvancedCloudEndpointCard(
         Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(endpoint.baseUrl, style = MaterialTheme.typography.bodyMedium)
-                Text("Space: ${endpoint.syncSpaceId}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                Text(stringResource(R.string.origread_sync_space, endpoint.syncSpaceId), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
-            FeedbackIconButton(
-                imageVector = Icons.Outlined.Delete,
-                contentDescription = "删除端点",
-                enabled = SettingsAction.Endpoint(endpoint.endpointId) !in model.actionState.activeActions,
-                onClick = { actions.intents.removeEndpoint(endpoint.endpointId, model.endpointSettings.scope) },
-            )
+            RemoveCloudEndpoint(endpoint, model, actions)
         }
     }
+}
+
+/** 两种模式都只删除本机端点，不撤销设备授权或删除服务器空间。 */
+@Composable
+private fun RemoveCloudEndpoint(
+    endpoint: AndroidSyncEndpointConfig,
+    model: SyncSettingsContentState,
+    actions: SyncSettingsPageActions,
+) {
+    FeedbackIconButton(
+        imageVector = Icons.Outlined.Delete,
+        contentDescription = stringResource(R.string.origread_sync_remove_endpoint),
+        enabled = SettingsAction.Endpoint(endpoint.endpointId) !in model.actionState.activeActions,
+        onClick = { actions.intents.removeEndpoint(endpoint.endpointId, model.endpointSettings.scope) },
+    )
 }
 
 /** 高级模式立即同步入口及任务反馈。 */
@@ -531,9 +552,9 @@ private fun AdvancedSyncNowItem(state: SyncManagerState, actions: SyncSettingsPa
     SettingItem(
         title = stringResource(R.string.origread_sync_now),
         desc = when {
-            state.isSyncing -> "正在同步反熵..."
-            state.lastSyncSummary != null -> "最近同步: 尝试 ${state.lastSyncSummary.attempted}，成功 ${state.lastSyncSummary.succeeded}"
-            else -> "对所有已启用的端点立即触发同步"
+            state.isSyncing -> stringResource(R.string.origread_sync_reconciling)
+            state.lastSyncSummary != null -> stringResource(R.string.origread_sync_summary, state.lastSyncSummary.attempted, state.lastSyncSummary.succeeded)
+            else -> stringResource(R.string.origread_sync_now_hint)
         },
         icon = Icons.Outlined.Sync,
         onClick = actions.intents::syncNow,
@@ -544,7 +565,7 @@ private fun AdvancedSyncNowItem(state: SyncManagerState, actions: SyncSettingsPa
 /** 运行历史按空间订阅，仅显示最近十条完整记录。 */
 private fun LazyListScope.addRunHistoryItems(history: List<SyncRunHistoryEntity>) {
     if (history.isEmpty()) return
-    item { PaddingHeader("同步运行历史") }
+    item { PaddingHeader(stringResource(R.string.origread_sync_history)) }
     items(history, key = { it.runId }) { SyncRunHistoryCard(it) }
 }
 
@@ -553,9 +574,9 @@ private fun LazyListScope.addRunHistoryItems(history: List<SyncRunHistoryEntity>
 private fun SyncRunHistoryCard(run: SyncRunHistoryEntity) {
     val dateFormat = SimpleDateFormat(HISTORY_TIME_PATTERN, Locale.getDefault())
     val status = when (run.status) {
-        SUCCESS_STATUS -> "成功"
-        FAILURE_STATUS -> "失败"
-        RUNNING_STATUS -> "进行中"
+        SUCCESS_STATUS -> stringResource(R.string.origread_sync_success)
+        FAILURE_STATUS -> stringResource(R.string.origread_sync_failure)
+        RUNNING_STATUS -> stringResource(R.string.origread_sync_running)
         else -> run.status
     }
     val background = if (run.status == FAILURE_STATUS) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
@@ -564,9 +585,9 @@ private fun SyncRunHistoryCard(run: SyncRunHistoryEntity) {
         Column(modifier = Modifier.padding(12.dp)) {
             RunHistoryHeader(run, status, dateFormat)
             Spacer(modifier = Modifier.height(4.dp))
-            Text("阶段: ${run.stage} · 重试: ${run.retryAttempt}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
-            Text("操作 ↑${run.pushedOperations} ↓${run.pulledOperations} 应用 ${run.appliedOperations} 拒绝 ${run.rejectedOperations}", style = MaterialTheme.typography.bodySmall)
-            Text("Blob ↑${formatSyncBytes(run.blobBytesSent)} ↓${formatSyncBytes(run.blobBytesReceived)}", style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.origread_sync_stage, run.stage, run.retryAttempt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+            Text(stringResource(R.string.origread_sync_operations, run.pushedOperations, run.pulledOperations, run.appliedOperations, run.rejectedOperations), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.origread_sync_blobs, formatSyncBytes(run.blobBytesSent), formatSyncBytes(run.blobBytesReceived)), style = MaterialTheme.typography.bodySmall)
             run.errorMessage?.takeIf { it.isNotBlank() }?.let {
                 Text(listOfNotNull(run.errorCode, it).joinToString(": "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
@@ -590,7 +611,7 @@ private fun LazyListScope.addActionErrorItem(model: SyncSettingsContentState, ac
         Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(error, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = actions.intents::clearActionError) { Text("关闭") }
+                TextButton(onClick = actions.intents::clearActionError) { Text(stringResource(R.string.origread_sync_close)) }
             }
         }
     }
@@ -604,21 +625,21 @@ private fun showCloudEndpointForm(actions: SyncSettingsPageActions, endpointId: 
 
 /** 运行阶段只映射展示文案，不改变管理器的状态机。 */
 private val PHASE_LABELS = mapOf(
-    SyncStatusPhase.IDLE to "就绪",
-    SyncStatusPhase.DISCOVERING to "扫描中",
-    SyncStatusPhase.PAIRING to "配对中",
-    SyncStatusPhase.WAITING_CONFIRMATION to "等待核对",
-    SyncStatusPhase.AUTHORIZING to "授权中",
-    SyncStatusPhase.CONNECTING to "正在连接",
-    SyncStatusPhase.NEGOTIATING to "协商中",
-    SyncStatusPhase.SYNCING_OPERATIONS to "同步操作集",
-    SyncStatusPhase.SYNCING_SNAPSHOT to "同步快照",
-    SyncStatusPhase.SYNCING_BLOBS to "传输媒体",
-    SyncStatusPhase.APPLYING to "应用中",
-    SyncStatusPhase.COMPLETED to "已完成",
-    SyncStatusPhase.MORE_WORK to "本轮已完成，仍有内容待同步",
-    SyncStatusPhase.AUTH_STABILITY_PENDING to "等待 OWNER 确认稳定历史",
-    SyncStatusPhase.FAILED to "异常",
+    SyncStatusPhase.IDLE to R.string.origread_sync_phase_idle,
+    SyncStatusPhase.DISCOVERING to R.string.origread_sync_phase_discovering,
+    SyncStatusPhase.PAIRING to R.string.origread_sync_phase_pairing,
+    SyncStatusPhase.WAITING_CONFIRMATION to R.string.origread_sync_phase_waiting,
+    SyncStatusPhase.AUTHORIZING to R.string.origread_sync_phase_authorizing,
+    SyncStatusPhase.CONNECTING to R.string.origread_sync_phase_connecting,
+    SyncStatusPhase.NEGOTIATING to R.string.origread_sync_phase_negotiating,
+    SyncStatusPhase.SYNCING_OPERATIONS to R.string.origread_sync_phase_operations,
+    SyncStatusPhase.SYNCING_SNAPSHOT to R.string.origread_sync_phase_snapshot,
+    SyncStatusPhase.SYNCING_BLOBS to R.string.origread_sync_phase_blobs,
+    SyncStatusPhase.APPLYING to R.string.origread_sync_phase_applying,
+    SyncStatusPhase.COMPLETED to R.string.origread_sync_phase_completed,
+    SyncStatusPhase.MORE_WORK to R.string.origread_sync_phase_more,
+    SyncStatusPhase.AUTH_STABILITY_PENDING to R.string.origread_sync_phase_stability,
+    SyncStatusPhase.FAILED to R.string.origread_sync_phase_failed,
 )
 
 /** 失败状态使用错误色，其余阶段沿用强调色。 */

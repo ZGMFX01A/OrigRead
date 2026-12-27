@@ -7,6 +7,7 @@ import java.io.BufferedReader
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.Date
 import android.util.Base64
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -14,6 +15,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.ash.reader.infrastructure.android.AndroidApp
+import me.ash.reader.domain.model.article.Article
+import me.ash.reader.domain.model.feed.Feed
+import me.ash.reader.domain.model.group.Group
 import me.ash.reader.infrastructure.android.MainActivity
 import me.ash.reader.infrastructure.db.AndroidDatabase
 import me.ash.reader.infrastructure.sync.core.AndroidSyncEndpointConfig
@@ -27,6 +31,7 @@ class DeviceRoundTripTest {
     private val listenerTimeoutMs = 15_000L
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as AndroidApp
     private val manager get() = app.syncManager
+    private val phoneOwner get() = InstrumentationRegistry.getArguments().getString("phoneOwner") == "true"
 
     /** 控制连接只传地址、人工确认码和结果；业务走正式配对、HTTPS 与 Room。 */
     @Test fun synchronizeWithDesktop() {
@@ -45,16 +50,21 @@ class DeviceRoundTripTest {
     private suspend fun runConversation(input: BufferedReader, send: (String) -> Unit) {
         try {
             app.accountService.currentAccountFlow.first { it != null }
+            if (phoneOwner) prepareOwnerArticle()
             manager.activateGenesis()
             manager.setLanSyncEnabled(true).join()
             val port = withTimeout(listenerTimeoutMs) { manager.syncState.first { it.isLanEnabled }.lanPort }
             send("READY $port")
-            val session = requireNotNull(manager.initiatePairing("127.0.0.1", input.readLine().toInt()))
+            // 由加入方主动发起配对，响应方保留自己的空间。
+            val session = if (phoneOwner) {
+                withTimeout(listenerTimeoutMs) { manager.syncState.first { it.activePairingSession != null }.activePairingSession!! }
+            } else requireNotNull(manager.initiatePairing("127.0.0.1", input.readLine().toInt()))
             send("PAIR ${session.sessionId} ${session.sasCode}")
             check(input.readLine() == "MATCH")
             manager.confirmPairing(session.sessionId)
             send("CONFIRM")
             check(input.readLine() == "TRUST")
+            if (phoneOwner) return cloudRoundTrip(input, send)
             synchronize()
             send("INSTALLED ${verifyArticlesAndStar()}")
             check(input.readLine() == "PULL")
@@ -69,6 +79,20 @@ class DeviceRoundTripTest {
         } finally {
             manager.setLanSyncEnabled(false).join()
         }
+    }
+
+    /** 由手机创建真实的来源和文章，桌面只能通过云端收到这份基线。 */
+    private suspend fun prepareOwnerArticle() {
+        val id = app.accountService.getCurrentAccountId()
+        val db = AndroidDatabase.getInstance(app)
+        val group = Group("owner-group", "手机空间", id)
+        val feed = Feed(id = "owner-feed", name = "OrigRead LAN fixture", url = "https://example.org/phone",
+            groupId = group.id, accountId = id)
+        db.groupDao().insert(group)
+        db.feedDao().insert(feed)
+        db.articleDao().insert(Article(id = "owner-article", date = Date(), title = "Sync item 1",
+            rawDescription = "来自手机的正文", shortDescription = "正文", link = "https://example.org/roundtrip/1",
+            feedId = feed.id, accountId = id))
     }
 
     /** 只点查改动行；两个手动同步都须完成，不能把排队或后台尚在执行当作成功。 */
@@ -161,7 +185,11 @@ class DeviceRoundTripTest {
         check(input.readLine() == "CLOUD")
         val url = requireNotNull(input.readLine())
         val cloud = AndroidSyncEndpointConfig(syncSpaceId = lan.syncSpaceId, baseUrl = url)
-        manager.saveEndpoint(cloud)
+        val scope = manager.observeSettingsScope().first { it?.syncSpaceId == lan.syncSpaceId }!!
+        check(manager.syncState.value.isOwner == phoneOwner)
+        val setup = if (phoneOwner) requireNotNull(input.readLine()) else null
+        manager.saveEndpointForSettings(cloud, scope, setup)
+        check(manager.listEndpoints().single { it.endpointId == cloud.endpointId }.accessToken == null)
         synchronize()
         stopLanDuringCloud(lan, cloud)
         val account = app.accountService.getCurrentAccount()

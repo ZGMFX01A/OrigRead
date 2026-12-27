@@ -8,6 +8,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onRoot
@@ -26,6 +27,7 @@ import org.junit.Test
 class SyncSettingsPageScaffoldTest {
     @get:Rule val compose = createComposeRule()
 
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val scope = AndroidSyncSettingsScope(731, "ui-fixture-space", 1L)
     private val endpoint = AndroidSyncEndpointConfig(
         endpointId = "ui-fixture-cloud", syncSpaceId = "ui-fixture-space", baseUrl = "https://sync.example/reader",
@@ -36,24 +38,38 @@ class SyncSettingsPageScaffoldTest {
     /** 模式切换、真实资源标题与可滚动的底部同步入口都要可见。 */
     @Test fun simpleAndAdvancedModesKeepTheirMainEntries() {
         showPage(SyncSpaceLifecycleState.ACTIVE, SyncSettingsEndpointState(scope, listOf(endpoint)))
-        compose.onNodeWithText("局域网设备").assertIsDisplayed()
-        scrollTo("更改配置")
-        compose.onNodeWithText("已连接同步服务器").assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_lan_devices)).assertIsDisplayed()
+        scrollTo(context.getString(R.string.origread_sync_edit))
+        compose.onNodeWithText(context.getString(R.string.origread_sync_configured)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(context.getString(R.string.origread_sync_remove_endpoint)).performClick()
+        compose.runOnIdle { assertEquals(listOf("remove:${endpoint.endpointId}"), intents.events) }
         saveScaffoldScreenshot("sync-settings-simple.png")
 
-        compose.onNodeWithText("高级模式").performClick()
-        scrollTo("本机身份")
+        compose.onNodeWithText(context.getString(R.string.origread_sync_advanced)).performClick()
+        scrollTo(context.getString(R.string.origread_sync_identity))
         saveScaffoldScreenshot("sync-settings-advanced.png")
-        scrollTo("手动连接设备")
-        compose.onNodeWithText("网络诊断").assertIsDisplayed()
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        scrollTo(context.getString(R.string.origread_sync_manual))
+        compose.onNodeWithText(context.getString(R.string.origread_sync_diagnostics)).assertIsDisplayed()
         scrollTo(context.getString(R.string.origread_sync_now))
         compose.onNodeWithText(endpoint.baseUrl).assertIsDisplayed()
         saveScaffoldScreenshot("sync-settings-advanced-bottom.png")
 
-        compose.onNodeWithText("简洁模式").performClick()
-        scrollTo("局域网设备")
+        compose.onNodeWithText(context.getString(R.string.origread_sync_simple)).performClick()
+        scrollTo(context.getString(R.string.origread_sync_lan_devices))
         compose.runOnIdle { assertEquals(listOf(true, false), modes) }
+    }
+
+    /** 成员可以查看信任记录，但不能向 OWNER 发出撤销意图。 */
+    @Test fun memberCannotRevokeTrustedOwner() {
+        val owner = SyncTrustedDeviceEntity(
+            id = "space:owner", syncSpaceId = endpoint.syncSpaceId, deviceId = "owner", staticPublicKey = "owner-key",
+            fingerprint = "owner-fingerprint", displayName = "创建者", platform = "ANDROID",
+            trustState = "TRUSTED", pairedAt = 1L, lastSeenAt = 1L,
+        )
+        showPage(SyncSpaceLifecycleState.ACTIVE, SyncSettingsEndpointState(scope, emptyList()), listOf(owner))
+        compose.onNodeWithText(context.getString(R.string.origread_sync_advanced)).performClick()
+        scrollTo(context.getString(R.string.origread_sync_device_status, "ANDROID", context.getString(R.string.origread_sync_trusted)))
+        compose.onNodeWithText(context.getString(R.string.origread_sync_revoke)).assertDoesNotExist()
     }
 
     /** 账本已换钥，原配对既不能立即同步也不能发起只接受 TRUSTED 的撤销。 */
@@ -64,23 +80,23 @@ class SyncSettingsPageScaffoldTest {
             trustState = "PROVISIONAL", pairedAt = 1L, lastSeenAt = 1L,
         )
         showPage(SyncSpaceLifecycleState.ACTIVE, SyncSettingsEndpointState(scope, emptyList()), listOf(device))
-        compose.onNodeWithText("高级模式").performClick()
-        scrollTo("[DESKTOP] 待重新配对")
-        compose.onNodeWithText("撤销").assertDoesNotExist()
-        scrollTo("设备密钥已更换，请扫描附近设备或手动连接，重新核对配对码。")
+        compose.onNodeWithText(context.getString(R.string.origread_sync_advanced)).performClick()
+        scrollTo(context.getString(R.string.origread_sync_device_status, "DESKTOP", context.getString(R.string.origread_sync_repair_required)))
+        compose.onNodeWithText(context.getString(R.string.origread_sync_revoke)).assertDoesNotExist()
+        scrollTo(context.getString(R.string.origread_sync_key_changed))
         saveScaffoldScreenshot("sync-settings-repair.png")
     }
 
     /** 端点查询失败时不允许把空列表当成首次添加。 */
     @Test fun failedEndpointReadIsNotAnEmptyConfiguration() {
-        showPage(SyncSpaceLifecycleState.ACTIVE, SyncSettingsEndpointState(scope, null, "端点查询失败"))
-        scrollTo("端点查询失败")
-        compose.onNodeWithText("配置同步服务器").assertDoesNotExist()
-        compose.onNodeWithText("高级模式").performClick()
-        scrollTo("端点查询失败")
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val endpointError = "Endpoint lookup failed"
+        showPage(SyncSpaceLifecycleState.ACTIVE, SyncSettingsEndpointState(scope, null, endpointError))
+        scrollTo(endpointError)
+        compose.onNodeWithText(context.getString(R.string.origread_sync_configure)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_advanced)).performClick()
+        scrollTo(endpointError)
         compose.onNodeWithText(context.getString(R.string.origread_sync_cloud_endpoint)).assertDoesNotExist()
-        compose.onNodeWithText("重新加载").performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_reload)).performClick()
         compose.runOnIdle { assertEquals(listOf("retry"), intents.events) }
     }
 
@@ -97,9 +113,9 @@ class SyncSettingsPageScaffoldTest {
     /** 核对两个入口都提交本机初始化意图，而非触发对端同步。 */
     private fun assertGenesisRecovery(lifecycle: SyncSpaceLifecycleState) {
         showPage(lifecycle, SyncSettingsEndpointState(scope, emptyList()))
-        compose.onNodeWithText("继续初始化").performClick()
-        compose.onNodeWithText("高级模式").performClick()
-        compose.onNodeWithText("继续初始化同步空间").performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_resume_setup)).performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_advanced)).performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_resume_space)).performClick()
         compose.runOnIdle { assertEquals(listOf("genesis", "genesis"), intents.events) }
     }
 
@@ -116,9 +132,9 @@ class SyncSettingsPageScaffoldTest {
     /** 两个安装阶段共用同一条恢复操作。 */
     private fun assertReceiveRecovery(lifecycle: SyncSpaceLifecycleState) {
         showPage(lifecycle, SyncSettingsEndpointState(scope, emptyList()))
-        compose.onNodeWithText("继续恢复").performClick()
-        compose.onNodeWithText("高级模式").performClick()
-        compose.onNodeWithText("继续恢复已接收数据").performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_resume_restore)).performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_advanced)).performClick()
+        compose.onNodeWithText(context.getString(R.string.origread_sync_resume_received)).performClick()
         compose.runOnIdle { assertEquals(listOf("sync", "sync"), intents.events) }
     }
 
@@ -155,7 +171,6 @@ class SyncSettingsPageScaffoldTest {
     /** 图片直接写入 instrumentation targetContext.filesDir，供主控回收并检查实际布局。 */
     private fun saveScaffoldScreenshot(fileName: String) {
         val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.openFileOutput(fileName, android.content.Context.MODE_PRIVATE).use {
             check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, IMAGE_QUALITY, it))
         }
@@ -177,8 +192,9 @@ class SyncSettingsPageScaffoldTest {
         override fun syncNow() { events += "sync" }
         override fun saveEndpoint(edit: SyncSettingsEndpointEdit, scope: AndroidSyncSettingsScope, endpointId: String?) =
             error("Scaffold rendering must not save an endpoint")
-        override fun removeEndpoint(endpointId: String, scope: AndroidSyncSettingsScope) =
-            error("Scaffold rendering must not remove an endpoint")
+        override fun removeEndpoint(endpointId: String, scope: AndroidSyncSettingsScope) {
+            events += "remove:$endpointId"
+        }
         override fun clearActionError() = error("Scaffold rendering must not clear an error")
     }
 

@@ -93,6 +93,7 @@ class AndroidSyncManagerTest {
             whenever(monitor.updateDiagnostics()).thenAnswer { diagnostics.value }
             whenever(probe.verify(any(), any())).thenReturn(emptyList())
             accounts = SyncManagerAccounts(database, accountService, context)
+            accounts.ledger = mock(AndroidSyncAuthLedgerService::class.java)
             syncManager = AndroidSyncManager(accounts, registry, runtime(lanListener))
             syncManager.syncState.first { it.localAccountId != null && it.networkDiagnostics != null }
         }

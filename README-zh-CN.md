@@ -107,13 +107,20 @@
 | `OrigRead-vX.Y.Z.apk` | 新用户从这里开始；已在用原读的用户继续更新此包。 |
 | `OrigRead-X-vX.Y.Z.apk` | 已在用原读 X 的用户继续更新此包。 |
 
-两个应用可以共存，也支持版本间同步。具体设置和操作见 [Android 操作手册](USER_GUIDE-zh-CN.md)。电脑端请前往 [OrigRead Desktop](https://github.com/ZGMFX01A/OrigRead-Desktop)，支持 Windows、macOS 和 Linux。
+两个应用可以共存。具体设置和操作见 [Android 操作手册](USER_GUIDE-zh-CN.md)。电脑端请前往 [OrigRead Desktop](https://github.com/ZGMFX01A/OrigRead-Desktop)，支持 Windows、macOS 和 Linux。
 
 ## 自己的订阅，自己掌握
 
 原读支持本地账户，也可以按需连接第三方同步服务。常规来源解析、正文提取和过滤在设备上完成；使用 AI 或云翻译时，相关内容会发送到你配置的服务。翻译也可以选择支持相应语言的设备端服务。
 
-换设备时，配置备份可以带走订阅、分组、解析规则，以及翻译和 AI 设置。API Key 默认不包含在备份中，需要一并迁移时，可设置密码加密导出。请注意，**配置备份不包含文章正文、已读和收藏状态**；备份与账户同步的具体范围见[操作手册](USER_GUIDE-zh-CN.md#12-备份版本间同步和账户)。
+### 多端同步（OrigRead Sync）
+
+在手机上收藏一篇文章，回到电脑上接着读。使用本地账户，Android 手机和 OrigRead Desktop 之间或两台 Android 设备之间可以双向同步订阅、分组、文章的已读与收藏状态、配置，以及原读 X 的 AI 对话历史。
+
+- **局域网直连**：两端打开「设置 → 多端同步」，从新设备发起配对。连接使用 TLS，核对两端安全码一致后确认，无需服务器。
+- **跨网络同步**：使用 Docker Compose [部署自建同步服务器](https://github.com/ZGMFX01A/OrigRead-Desktop/blob/main/docs/sync-server.md)，可使用 GHCR 预构建的双架构镜像（amd64 和 arm64）或在本地构建。让已配对的设备连接同一地址。支持 HTTP 和 HTTPS，公网请用 HTTPS。原读不提供托管云服务；v1 不提供端到端加密，服务器可读取同步内容。
+
+如果只想迁移设置，**完整配置备份**可带走订阅、分组、解析规则、翻译和 AI 设置，不含文章、已读或收藏状态。密钥默认不导出，可用密码加密后导出。若要在同一设备上的原读和原读 X 之间转移文章和阅读状态，请用**版本间同步**。详见[操作手册第 12 章](USER_GUIDE-zh-CN.md#12-备份版本间同步和账户)和[多端配对步骤](USER_GUIDE-zh-CN.md#126-让手机和电脑使用同一个同步空间)。
 
 ## 反馈与交流
 

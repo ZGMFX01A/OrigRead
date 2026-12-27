@@ -295,4 +295,8 @@
     <string name="llm_web_search_results_desc">この回答に保存された検索結果です。「使用済み」の内容を回答に参照しました。</string>
     <string name="llm_web_search_result_untitled">検索結果</string>
     <string name="llm_web_search_result_unknown_source">不明なソース</string>
+
+    <string name="llm_sync_attachment_missing">原文の復元待ちです</string>
+    <string name="llm_sync_attachment_fetching">原文を復元しています…</string>
+    <string name="llm_sync_attachment_failed">原文をまだ復元できませんでした</string>
 </resources>

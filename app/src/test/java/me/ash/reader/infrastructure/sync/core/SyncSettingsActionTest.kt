@@ -21,6 +21,7 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.isNull
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
@@ -37,7 +38,7 @@ class SyncSettingsActionTest {
         val release = CompletableDeferred<Unit>()
         try {
             val model = boundViewModel()
-            whenever(manager.saveEndpointForSettings(any(), eq(scope))).doSuspendableAnswer { release.await() }
+            whenever(manager.saveEndpointForSettings(any(), eq(scope), isNull())).doSuspendableAnswer { release.await() }
             val edit = SyncSettingsEndpointEdit("http://nas.example/sync", null)
             assertTrue(model.saveEndpoint(edit, scope, "a"))
             runCurrent()
@@ -50,7 +51,7 @@ class SyncSettingsActionTest {
             release.complete(Unit)
             runCurrent()
             assertTrue(model.actionState.value.activeActions.isEmpty())
-            verify(manager).saveEndpointForSettings(any(), eq(scope))
+            verify(manager).saveEndpointForSettings(any(), eq(scope), isNull())
         } finally {
             release.complete(Unit)
             runCurrent()

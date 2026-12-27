@@ -114,13 +114,20 @@ OrigRead and OrigRead X have **the same features, with slightly different defaul
 | `OrigRead-vX.Y.Z.apk` | Start here if you are new, or keep updating this package if you already use OrigRead. |
 | `OrigRead-X-vX.Y.Z.apk` | Keep using this package if you already use OrigRead X. |
 
-The apps can coexist and support edition sync. See the [Android user guide](USER_GUIDE.md) for setup and everyday use. For Windows, macOS, and Linux, visit [OrigRead Desktop](https://github.com/ZGMFX01A/OrigRead-Desktop).
+Both apps can coexist. See the [Android user guide](USER_GUIDE.md) for setup and everyday use. For Windows, macOS, and Linux, visit [OrigRead Desktop](https://github.com/ZGMFX01A/OrigRead-Desktop).
 
 ## Your subscriptions, in your hands
 
 Use a local account or connect a supported third-party sync service. Routine source parsing, full-text extraction, and filtering run on your device. Using AI or cloud translation sends the relevant content to the service you configure. On-device translation is also available for supported languages.
 
-Configuration backups help carry your subscriptions, groups, parsing rules, and translation and AI settings to another device. API keys are excluded by default; you can include them in a password-encrypted export if needed. **Configuration backups do not include article bodies or read and starred states.** The [user guide](USER_GUIDE.md#12-backup-edition-sync-and-accounts) explains what backups and account sync each cover.
+### Multi-device Sync (OrigRead Sync)
+
+Star an article on your phone and pick it up on your computer. With a local account, sync subscriptions, groups, read and starred states, settings, and AI chat history from OrigRead X in both directions between Android and OrigRead Desktop or between two Android devices.
+
+- **On the same LAN**, open **Settings → Multi-device Sync** on both devices. Start pairing from the new device over TLS and confirm that the security codes match. No server is needed.
+- **Across networks**, [host your own sync server](https://github.com/ZGMFX01A/OrigRead-Desktop/blob/main/docs/sync-server.md) with Docker Compose, using either the prebuilt multi-architecture image from GHCR (amd64 and arm64) or a local build. Connect the paired devices to the same address. HTTP and HTTPS are supported. Use HTTPS on the public internet. OrigRead has no hosted cloud service. In v1, the server can read synced content because sync is not end-to-end encrypted.
+
+To move settings once, a **full configuration backup** carries subscriptions, groups, parsing rules, and translation and AI settings, but excludes articles and their read and starred states. Keys are excluded by default and can be exported with password encryption. To transfer articles and reading states between OrigRead and OrigRead X on the same device, use **edition sync**. See [chapter 12 of the user guide](USER_GUIDE.md#12-backup-edition-sync-and-accounts) and the [pairing instructions](USER_GUIDE.md#126-share-a-local-account-across-devices).
 
 ## Feedback and discussion
 

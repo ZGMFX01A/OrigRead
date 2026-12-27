@@ -3,6 +3,8 @@ package me.ash.reader.ui.page.settings.sync
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -26,6 +28,7 @@ internal data class SyncCloudForm(
     val scope: AndroidSyncSettingsScope,
     val endpoint: AndroidSyncEndpointConfig?,
     val saving: Boolean,
+    val isOwner: Boolean = false,
 ) {
     val hasSpace get() = scope.syncSpaceId != null
 
@@ -43,45 +46,60 @@ private data class ProxyTokenEdit(val address: String?, val value: String) {
 
 /** 地址由用户选择协议，提示明文传输的影响，不要求自建 NAS 配置域名或证书。 */
 @Composable
-internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (String, String) -> Unit, onDismiss: () -> Unit) {
+internal fun SyncCloudDialog(form: SyncCloudForm, onSave: (SyncSettingsEndpointEdit) -> Unit, onDismiss: () -> Unit) {
     var url by remember(form.scope, form.endpoint) { mutableStateOf(form.endpoint?.baseUrl.orEmpty()) }
     var tokenEdit by remember(form.scope, form.endpoint) { mutableStateOf<ProxyTokenEdit?>(null) }
     val address = remember(url) { normalizedAddress(url) }
+    var setupToken by remember(form.scope, form.isOwner, address) { mutableStateOf("") }
     val token = tokenEdit?.forAddress(address) ?: form.savedToken(address)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("同步服务器") },
+        title = { Text(stringResource(R.string.origread_sync_server)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
-                    label = { Text("服务器地址") },
+                    label = { Text(stringResource(R.string.origread_sync_server_address)) },
                     placeholder = { Text("http://192.168.1.10:18787") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(),
                 )
                 when {
-                    !form.hasSpace -> Text("请先启用本地同步，或与已有空间的设备配对。")
-                    address == null && url.isNotBlank() -> Text("请输入 HTTP 或 HTTPS 地址，不要包含账号、参数或片段。")
-                    address?.startsWith("http://") == true -> Text("HTTP 不加密同步内容和代理令牌。公网建议使用 HTTPS。")
-                    else -> Text("支持 HTTP 和 HTTPS。省略协议时使用 HTTPS。")
+                    !form.hasSpace -> Text(stringResource(R.string.origread_sync_space_required))
+                    address == null && url.isNotBlank() -> Text(stringResource(R.string.origread_sync_invalid_address))
+                    address?.startsWith("http://") == true -> Text(stringResource(R.string.origread_sync_http_warning))
+                    else -> Text(stringResource(R.string.origread_sync_protocol_hint))
                 }
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { tokenEdit = ProxyTokenEdit(address, it) },
-                    label = { Text("代理令牌（可选）") },
-                    supportingText = { Text("请勿填写服务器初始化令牌。") },
-                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (form.isOwner) {
+                    TokenField(stringResource(R.string.origread_sync_setup_token), setupToken) { setupToken = it }
+                    Text(stringResource(R.string.origread_sync_setup_hint))
+                }
+                TokenField(stringResource(R.string.origread_sync_proxy_token), token) { tokenEdit = ProxyTokenEdit(address, it) }
+                Text(if (setupToken.isNotBlank() && token.isNotBlank())
+                    stringResource(R.string.origread_sync_proxy_setup_hint)
+                else stringResource(R.string.origread_sync_proxy_hint))
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
         confirmButton = {
-            TextButton(enabled = form.hasSpace && !form.saving && address != null, onClick = { onSave(requireNotNull(address), token.trim()) }) {
-                Text("保存")
+            TextButton(enabled = form.hasSpace && !form.saving && address != null, onClick = {
+                val edit = SyncSettingsEndpointEdit(requireNotNull(address), token.trim(), setupToken.trim().ifEmpty { null })
+                setupToken = ""
+                onSave(edit)
+            }) {
+                Text(stringResource(R.string.origread_sync_save))
             }
         },
+    )
+}
+
+/** 两类令牌均隐藏输入内容，不写入可恢复的界面状态。 */
+@Composable
+private fun TokenField(label: String, value: String, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value, onValueChange = onChange, label = { Text(label) },
+        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+        modifier = Modifier.fillMaxWidth(),
     )
 }
 

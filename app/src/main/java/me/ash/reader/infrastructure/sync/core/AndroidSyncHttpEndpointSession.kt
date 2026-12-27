@@ -15,6 +15,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.utf8Size
 
 /**
  * Android 端基于 HTTP(S) 的同步会话端点实现。
@@ -113,11 +114,12 @@ class AndroidSyncHttpEndpointSession(
     }
 
     override suspend fun pushSnapshot(snapshot: SyncSnapshotBundleWire) {
-        requestText(
-            "PUT",
-            "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshot.snapshotBundleId)}",
-            json.encodeToString(SyncSnapshotBundleWire.serializer(), snapshot),
-        )
+        // 单包限制按实际 UTF-8 字节计算，不能截断签名快照或影响 LAN 分页。
+        val body = json.encodeToString(SyncSnapshotBundleWire.serializer(), snapshot)
+        require(body.utf8Size() <= SyncHttpRequestReader.MAX_SNAPSHOT_BODY_BYTES) {
+            "快照超过 v1 单包上限 64 MiB，无法上传。请先通过局域网同步大库。"
+        }
+        requestText("PUT", "/v1/spaces/${path(syncSpaceId)}/snapshots/${path(snapshot.snapshotBundleId)}", body)
     }
 
     override suspend fun getLatestSnapshotStreamManifest(

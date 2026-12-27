@@ -48,13 +48,13 @@ async function provision(server, space, port) {
 /** 服务端只使用独立临时目录，完全退出后才能回收它的文件。 */
 async function run(work) {
   const token = randomBytes(32).toString('hex')
-  const child = spawn(process.execPath, [cli], {
-    cwd: work, windowsHide: true, env: {
-      ...process.env, SYNC_SERVER_ROOT: '', SYNC_SERVER_ADMIN_TOKEN_FILE: '', SYNC_SERVER_ADMIN_TOKEN: token,
-      SYNC_SERVER_HOST: '127.0.0.1', SYNC_SERVER_PORT: '0',
-      SYNC_SERVER_DB: join(work, 'server.db'), SYNC_SERVER_BLOBS: join(work, 'blobs')
-    }
-  })
+  const options = { cwd: work, windowsHide: true, env: {
+    ...process.env, SYNC_SERVER_ROOT: work, SYNC_SERVER_INSTANCE: randomUUID(),
+    SYNC_SERVER_ADMIN_TOKEN_FILE: '', SYNC_SERVER_ADMIN_TOKEN: token, SYNC_SERVER_HOST: '127.0.0.1', SYNC_SERVER_PORT: '0'
+  } }
+  // 联调与正式部署使用同一卷锁和实例标记。
+  execFileSync(process.execPath, [cli, 'init'], options)
+  const child = spawn(process.execPath, [cli, 'serve'], options)
   child.stderr.pipe(process.stderr)
   const closed = once(child, 'close')
   try {

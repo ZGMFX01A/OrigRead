@@ -86,10 +86,10 @@ private fun PairingConfirmationDialog(session: ActivePairingSession, advanced: B
 private fun PairingDialogHeading() {
     androidx.compose.material3.Icon(Icons.Outlined.Security, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
     Spacer(modifier = Modifier.size(8.dp))
-    Text("确认配对安全代码", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+    Text(stringResource(R.string.origread_sync_verify_code), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
     Spacer(modifier = Modifier.size(4.dp))
     Text(
-        "请核对对方屏幕上的验证码与指纹是否一致",
+        stringResource(R.string.origread_sync_verify_hint),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.outline,
         textAlign = TextAlign.Center,
@@ -116,7 +116,7 @@ private fun PairingPeerDetails(session: ActivePairingSession, advanced: Boolean)
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f)).padding(12.dp),
     ) {
         Text(
-            if (advanced) "对端设备: ${session.remoteDisplayName} (${session.remotePlatform})" else "正在连接 ${session.remoteDisplayName}",
+            if (advanced) stringResource(R.string.origread_sync_peer, session.remoteDisplayName, session.remotePlatform) else stringResource(R.string.origread_sync_connecting_to, session.remoteDisplayName),
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
         )
@@ -129,9 +129,9 @@ private fun PairingPeerDetails(session: ActivePairingSession, advanced: Boolean)
 @Composable
 private fun PairingFingerprints(session: ActivePairingSession) {
     Spacer(modifier = Modifier.size(4.dp))
-    Text("对端指纹: ${session.remoteFingerprint}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
+    Text(stringResource(R.string.origread_sync_peer_fingerprint, session.remoteFingerprint), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
     Spacer(modifier = Modifier.size(4.dp))
-    Text("本机指纹: ${session.localFingerprint}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
+    Text(stringResource(R.string.origread_sync_local_fingerprint, session.localFingerprint), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.outline)
 }
 
 /** 用户确认一致或明确拒绝不一致验证码。 */
@@ -141,12 +141,12 @@ private fun PairingDecisionButtons(session: ActivePairingSession, actions: SyncS
         OutlinedButton(modifier = Modifier.weight(1f), onClick = { actions.intents.cancelPairing(session.sessionId, SAS_MISMATCH) }) {
             androidx.compose.material3.Icon(Icons.Outlined.Close, null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(4.dp))
-            Text("不一致")
+            Text(stringResource(R.string.origread_sync_mismatch))
         }
         Button(modifier = Modifier.weight(1f), onClick = { actions.intents.confirmPairing(session.sessionId) }) {
             androidx.compose.material3.Icon(Icons.Outlined.Check, null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(4.dp))
-            Text("确认一致")
+            Text(stringResource(R.string.origread_sync_match))
         }
     }
 }
@@ -157,7 +157,7 @@ private fun WaitingForPeerDialog(session: ActivePairingSession, actions: SyncSet
     Dialog(onDismissRequest = { actions.intents.cancelPairing(session.sessionId, USER_CANCELLED) }) {
         Card(modifier = Modifier.fillMaxWidth().padding(16.dp), shape = RoundedCornerShape(16.dp)) {
             Column(modifier = Modifier.padding(20.dp)) {
-                Text("等待对方完成配对确认", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.origread_sync_waiting_peer), style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.size(8.dp))
                 PeerConfirmationStatus(session)
                 WaitingForPeerActions(session, actions)
@@ -171,7 +171,7 @@ private fun WaitingForPeerDialog(session: ActivePairingSession, actions: SyncSet
 private fun PeerConfirmationStatus(session: ActivePairingSession) {
     val failure = session.failureMessage?.takeIf { it.isNotBlank() }
     Text(
-        failure ?: "本机确认已发送；在双方确认且授权数据成功保存前，不会显示配对完成。",
+        failure ?: stringResource(R.string.origread_sync_confirmation_sent),
         style = MaterialTheme.typography.bodySmall,
         color = if (failure == null) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.error,
     )
@@ -182,8 +182,8 @@ private fun PeerConfirmationStatus(session: ActivePairingSession) {
 @Composable
 private fun WaitingForPeerActions(session: ActivePairingSession, actions: SyncSettingsPageActions) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedButton(modifier = Modifier.weight(1f), onClick = { actions.intents.cancelPairing(session.sessionId, USER_CANCELLED) }) { Text("取消") }
-        Button(modifier = Modifier.weight(1f), onClick = { actions.intents.confirmPairing(session.sessionId) }) { Text("重试确认") }
+        OutlinedButton(modifier = Modifier.weight(1f), onClick = { actions.intents.cancelPairing(session.sessionId, USER_CANCELLED) }) { Text(stringResource(R.string.cancel)) }
+        Button(modifier = Modifier.weight(1f), onClick = { actions.intents.confirmPairing(session.sessionId) }) { Text(stringResource(R.string.origread_sync_retry_confirmation)) }
     }
 }
 
@@ -205,27 +205,27 @@ private fun ManualConnectionDialog(actions: SyncSettingsPageActions, state: Sync
 /** 手动连接地址的用途说明。 */
 @Composable
 private fun ManualConnectionHeading() {
-    Text("手动连接局域网设备", style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.origread_sync_manual_lan), style = MaterialTheme.typography.titleMedium)
     Spacer(modifier = Modifier.size(4.dp))
-    Text("当 mDNS 被防火墙或路由隔离时，可直接输入对端 IP / 主机名", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+    Text(stringResource(R.string.origread_sync_manual_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
     Spacer(modifier = Modifier.size(12.dp))
 }
 
 /** 主机、端口和可选设备备注。 */
 @Composable
 private fun ManualConnectionFields(form: ManualConnectionForm) {
-    OutlinedTextField(value = form.host, onValueChange = { form.host = it }, label = { Text("IP 地址或主机名 (如 192.168.1.10)") }, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(value = form.host, onValueChange = { form.host = it }, label = { Text(stringResource(R.string.origread_sync_host)) }, modifier = Modifier.fillMaxWidth())
     Spacer(modifier = Modifier.size(8.dp))
     OutlinedTextField(
         value = form.port,
         onValueChange = { form.port = it },
-        label = { Text("监听端口 (如 $DEFAULT_LAN_PORT)") },
+        label = { Text(stringResource(R.string.origread_sync_port, DEFAULT_LAN_PORT)) },
         isError = form.parsedPort == null,
-        supportingText = { if (form.parsedPort == null) Text("请输入 1 到 $MAX_LAN_PORT 之间的端口") },
+        supportingText = { if (form.parsedPort == null) Text(stringResource(R.string.origread_sync_port_range, MAX_LAN_PORT)) },
         modifier = Modifier.fillMaxWidth(),
     )
     Spacer(modifier = Modifier.size(8.dp))
-    OutlinedTextField(value = form.displayName, onValueChange = { form.displayName = it }, label = { Text("设备备注名称 (可选)") }, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(value = form.displayName, onValueChange = { form.displayName = it }, label = { Text(stringResource(R.string.origread_sync_alias)) }, modifier = Modifier.fillMaxWidth())
 }
 
 /** 端口非法时明确提示，不把用户提交的地址静默换成默认端口。 */
@@ -243,7 +243,7 @@ private fun ManualConnectionButtons(form: ManualConnectionForm, actions: SyncSet
                 val accepted = actions.intents.connectManual(host, requireNotNull(port), form.displayName.trim())
                 if (accepted) actions.localState.showManualConnectDialog = false
             },
-        ) { Text("探测并连接") }
+        ) { Text(stringResource(R.string.origread_sync_probe)) }
     }
 }
 
@@ -261,10 +261,10 @@ private fun NetworkDiagnosticsDialog(diagnostics: LanNetworkDiagnostics?, action
     Dialog(onDismissRequest = { actions.localState.showDiagnosticsDialog = false }) {
         Card(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text("网络环境诊断", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.origread_sync_diagnostics_title), style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.size(12.dp))
                 NetworkDiagnosticsDetails(diagnostics)
-                TextButton(modifier = Modifier.align(Alignment.End), onClick = { actions.localState.showDiagnosticsDialog = false }) { Text("关闭") }
+                TextButton(modifier = Modifier.align(Alignment.End), onClick = { actions.localState.showDiagnosticsDialog = false }) { Text(stringResource(R.string.origread_sync_close)) }
             }
         }
     }
@@ -274,23 +274,30 @@ private fun NetworkDiagnosticsDialog(diagnostics: LanNetworkDiagnostics?, action
 @Composable
 private fun NetworkDiagnosticsDetails(diagnostics: LanNetworkDiagnostics?) {
     if (diagnostics == null) {
-        Text("尚未获取网络诊断信息")
+        Text(stringResource(R.string.origread_sync_no_diagnostics))
         return
     }
-    Text("网络连接类型: ${diagnostics.networkType}", style = MaterialTheme.typography.bodyMedium)
+    val permission = if (diagnostics.hasLocalNetworkPermission) stringResource(R.string.origread_sync_granted)
+        else stringResource(R.string.origread_sync_denied)
+    val vpn = if (diagnostics.isVpnActive) stringResource(R.string.origread_sync_vpn_active)
+        else stringResource(R.string.origread_sync_vpn_off)
+    val none = stringResource(R.string.origread_sync_none)
+    val networkInterface = diagnostics.selectedInterface ?: none
+    val addresses = diagnostics.ipv4Addresses.joinToString(", ").ifBlank { none }
+    Text(stringResource(R.string.origread_sync_network_type, diagnostics.networkType), style = MaterialTheme.typography.bodyMedium)
     Spacer(modifier = Modifier.size(4.dp))
     Text(
-        "局域网权限 (ACCESS_LOCAL_NETWORK): ${if (diagnostics.hasLocalNetworkPermission) "已授权" else "被拒绝"}",
+        stringResource(R.string.origread_sync_permission_status, permission),
         style = MaterialTheme.typography.bodyMedium,
         color = if (diagnostics.hasLocalNetworkPermission) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
     )
     Spacer(modifier = Modifier.size(4.dp))
-    Text("VPN 状态: ${if (diagnostics.isVpnActive) "激活中 (可能屏蔽组播发现)" else "未开启"}", style = MaterialTheme.typography.bodyMedium)
+    Text(stringResource(R.string.origread_sync_vpn, vpn), style = MaterialTheme.typography.bodyMedium)
     Spacer(modifier = Modifier.size(4.dp))
-    Text("主网络接口: ${diagnostics.selectedInterface ?: "无"}", style = MaterialTheme.typography.bodyMedium)
+    Text(stringResource(R.string.origread_sync_network_interface, networkInterface), style = MaterialTheme.typography.bodyMedium)
     Spacer(modifier = Modifier.size(4.dp))
-    Text("本机 IPv4: ${diagnostics.ipv4Addresses.joinToString(", ").ifBlank { "无" }}", style = MaterialTheme.typography.bodyMedium)
-    diagnostics.diagnosticMessage?.let { Text("诊断建议: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    Text(stringResource(R.string.origread_sync_ipv4, addresses), style = MaterialTheme.typography.bodyMedium)
+    diagnostics.diagnosticMessage?.let { Text(stringResource(R.string.origread_sync_advice, it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
 }
 
 /** 云端点编辑始终绑定当前页面的账号与空间快照。 */
@@ -304,15 +311,16 @@ private fun CloudEndpointDialog(model: SyncSettingsContentState, actions: SyncSe
         // 编辑期间端点被移除或读取失败时，不能把旧表单当作新增配置。
         AlertDialog(
             onDismissRequest = dismiss,
-            text = { Text(settings.errorMessage ?: "原端点已不存在，请重新选择。") },
-            confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } },
+            text = { Text(settings.errorMessage ?: stringResource(R.string.origread_sync_endpoint_gone)) },
+            confirmButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.origread_sync_close)) } },
         )
         return
     }
     SyncCloudDialog(
-        SyncCloudForm(settings.scope, endpoint, SettingsAction.Endpoint(editingId) in model.actionState.activeActions),
-        onSave = { url, token ->
-            val accepted = actions.intents.saveEndpoint(SyncSettingsEndpointEdit(url, token), settings.scope, editingId)
+        SyncCloudForm(settings.scope, endpoint, SettingsAction.Endpoint(editingId) in model.actionState.activeActions,
+            isOwner = model.managerState.isOwner),
+        onSave = { edit ->
+            val accepted = actions.intents.saveEndpoint(edit, settings.scope, editingId)
             if (accepted) dismiss()
         },
         onDismiss = dismiss,
@@ -325,10 +333,10 @@ private fun NetworkPermissionDialog(context: Context, actions: SyncSettingsPageA
     Dialog(onDismissRequest = { actions.localState.showPermissionRationaleDialog = false }) {
         Card(modifier = Modifier.fillMaxWidth().padding(16.dp), shape = RoundedCornerShape(16.dp)) {
             Column(modifier = Modifier.padding(20.dp)) {
-                Text("需要局域网访问权限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.origread_sync_permission_required), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.size(8.dp))
                 Text(
-                    "Android 17+ 需要局域网访问权限（ACCESS_LOCAL_NETWORK）才能发现和连接局域网中的其他设备以完成多端同步。请在系统设置中授予该权限。",
+                    stringResource(R.string.origread_sync_permission_hint),
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 PermissionDialogButtons(context, actions)
@@ -346,7 +354,7 @@ private fun PermissionDialogButtons(context: Context, actions: SyncSettingsPageA
         Button(onClick = {
             actions.localState.showPermissionRationaleDialog = false
             openApplicationSettings(context)
-        }) { Text("前往设置") }
+        }) { Text(stringResource(R.string.origread_sync_open_settings)) }
     }
 }
 

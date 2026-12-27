@@ -295,4 +295,8 @@
     <string name="llm_web_search_results_desc">Resultados guardados para esta respuesta. Los marcados como «Usado» se tuvieron en cuenta.</string>
     <string name="llm_web_search_result_untitled">Resultado de búsqueda</string>
     <string name="llm_web_search_result_unknown_source">Fuente desconocida</string>
+
+    <string name="llm_sync_attachment_missing">Texto original pendiente de restauración</string>
+    <string name="llm_sync_attachment_fetching">Restaurando el texto original…</string>
+    <string name="llm_sync_attachment_failed">Aún no se ha podido restaurar el texto original</string>
 </resources>

@@ -89,6 +89,8 @@ data class SyncManagerState(
     val lastSyncSummary: AndroidSyncRunSummary? = null,
     val lastError: String? = null,
     val deviceId: String? = null,
+    /** 取自当前空间签名账本，不从本机配对记录推断管理权限。 */
+    val isOwner: Boolean = false,
     val syncSpaceId: String? = null,
     val syncSpaceLifecycleState: String? = null,
     val selectionGeneration: Long? = null,
@@ -106,6 +108,7 @@ class SyncManagerAccounts @Inject constructor(
     internal val accountService: AccountService,
     @ApplicationContext context: Context,
 ) {
+    @Inject lateinit var ledger: AndroidSyncAuthLedgerService
     internal val preferences = SyncLanPreference(context)
     internal val state = MutableStateFlow(SyncManagerState(isLanRequested = preferences.requested))
 
@@ -148,6 +151,8 @@ class SyncManagerAccounts @Inject constructor(
         val device = database.syncRuntimeDao().findDeviceIdentity()
         val binding = database.syncRuntimeDao().findBinding(accountId)
         val scope = AndroidSyncSettingsScope(accountId, binding?.syncSpaceId, generation)
+        val isOwner = binding != null && device != null &&
+            ledger.findActiveGrant(binding.syncSpaceId, device.deviceId)?.isOwner == true
         state.update {
             // 即使切回相同 ID，上一代的授权、错误和捕获进度也不能成为新页面的状态。
             if (!scope.isCurrent(accountService)) return@update it
@@ -159,6 +164,7 @@ class SyncManagerAccounts @Inject constructor(
                 localAccountId = accountId,
                 selectionGeneration = generation,
                 deviceId = device?.deviceId,
+                isOwner = isOwner,
                 syncSpaceId = scope.syncSpaceId,
                 syncSpaceLifecycleState = binding?.lifecycleState,
                 discoveredPeers = if (sameAccount) it.discoveredPeers else emptyList(),

@@ -34,7 +34,6 @@ class AndroidSyncManager @Inject constructor(
     @Inject lateinit var settingsTrust: SyncSettingsTrust
     @Inject lateinit var manualPairingProbe: SyncManualPairingProbe
     @Inject lateinit var genesisSnapshotService: SyncGenesisSnapshotService
-    @Inject lateinit var authLedgerService: AndroidSyncAuthLedgerService
     @Inject lateinit var httpClient: OkHttpClient
 
     private val database = accounts.database
@@ -285,7 +284,7 @@ class AndroidSyncManager @Inject constructor(
 
     /** 页面撤销保留事务错误的原始原因，交由发起页面显示。 */
     internal suspend fun revokeTrustedDevice(target: SyncSettingsDevice): Unit = withContext(Dispatchers.IO) {
-        settingsTrust.revoke(target, authLedgerService)
+        settingsTrust.revoke(target, accounts.ledger)
         if (target.scope.isCurrent(accountService)) refreshTrustedDevices()
     }
 
@@ -325,9 +324,23 @@ class AndroidSyncManager @Inject constructor(
     internal fun isCurrentSettingsAccount(scope: AndroidSyncSettingsScope): Boolean =
         scope.isCurrent(accountService)
 
-    /** 端点写入只能使用页面持有的同一账户绑定，注册表事务再验证端点空间归属。 */
-    internal suspend fun saveEndpointForSettings(config: AndroidSyncEndpointConfig, scope: AndroidSyncSettingsScope) {
+    /** 先向空服务器提交签名根。初始化令牌只参与本次请求，不进入端点配置或运行历史。 */
+    internal suspend fun saveEndpointForSettings(
+        config: AndroidSyncEndpointConfig,
+        scope: AndroidSyncSettingsScope,
+        setupToken: String? = null,
+    ) {
         require(scope.syncSpaceId == config.syncSpaceId) { "Sync endpoint space changed while editing" }
+        if (!setupToken.isNullOrBlank()) {
+            val history = accounts.ledger.getAuthLedger(config.syncSpaceId)
+            val local = database.syncRuntimeDao().findDeviceIdentity()?.deviceId
+            val root = history.objects.firstOrNull()
+            check(root?.objectType == SyncAuthObjectType.SPACE_ROOT && root.authorDeviceId == local &&
+                history.ownerDeviceId == local) { "请在创建该空间的 OWNER 设备上初始化服务器" }
+            scope.requireBinding(database, accountService)
+            httpClient.provisionSyncServer(SyncCloudAddress.normalize(config.baseUrl), root, setupToken)
+        }
+        // 初始化可能跨越账户切换；注册表还会在写事务中复核空间归属。
         check(isCurrentSettingsAccount(scope)) { "Local account changed while editing the endpoint" }
         registry.saveForAccount(config, scope.localAccountId)
     }

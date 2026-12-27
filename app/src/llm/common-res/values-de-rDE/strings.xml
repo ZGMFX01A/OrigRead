@@ -295,4 +295,8 @@
     <string name="llm_web_search_results_desc">Gespeicherte Suchergebnisse dieser Antwort. Als „Verwendet“ markierte Inhalte sind eingeflossen.</string>
     <string name="llm_web_search_result_untitled">Suchergebnis</string>
     <string name="llm_web_search_result_unknown_source">Unbekannte Quelle</string>
+
+    <string name="llm_sync_attachment_missing">Quelltext wartet auf Wiederherstellung</string>
+    <string name="llm_sync_attachment_fetching">Quelltext wird wiederhergestellt…</string>
+    <string name="llm_sync_attachment_failed">Quelltext konnte noch nicht wiederhergestellt werden</string>
 </resources>

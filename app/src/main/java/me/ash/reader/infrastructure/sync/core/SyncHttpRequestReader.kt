@@ -22,7 +22,7 @@ internal object SyncHttpRequestReader {
     // 普通同步路由使用默认额度，特殊上传仅匹配下列完整路径。
     private const val MAX_DEFAULT_BODY_BYTES = 16 * 1024 * 1024
     // 完整快照和流式分片使用同一上传额度。
-    private const val MAX_SNAPSHOT_BODY_BYTES = 64 * 1024 * 1024
+    const val MAX_SNAPSHOT_BODY_BYTES = 64 * 1024 * 1024
     // 二进制正文按单块上传限制读取。
     private const val MAX_BLOB_CHUNK_BODY_BYTES = 2 * 1024 * 1024
     // 配对请求不应占用业务路由的大正文额度。

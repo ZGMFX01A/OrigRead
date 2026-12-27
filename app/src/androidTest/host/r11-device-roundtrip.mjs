@@ -22,6 +22,8 @@ const testClass = 'me.ash.reader.infrastructure.sync.DeviceRoundTripTest'
 const count = Number(process.argv[2])
 // 指定 --cloud 时使用本机独立服务，或用显式给定的隔离服务器验收真实网络。
 const cloud = process.argv.includes('--cloud')
+// 手机为 OWNER 时，在桌面空账户上主动加入手机空间，数据只走独立云服务。
+const phoneOwner = cloud && process.env.SYNC_TEST_OWNER === 'android'
 assert(Number.isSafeInteger(count) && count > 0, '需要正整数文章数')
 
 /** 只允许指定的临时 AVD，不在真机或日常设备上创建测试同步空间。 */
@@ -72,7 +74,8 @@ async function withInstrumentation(control, action) {
   const connection = once(control, 'connection')
   const test = spawn(adb, [...target, 'shell', 'am', 'instrument', '--user', '0', '-w',
     '-e', 'class', testClass, '-e', 'controlPort', String(control.address().port),
-    '-e', 'count', String(count), ...(cloud ? ['-e', 'cloud', 'true'] : []), runner], { windowsHide: true })
+    '-e', 'count', String(count), '-e', 'phoneOwner', String(phoneOwner),
+    ...(cloud ? ['-e', 'cloud', 'true'] : []), runner], { windowsHide: true })
   let output = ''
   test.stdout.on('data', bytes => { output += bytes })
   test.stderr.pipe(process.stderr)
@@ -104,7 +107,8 @@ async function pair(channel, ports, session) {
   const [port] = await channel.read('READY')
   ports.add('forward', Number(port))
   ports.add('forward', Number(port) + 1)
-  channel.send(session.lanPort)
+  if (phoneOwner) await session.call('initiateSyncPairing', loopback, Number(port))
+  else channel.send(session.lanPort)
   const [id, code] = await channel.read('PAIR')
   const peer = (await session.call('listSyncPairingSessions')).find(item => item.sessionId === id)
   assert(peer && peer.sasCode === code, '双端配对码不一致')
@@ -209,24 +213,31 @@ async function startDesktop(client, feed, profile) {
   const page = await client.firstWindow()
   await page.locator('.app-shell').waitFor()
   const call = (key, ...args) => page.evaluate(([name, params]) => window.origread[name](...params), [key, args])
-  const source = await call('addRssSource', `http://${loopback}:${feed.address().port}/feed`)
-  assert.equal(source.insertedArticles, count)
-  const evidence = bodyEvidence(profile, source.feedId)
+  let feedId, evidence
+  if (!phoneOwner) {
+    const source = await call('addRssSource', `http://${loopback}:${feed.address().port}/feed`)
+    assert.equal(source.insertedArticles, count)
+    feedId = source.feedId
+    evidence = bodyEvidence(profile, feedId)
+  }
   await call('activateSyncGenesis')
   const { lanPort, lanSuspendedReason } = await call('toggleLanSync', true)
   assert(lanPort, lanSuspendedReason)
-  return { call, lanPort, feedId: source.feedId, page, evidence }
+  return { call, lanPort, feedId, page, evidence }
 }
 
 // 运行编译后的独立 Server，临时空间与 Electron 的数据库不共享目录。
 async function startServer(root) {
   const setupToken = randomBytes(32).toString('hex')
-  const child = spawn(process.execPath, [join(desktop, 'out/sync-server/cli.mjs')], {
-    cwd: root, windowsHide: true, env: {
-      ...process.env, SYNC_SERVER_HOST: loopback, SYNC_SERVER_PORT: '0', SYNC_SERVER_ADMIN_TOKEN: setupToken,
-      SYNC_SERVER_DB: join(root, 'server', 'server.db'), SYNC_SERVER_BLOBS: join(root, 'server', 'blobs')
-    }
-  })
+  const cli = join(desktop, 'out/sync-server/cli.mjs')
+  const volume = join(root, 'server')
+  mkdirSync(volume)
+  const options = { cwd: root, windowsHide: true, env: {
+    ...process.env, SYNC_SERVER_HOST: loopback, SYNC_SERVER_PORT: '0', SYNC_SERVER_ADMIN_TOKEN: setupToken,
+    SYNC_SERVER_ADMIN_TOKEN_FILE: '', SYNC_SERVER_ROOT: volume, SYNC_SERVER_INSTANCE: 'device-roundtrip'
+  } }
+  execFileSync(process.execPath, [cli, 'init'], options)
+  const child = spawn(process.execPath, [cli, 'serve'], options)
   child.stderr.pipe(process.stderr)
   const closed = once(child, 'close')
   const close = async () => { if (child.exitCode === null) child.kill(); await closed }
@@ -242,14 +253,24 @@ async function startServer(root) {
   }
 }
 
-/** 外部验收只传地址给模拟器，初始化令牌只由桌面端提交。地址通过控制连接传输，不拼接进 adb shell。 */
+/** 外部验收只使用隔离实例；回环地址在专用 AVD 中通过宿主机网关访问。 */
 function externalServer(address) {
   const url = new URL(address)
   assert(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash,
     '需要不含凭据和参数的 HTTP(S) 地址')
   const setupToken = readFileSync(process.env.SYNC_TEST_SETUP_FILE, 'utf8').trim()
   assert(setupToken, '请提供隔离测试服务器的初始化令牌文件')
-  return { url: url.href.replace(/\/+$/, ''), setupToken }
+  const desktopUrl = url.href.replace(/\/+$/, '')
+  if (url.hostname === loopback) url.hostname = '10.0.2.2'
+  return { url: desktopUrl, deviceUrl: url.href.replace(/\/+$/, ''), setupToken }
+}
+
+/** 初始化令牌只通过专用 AVD 的本地控制通道交给 OWNER，不写入命令行或日志。 */
+async function uploadFromPhone(channel, server) {
+  channel.send('CLOUD')
+  channel.send(server.deviceUrl ?? server.url)
+  if (phoneOwner) channel.send(server.setupToken)
+  await channel.read('CLOUD_STAR')
 }
 
 /** 关闭两侧 LAN 后经独立端点交换第二篇文章的两个字段，避免把自动 LAN 误算成云同步。 */
@@ -259,22 +280,25 @@ async function verifyCloud(channel, { call, page, feedId }, server) {
   const status = await call('getSyncStatus')
   assert.equal(status.isLanEnabled, false)
   const { url } = server
+  if (phoneOwner) await uploadFromPhone(channel, server)
   await page.locator('.settings-button').click()
   await page.getByRole('button', { name: /^(多端同步|Multi-Device Sync)$/ }).click()
   await page.getByLabel('同步服务器地址').fill(url)
   if (process.env.SYNC_CAPTURE_VIEW) await page.screenshot({ path: process.env.SYNC_CAPTURE_VIEW })
-  await page.getByLabel('服务器初始化令牌').fill(server.setupToken)
+  if (phoneOwner) assert.equal(await page.getByLabel('服务器初始化令牌').count(), 0)
+  else await page.getByLabel('服务器初始化令牌').fill(server.setupToken)
   await page.getByRole('button', { name: '连接并同步' }).click()
   const feedback = page.locator('.sync-settings-pane').getByText(/同步完成:|同步异常:/).or(page.locator('.sync-settings-pane [role=alert]')).first()
   await feedback.waitFor()
   assert.match(await feedback.textContent(), /同步完成:/)
-  const endpoint = (await call('getSyncStatus')).endpoints.find(e => e.kind === 'SERVER')
+  const connected = await call('getSyncStatus')
+  assert.equal(connected.lifecycleState, 'ACTIVE')
+  const endpoint = connected.endpoints.find(e => e.kind === 'SERVER')
   assert(endpoint)
-  channel.send('CLOUD')
-  channel.send(url)
-  await channel.read('CLOUD_STAR')
+  if (!phoneOwner) await uploadFromPhone(channel, server)
   await call('syncNow', endpoint.endpointId)
-  const item = (await call('listArticlesByFeed', feedId)).find(row => row.title === 'Sync item 1')
+  const articles = phoneOwner ? await call('listArticles') : await call('listArticlesByFeed', feedId)
+  const item = articles.find(row => row.title === 'Sync item 1')
   assert.equal(item.isStarred, true)
   await call('setArticleUnread', item.id, false)
   await call('syncNow', endpoint.endpointId)
@@ -313,11 +337,11 @@ async function run() {
     for (const port of [session.lanPort, session.lanPort + 1, control.address().port]) ports.add('reverse', port)
     await withInstrumentation(control, async channel => {
       const reconnect = await pair(channel, ports, session)
-      const daily = await verify(channel, session, reconnect)
+      const daily = phoneOwner ? null : await verify(channel, session, reconnect)
       if (endpoint) await verifyCloud(channel, session, endpoint)
       else await verifyDaily(channel, session, daily)
     })
-    console.log('双向状态与重复同步通过，文章数：', count)
+    console.log('双向状态通过，OWNER：', phoneOwner ? 'Android' : 'Desktop', '文章数：', phoneOwner ? 1 : count)
   } finally {
     feed.close()
     control.close()

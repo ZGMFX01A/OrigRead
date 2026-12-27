@@ -152,7 +152,7 @@ internal class SyncSettingsViewModel @Inject constructor(
                 accessToken = edit.accessToken?.ifBlank { null },
             )
             val config = endpointId?.let { newConfig.copy(endpointId = it) } ?: newConfig
-            syncManager.saveEndpointForSettings(config, scope)
+            syncManager.saveEndpointForSettings(config, scope, edit.setupToken)
         }
     }
 
@@ -220,7 +220,7 @@ internal data class SyncSettingsEndpointState(
 )
 
 /** 由云端点编辑表单提交的地址和新令牌。 */
-internal data class SyncSettingsEndpointEdit(val url: String, val accessToken: String?)
+internal class SyncSettingsEndpointEdit(val url: String, val accessToken: String?, val setupToken: String? = null)
 
 /** 页面动作进度与可见错误由状态层维护。 */
 internal data class SyncSettingsActionState(

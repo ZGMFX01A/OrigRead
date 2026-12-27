@@ -304,6 +304,7 @@ Filters apply to new articles entering the timeline; **they do not delete saved 
 | Move standard subscriptions and groups to another reader | OPML |
 | Keep your subscriptions, rules, and preferences on a new device | Full configuration backup |
 | Transfer data to the other installed OrigRead edition on the same device | Edition sync |
+| Share local subscriptions, read status and stars across devices | Multi-device Sync over LAN or a self-hosted server |
 | Synchronize content supported by a remote account across devices | That account's sync service |
 
 **Configuration backups exclude article bodies, read and starred states, and summary and translation caches.** They carry subscriptions, groups, parsing rules, filters, RSSHub, translation, AI, search, tool settings, and related configuration.
@@ -333,6 +334,13 @@ Edition sync can transfer shared settings and the current account's subscription
 Choose **Local** for OrigRead's RSSHub, website parsing, JSON/API sources, and local reading features.
 
 If you already use FreshRSS, a Google Reader-compatible service, or a Fever-compatible service, add the matching account. Sync coverage depends on that remote service. Do not assume its protocol can fully support OrigRead's additional Website, JSON/API, or RSSHub source types.
+
+### 12.6 Share a local account across devices
+
+1. Open **Settings → Multi-device Sync** on both devices. Android prepares a local space in simple mode. Start pairing **from the joining device** toward the device whose space you want to keep (OWNER). Compare the codes and confirm on both screens. Two Android devices can pair without a desktop.
+2. LAN sync needs no server. To sync across networks, the OWNER adds a server first, for example `http://192.168.1.10:18787` or `https://reader.example.org/origread-sync`. Enter the server setup token only to initialize an empty server. Save and sync now to publish the membership.
+3. On paired devices, enter the same address and leave setup blank. The optional proxy token is only for a reverse proxy requiring Bearer authentication. Use HTTPS outside a trusted LAN. A v1 cloud snapshot must fit in 64 MiB; use paged LAN sync for larger libraries.
+4. Sync a star and check it on the other device. The trash icon removes only this connection. Only the OWNER can revoke a device in advanced mode.
 
 ---
 
