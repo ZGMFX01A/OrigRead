@@ -68,10 +68,18 @@ jobs:
             - name: Build APKs
               env:
                   RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-              run: >-
-                  ./gradlew
-                  assembleStandardGithubRelease
-                  assembleLlmGithubRelease
+              run: |
+                  set -euo pipefail
+                  gradle_opts=(
+                      --max-workers=2
+                      --no-parallel
+                      -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC -Dfile.encoding=UTF-8"
+                      -Pkotlin.daemon.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC"
+                      -Dkotlin.daemon.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC"
+                  )
+                  ./gradlew assembleStandardGithubRelease "${gradle_opts[@]}"
+                  ./gradlew --stop
+                  ./gradlew assembleLlmGithubRelease "${gradle_opts[@]}"
 
             - name: Clean up release signing config
               if: ${{ always() }}
