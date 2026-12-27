@@ -81,7 +81,7 @@ class LocalSourceServiceWebsiteRecoveryTest : LocalSourceServiceTestFixture() {
                 )
             ).thenReturn(listOf(article))
 
-            val result = service.fetchForSync(websiteFeed, preDate).feedWithArticle
+            val result = service.fetch(websiteFeed, preDate)
 
             assertEquals(SourceType.RSS, result.feed.sourceType)
             assertEquals("吾爱破解 - 52pojie.cn", result.feed.name)
@@ -107,7 +107,7 @@ class LocalSourceServiceWebsiteRecoveryTest : LocalSourceServiceTestFixture() {
             whenever(rssHelper.buildArticlesFromSyndEntries(any(), eq(websiteFeed.accountId), eq(listOf(entry)), eq(preDate)))
                 .thenReturn(emptyList())
 
-            val result = service.fetchForSync(websiteFeed, preDate).feedWithArticle
+            val result = service.fetch(websiteFeed, preDate)
 
             assertEquals(SourceType.RSS, result.feed.sourceType)
             assertEquals("真实 RSS", result.feed.name)
