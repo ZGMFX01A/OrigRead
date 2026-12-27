@@ -15,8 +15,7 @@ internal object SyncRawSnapshotCopy {
         prepareProgress(target)
         reconcileProgress(target, input)
         input.progress?.committed?.invoke(input.sourceName, copiedBytes(target, input.cut))
-        val progress = target.query("SELECT after_id,state FROM sync_snapshot_copy_progress WHERE cut=? AND table_name=?",
-            arrayOf(input.cut, input.table)).use { if (it.moveToFirst()) Progress(if (it.isNull(0)) null else it.getLong(0), it.getString(1)) else null }
+        val progress = readProgress(target, input)
         if (progress?.state == "DONE") return
         val exists = target.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(input.table)).use { it.moveToFirst() }
         if (!exists) target.execSQL(input.ddl)
@@ -44,6 +43,16 @@ internal object SyncRawSnapshotCopy {
             after = last
         }
         target.execSQL("UPDATE sync_snapshot_copy_progress SET state='DONE' WHERE cut=? AND table_name=?", arrayOf(input.cut, input.table))
+    }
+
+    /** 无断点和已开始但尚未复制第一行必须区分，否则会重复清空已固定的来源表。 */
+    private fun readProgress(target: SupportSQLiteDatabase, input: Input): Progress? {
+        val sql = "SELECT after_id,state FROM sync_snapshot_copy_progress WHERE cut=? AND table_name=?"
+        return target.query(sql, arrayOf(input.cut, input.table)).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val after = if (cursor.isNull(0)) null else cursor.getLong(0)
+            Progress(after, cursor.getString(1))
+        }
     }
 
     /** 清理自身旧副本逐批提交，清理中断时不能误用旧行继续编码。 */

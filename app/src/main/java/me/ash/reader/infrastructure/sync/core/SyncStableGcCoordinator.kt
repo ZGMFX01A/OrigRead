@@ -65,13 +65,19 @@ class SyncStableGcCoordinator @Inject constructor(
         SyncStableGcResult(bundle.snapshotBundleId, checkpoint, count, coverage)
     }
 
+    /** 同一轮回收共用业务时间和批量，不从主机时间推断远端持久性。 */
+    data class Sweep(
+        val limit: Int = SWEEP_BATCH,
+        val now: Long = System.currentTimeMillis(),
+    )
+
     /** 只释放无有效引用且不负有最后保管责任的本地副本。 */
     suspend fun sweepUnreferencedBlobs(
         syncSpaceId: String,
         localReplicaId: String,
-        limit: Int = SWEEP_BATCH,
-        now: Long = System.currentTimeMillis(),
+        sweep: Sweep = Sweep(),
     ): Int = database.syncProjectionMutex.withLock {
+        val (limit, now) = sweep
         require(syncSpaceId.isNotBlank() && localReplicaId.isNotBlank())
         require(limit > 0)
         var removed = 0

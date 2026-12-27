@@ -20,17 +20,20 @@ object SyncSnapshotRecordLane {
     fun validate(lane: String, record: SyncSnapshotRecord) {
         val types = requireNotNull(entityTypes[lane]) { invalid() }
         val value = record.value
-        if (record.kind in setOf("ENTITY", "FIELD_VERSION", "TOMBSTONE")) {
-            val type = value.getValue("entityType").jsonPrimitive.content
-            val aliasDelete = lane == "CORE_META" && record.kind == "TOMBSTONE" && type == "alias_edge"
-            require(aliasDelete || type in types) { invalid() }
-        }
+        if (record.kind in setOf("ENTITY", "FIELD_VERSION", "TOMBSTONE")) requireEntity(lane, record, types)
         if (record.kind == "BLOB_REFERENCE") require(value.getValue("replicationLaneId").jsonPrimitive.content == lane &&
             value.getValue("ownerEntityType").jsonPrimitive.content in types) { invalid() }
         if (record.kind == "AUTH_OBJECT") require(lane == "AUTH") { invalid() }
         if (record.kind == "ALIAS_EDGE") require(lane == "CORE_META" &&
             entityTypes.values.any { value.getValue("targetEntityType").jsonPrimitive.content in it }) { invalid() }
         if (record.kind == "FIELD_VERSION") SyncPagedFieldMetadata.validate(lane, record)
+    }
+
+    /** 只有别名墓碑属于 CORE_META，别名指向的业务实体仍须遵循自身域。 */
+    private fun requireEntity(lane: String, record: SyncSnapshotRecord, types: Set<String>) {
+        val type = record.value.getValue("entityType").jsonPrimitive.content
+        val aliasDelete = lane == "CORE_META" && record.kind == "TOMBSTONE" && type == "alias_edge"
+        require(aliasDelete || type in types) { invalid() }
     }
 
     /** 结构错误在安装事务之前报告，不补默认类型或跳过记录。 */

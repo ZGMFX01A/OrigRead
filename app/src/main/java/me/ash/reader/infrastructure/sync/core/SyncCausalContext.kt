@@ -28,10 +28,10 @@ object SyncCausalContextCodec {
     // active, the optional field becomes the durable proof that a tail Operation saw that baseline.
     private val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }
 
+    /** 写者和外部观察已在分配器内合成同一切点；同一域的作者前缀取最大值后稳定排序。 */
     fun freeze(
         writerStates: List<SyncLaneWriterStateEntity>,
         appliedFrontiers: List<SyncAppliedFrontierEntity>,
-        additionalFrontiers: List<SyncAppliedFrontierEntity> = emptyList(),
         observedGenesisBaselinesByLane: Map<String, List<String>> = emptyMap(),
     ): String {
         val prefixes = linkedMapOf<Pair<String, String>, Long>()
@@ -44,7 +44,6 @@ object SyncCausalContextCodec {
 
         writerStates.forEach { merge(it.replicationLaneId, it.actorIncarnationId, it.lastSequence) }
         appliedFrontiers.forEach { merge(it.replicationLaneId, it.actorIncarnationId, it.appliedPrefix) }
-        additionalFrontiers.forEach { merge(it.replicationLaneId, it.actorIncarnationId, it.appliedPrefix) }
 
         val lanes =
             prefixes.entries
@@ -74,18 +73,19 @@ object SyncCausalContextCodec {
     fun decode(jsonString: String): FrozenCausalContextV1? =
         try {
             json.decodeFromString<FrozenCausalContextV1>(jsonString)
-        } catch (_: Throwable) {
+        } catch (_: IllegalArgumentException) {
+            // 旧向量无法解码时不构成观察证明，取消及运行时故障仍由调用方处理。
             null
         }
 
     /**
      * 判断给定的 causalContextJson 是否因果覆盖了指定 lane/actor 在 sequence 处的 Dot。
      */
-    fun covers(contextJson: String?, lane: String, actor: String, sequence: Long): Boolean {
-        if (contextJson.isNullOrBlank() || sequence <= 0) return false
+    fun covers(contextJson: String?, dot: SyncOperationDot): Boolean {
+        if (contextJson.isNullOrBlank() || dot.sequence <= 0) return false
         val context = decode(contextJson) ?: return false
-        val laneFrontier = context.lanes.firstOrNull { it.replicationLaneId == lane } ?: return false
-        val actorPrefix = laneFrontier.actors.firstOrNull { it.actorIncarnationId == actor }?.prefix ?: 0L
-        return actorPrefix >= sequence
+        val lane = context.lanes.firstOrNull { it.replicationLaneId == dot.replicationLaneId } ?: return false
+        val actor = lane.actors.firstOrNull { it.actorIncarnationId == dot.actorIncarnationId } ?: return false
+        return actor.prefix >= dot.sequence
     }
 }

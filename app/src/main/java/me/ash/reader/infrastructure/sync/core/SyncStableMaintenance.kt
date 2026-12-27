@@ -78,7 +78,7 @@ class SyncStableMaintenance @Inject constructor(
         output.flush()
         currentCoroutineContext().ensureActive()
         gc.compact(published, peer.now)
-        gc.sweepUnreferencedBlobs(syncSpaceId = peer.space, localReplicaId = peer.negotiation.localDeviceId, now = peer.now)
+        gc.sweepUnreferencedBlobs(peer.space, peer.negotiation.localDeviceId, SyncStableGcCoordinator.Sweep(now = peer.now))
         return Outcome.COMPLETED
     }
 

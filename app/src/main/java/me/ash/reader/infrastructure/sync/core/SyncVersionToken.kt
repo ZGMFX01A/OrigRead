@@ -110,8 +110,7 @@ object SyncVersionToken {
         val second = parseOperationDot(candidateB.token) ?: return false
         if (first.actorIncarnationId == second.actorIncarnationId &&
             first.replicationLaneId == second.replicationLaneId && first.sequence < second.sequence) return true
-        return SyncCausalContextCodec.covers(candidateB.causalContextJson, first.replicationLaneId,
-            first.actorIncarnationId, first.sequence)
+        return SyncCausalContextCodec.covers(candidateB.causalContextJson, first)
     }
 
     /** 早期无分域候选和正式逐域因果向量都保留原来的观察语义。 */
